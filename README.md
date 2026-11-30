@@ -5,6 +5,13 @@
   </picture>
 </p>
 
+> **Fork note — this is the [`mi50`](https://github.com/lixius/Strata/tree/mi50) branch of
+> [lixius/Strata](https://github.com/lixius/Strata), based on upstream [Niko1221/Strata](https://github.com/Niko1221/Strata)
+> v0.2.23 (`0.1.71` / engine `0.1.70`).** It adds AMD Instinct MI50 / `gfx906` ROCm 7.14 build fixes, calibrated rocBLAS tuning,
+> `V_DOT2+` QSA attention, high-occupancy `i8b64` `OWN-I8` MoE prefill, burst-load wave64 MMVQ, hybrid `EXP_MODE=8`,
+> and `deploy/mi50/` scripts (+64.6% 4K / +76.5% 16K prefill vs upstream defaults; +33.1% / +39.0% vs `mi50-v0.1.45`).
+> Full report, tuning lessons & setup guide: **[docs/MI50.md](docs/MI50.md)**. `main` stays identical to upstream.
+
 <h3 align="center">Run powerful AI on your own computer.</h3>
 <p align="center">Chat, code and work with images, locally.</p>
 
