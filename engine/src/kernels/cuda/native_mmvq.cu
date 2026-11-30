@@ -1502,6 +1502,34 @@ template<> struct B6X<IQ4XSTraits> {
     }
 };
 
+
+template<> struct B6X<SmallTraits<IQ4NLBlock, 4>> {
+    static constexpr bool ok = true;
+    struct X { int u0[2], u1[2]; float dx; };
+    using W = SmallTraits<IQ4NLBlock, 4>::W;
+    __device__ static X xload(const Q81Block* x, int iqs) {
+        X r;
+        const int* q8 = reinterpret_cast<const int*>(x->qs);
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            r.u0[i] = q8[iqs + i];
+            r.u1[i] = q8[iqs + i + 4];
+        }
+        r.dx = __low2float(x->ds);
+        return r;
+    }
+    __device__ static W wload(const IQ4NLBlock* __restrict__ w, int iqs) { return SmallTraits<IQ4NLBlock, 4>::load(w, iqs); }
+    __device__ static float dot(const W& w, const X& x) {
+        int sumi = 0;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            sumi = STRATA_DP4A(w.v[i].x, x.u0[i], sumi);
+            sumi = STRATA_DP4A(w.v[i].y, x.u1[i], sumi);
+        }
+        return (w.dw * x.dx) * float(sumi);
+    }
+};
+
 template<typename F, int NCOLS, int ROWS>
 __launch_bounds__(WARPS * WARP, 1)
 __global__ void b6_mmvq_rows_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
@@ -2499,12 +2527,134 @@ void launch_check() {
 #if defined(STRATA_HIP_GFX906)
 // ---- AMD (wave64) layout: one wavefront per R rows, four wavefronts per block, the row's blocks strided over the
 // 64 lanes exactly as the CUDA kernels stride them over a block (kbx = lane / T, stride 64 / T), and a 64-lane
-// butterfly instead of the LDS partials and __syncthreads of the one-block-per-row layout: on gfx906 a block per
-// 2 KB row spent most of its time being launched and joined.  The SAME kernel serves every column count 1..8, so a
-// column's sums do not depend on how many columns (verify tokens) ride along.  STRATA_MMVQ_WAVE=0: the CUDA layout.
+// butterfly instead of the LDS partials and __syncthreads of the one-block-per-row layout.
+// gfx906 optimization:
+//  1) Explicit __launch_bounds__(256, 2) lifts LLVM's artificial 24-VGPR cap (which caused 7 serial s_waitcnt vmcnt(0)
+//     stalls per iteration at NCOLS >= 3, collapsing MI50 Q8_0 bandwidth from 620 GB/s to 210-265 GB/s!).
+//  2) Specialized Q8_0 multi-row (R=4 for NCOLS<=4, R=2 for NCOLS>=5) burst-loads ALL R weight rows and ALL NCOLS
+//     activation blocks up front before dotting, reusing each activation load across R rows (bit-identical sums!).
+//  3) Generic wave kernel also gets __launch_bounds__(256, 2) + R=2 burst weight loads (benefits Q6_K head too!).
 bool g_wave_off = std::getenv("STRATA_MMVQ_WAVE") && std::string(std::getenv("STRATA_MMVQ_WAVE")) == "0";
+
+template<int NCOLS, int R>
+__launch_bounds__(256, 2)
+__global__ void native_mmvq_wave_q80_kernel(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                            float* __restrict__ y, int n_in, int n_out) {
+    constexpr int BPIW = 16;   // 64 / 4
+    const int lane = int(threadIdx.x) & 63;
+    const int row0 = (int(blockIdx.x) * 4 + (int(threadIdx.x) >> 6)) * R;
+    if (row0 >= n_out) return;
+    const int blocks_per_row = n_in / 32;
+    const int x_stride = blocks_per_row;
+    const int kqs = 2 * (lane & 3);
+    const bool full_r = (row0 + R <= n_out);
+    float tmp[NCOLS][R];
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j)
+#pragma unroll
+        for (int i = 0; i < R; ++i) tmp[j][i] = 0.0f;
+
+    for (int kbx = lane >> 2; kbx < blocks_per_row; kbx += BPIW) {
+        // Burst-load ALL NCOLS activation fragments (2 ints + half scale) ONCE for all R rows
+        int xu0[NCOLS], xu1[NCOLS];
+        float xd[NCOLS];
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const Q81Block* xj = x + std::size_t(j) * x_stride + kbx;
+            const int* xq = reinterpret_cast<const int*>(xj->qs) + kqs;
+            xu0[j] = xq[0];
+            xu1[j] = xq[1];
+            xd[j] = __low2float(xj->ds);
+        }
+        // Burst-load ALL R weight rows simultaneously
+        int wv0[R], wv1[R];
+        float wd[R];
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+            if (full_r || row0 + i < n_out) {
+                const Q80Block* wi = w + std::size_t(row0 + i) * blocks_per_row + kbx;
+                wv0[i] = load_int_b2(wi->qs, kqs);
+                wv1[i] = load_int_b2(wi->qs, kqs + 1);
+                wd[i] = wi->d;
+            } else {
+                wv0[i] = 0; wv1[i] = 0; wd[i] = 0.0f;
+            }
+        }
+        // Compute all NCOLS x R products with zero mid-loop memory waits (exact same per-block terms & order!)
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+            const float d0 = wd[i];
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                int sumi = STRATA_DP4A(wv0[i], xu0[j], 0);
+                sumi = STRATA_DP4A(wv1[i], xu1[j], sumi);
+                tmp[j][i] += d0 * xd[j] * float(sumi);
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j)
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+            float v = tmp[j][i];
+#pragma unroll
+            for (int off = 32; off > 0; off >>= 1) v += __shfl_xor(v, off, 64);
+            if (lane == 0 && (full_r || row0 + i < n_out)) y[std::size_t(j) * n_out + row0 + i] = v;
+        }
+}
+
+
 template<typename F, int NCOLS, int R>
-__launch_bounds__(256)
+__launch_bounds__(256, 2)
+__global__ void native_mmvq_wave_b6x_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                            float* __restrict__ y, int n_in, int n_out) {
+    using XB = B6X<F>;
+    constexpr int BPIW = 64 / F::T;
+    static_assert(64 % F::T == 0, "a block's threads must tile the wavefront");
+    const int lane = int(threadIdx.x) & 63;
+    const int row0 = (int(blockIdx.x) * 4 + (int(threadIdx.x) >> 6)) * R;
+    if (row0 >= n_out) return;
+    const int blocks_per_row = n_in / F::DIV;
+    const int x_stride = n_in / Q8K;
+    const int kqs = F::kqs(lane);
+    const bool full_r = (row0 + R <= n_out);
+    float tmp[NCOLS][R];
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j)
+#pragma unroll
+        for (int i = 0; i < R; ++i) tmp[j][i] = 0.0f;
+
+    for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += BPIW) {
+        const int kby = kbx * F::KBY;
+        typename XB::X xv[NCOLS];
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) xv[j] = XB::xload(x + std::size_t(j) * x_stride + kby, kqs);
+        typename XB::W wv[R];
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+            if (full_r || row0 + i < n_out) wv[i] = XB::wload(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
+        }
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+            if (full_r || row0 + i < n_out) {
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j) tmp[j][i] += XB::dot(wv[i], xv[j]);
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j)
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+            float v = tmp[j][i];
+#pragma unroll
+            for (int off = 32; off > 0; off >>= 1) v += __shfl_xor(v, off, 64);
+            if (lane == 0 && (full_r || row0 + i < n_out)) y[std::size_t(j) * n_out + row0 + i] = v;
+        }
+}
+
+template<typename F, int NCOLS, int R>
+__launch_bounds__(256, 2)
 __global__ void native_mmvq_wave_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
                                         float* __restrict__ y, int n_in, int n_out) {
     constexpr int BPIW = 64 / F::T;
@@ -2518,12 +2668,16 @@ __global__ void native_mmvq_wave_kernel(const typename F::Block* __restrict__ w,
     float tmp[NCOLS][R] = {};
     for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += BPIW) {
         const int kby = kbx * F::KBY;
+        typename F::W wv[R];
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+            if (row0 + i < n_out) wv[i] = F::load(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
+        }
 #pragma unroll
         for (int i = 0; i < R; ++i) {
             if (row0 + i < n_out) {
-                const typename F::W wv = F::load(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
 #pragma unroll
-                for (int j = 0; j < NCOLS; ++j) tmp[j][i] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
+                for (int j = 0; j < NCOLS; ++j) tmp[j][i] += F::apply(wv[i], x + std::size_t(j) * x_stride + kby, kqs);
             }
         }
     }
@@ -2541,6 +2695,31 @@ template<typename F, int NCOLS>
 void wave_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
+        constexpr int R = (NCOLS <= 4) ? 4 : 2;
+        if (n_out >= 1024) {
+            const unsigned blocks = unsigned((std::size_t(n_out) + 4 * R - 1) / (4 * R));
+            native_mmvq_wave_q80_kernel<NCOLS, R><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
+        } else {
+            constexpr int R_sm = 1;
+            const unsigned blocks = unsigned((std::size_t(n_out) + 4 * R_sm - 1) / (4 * R_sm));
+            native_mmvq_wave_q80_kernel<NCOLS, R_sm><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
+        }
+        return;
+    }
+    if constexpr (B6X<F>::ok) {
+        constexpr bool heavy = std::is_same_v<F, IQ4XSTraits> || std::is_same_v<F, Q5KTraits> || std::is_same_v<F, Q4KTraits>;
+        constexpr int R = (NCOLS <= 4) ? (heavy ? 2 : 4) : (heavy ? 1 : 2);
+        if (n_out >= 1024) {
+            const unsigned blocks = unsigned((std::size_t(n_out) + 4 * R - 1) / (4 * R));
+            native_mmvq_wave_b6x_kernel<F, NCOLS, R><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
+        } else {
+            constexpr int R_sm = 1;
+            const unsigned blocks = unsigned((std::size_t(n_out) + 4 * R_sm - 1) / (4 * R_sm));
+            native_mmvq_wave_b6x_kernel<F, NCOLS, R_sm><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
+        }
+        return;
+    }
     constexpr int R = 1;
     const unsigned blocks = unsigned((std::size_t(n_out) + 4 * R - 1) / (4 * R));
     native_mmvq_wave_kernel<F, NCOLS, R><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
