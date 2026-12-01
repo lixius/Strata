@@ -182,6 +182,21 @@ __global__ void __launch_bounds__(64) gdn_ab_multi_kernel(const float* __restric
     gdn_ab_body<MAX_T, EXACT_T>(blockIdx.x, x, wa, wb, dt, ssm_a, gate, beta, n, h_v, T, fast);
 }
 
+#if defined(STRATA_HIP_GFX906)
+// gfx906 wave64: parallelize across BOTH rows (blockIdx.x, 2 rows/wave64) AND tokens (blockIdx.y = 0..T-1)
+// so T=2..8 launches 96..384 waves across all 60 CUs instead of only 48 waves (0.8 waves/CU).
+// Each half-wave runs the exact same 32-lane j = lane + 32*jj loop & XOR tree as fused_gdn_ab (100% bitwise identical!).
+__global__ void __launch_bounds__(64, 4) gdn_ab_multi_gfx906_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa,
+                                                                    const uint16_t* __restrict__ wb,
+                                                                    const float* __restrict__ dt,
+                                                                    const float* __restrict__ ssm_a, float* __restrict__ gate,
+                                                                    float* __restrict__ beta, int n, int h_v) {
+    const int t = (int) blockIdx.y;
+    gdn_ab_body<1, true>((int) blockIdx.x, x + (size_t) t * n, wa, wb, dt, ssm_a,
+                         gate + (size_t) t * h_v, beta + (size_t) t * h_v, n, h_v, 1, 1);
+}
+#endif
+
 // 143-amdk (STRATA_FUSE_CONVAB): the conv + L2 norm and the a/b projections in ONE launch.  They read different inputs (the qkv
 // projection and the layer input) and write different outputs, so they only share a node: blocks [0, conv) run the conv body,
 // the following blocks (token row 0 only) the a/b body, each exactly as its own kernel.
@@ -1280,6 +1295,11 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
     }
     const unsigned blocks = (unsigned) ((2 * h_v + 1) / 2);
     cudaStream_t st = (cudaStream_t) stream;
+#if defined(STRATA_HIP_GFX906)
+    gdn_ab_multi_gfx906_kernel<<<dim3(blocks, (unsigned) n_tok), 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v);
+    check("gdn_ab_multi");
+    return;
+#endif
     switch (n_tok) {
         case 1: gdn_ab_multi_kernel<1, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
         case 2: gdn_ab_multi_kernel<2, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;

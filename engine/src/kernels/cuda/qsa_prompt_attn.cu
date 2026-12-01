@@ -2453,10 +2453,384 @@ bool qsa_prompt_attn_matrix_cores_gfx12() {
 
 bool qsa_hip_wmma_active() { return qsa_prompt_attn_matrix_cores_requested(); }
 
+#if defined(STRATA_HIP_GFX906)
+// ======================= gfx906 (MI50): Single-pass Flash QSA prompt attention (V_DOT2_F32_F16) =======================
+// Eliminates split-K part_acc HBM scratch (25 GB/16K), attn_reduce launch, 32x redundant Q loads, and (via
+// qsa_prompt_attn_batch_gated) the separate gate_attn kernel. Uses fast i8x2_to_h2 (v_pk_add_f16) + v_dot2_f32_f16
+// for both QK^T and PV, with optional SPLIT=true (hi+lo FP16 -> FP32-exact ~1e-7) or STRATA_PA_FAST=1 (single FP16).
+constexpr int PA906_CH = 32;
+constexpr int PA906_TH = 256;
+
+__device__ __forceinline__ float pa906_fdot2(uint32_t a, uint32_t b, float c) {
+    asm("v_dot2_f32_f16 %0, %1, %2, %0" : "+v"(c) : "v"(a), "v"(b));
+    return c;
+}
+// 3-cycle gfx906 int8x2 -> half2 conversion (no shifts/masks): sel=0x04010400 for bytes (0,1), 0x04030402 for bytes (2,3).
+__device__ __forceinline__ uint32_t pa906_i8x2_to_h2(uint32_t x, uint32_t sel) {
+    const uint32_t y = __builtin_amdgcn_perm(0x00640064u, x, sel) ^ 0x00800080u;
+    uint32_t r;
+    asm("v_pk_add_f16 %0, %1, %2" : "=v"(r) : "v"(y), "v"(0xe480e480u));   // -1152.0h = 0xe480
+    return r;
+}
+// 3-cycle gfx906 two uint8_t bytes -> half2: (v0 | (v1<<16)) ^ 0x64806480 + {-1152.0h, -1152.0h}.
+__device__ __forceinline__ uint32_t pa906_u8pair_to_h2(uint8_t v0, uint8_t v1) {
+    const uint32_t y = ((uint32_t) v0 | ((uint32_t) v1 << 16)) ^ 0x64806480u;
+    uint32_t r;
+    asm("v_pk_add_f16 %0, %1, %2" : "=v"(r) : "v"(y), "v"(0xe480e480u));
+    return r;
+}
+__device__ __forceinline__ uint32_t pa906_pack_h2(_Float16 lo, _Float16 hi) {
+    _Float16 h[2] = {lo, hi};
+    return __builtin_bit_cast(uint32_t, h);
+}
+__device__ __forceinline__ float pa906_swz_xor(float v, int m) {
+    int b = __builtin_bit_cast(int, v);
+    if (m == 16) b = __builtin_amdgcn_ds_swizzle(b, 0x401f);
+    else if (m == 8) b = __builtin_amdgcn_ds_swizzle(b, 0x201f);
+    else b = __builtin_amdgcn_ds_swizzle(b, 0x101f);
+    return __builtin_bit_cast(float, b);
+}
+__device__ __forceinline__ float pa906_dpp_sum32(float v, int lane64) {
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xb1, 0xf, 0xf, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4e, 0xf, 0xf, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x141, 0xf, 0xf, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x140, 0xf, 0xf, false));
+    const int b = __builtin_bit_cast(int, v);
+    const float r0 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(b, 0));
+    const float r16 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(b, 16));
+    const float r32 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(b, 32));
+    const float r48 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(b, 48));
+    return lane64 < 32 ? (r0 + r16) : (r32 + r48);
+}
+__device__ __forceinline__ float pa906_dpp_max32(float v, int lane64) {
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xb1, 0xf, 0xf, false)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4e, 0xf, 0xf, false)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x141, 0xf, 0xf, false)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x140, 0xf, 0xf, false)));
+    const int b = __builtin_bit_cast(int, v);
+    const float r0 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(b, 0));
+    const float r16 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(b, 16));
+    const float r32 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(b, 32));
+    const float r48 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(b, 48));
+    return lane64 < 32 ? fmaxf(r0, r16) : fmaxf(r32, r48);
+}
+__device__ __forceinline__ float pa906_reduce12(const float (&part)[16], int lane) {
+    float r8[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const bool hi = (lane & 16) != 0;
+        r8[i] = (hi ? part[i + 8] : part[i]) + pa906_swz_xor(hi ? part[i] : part[i + 8], 16);
+    }
+    float r4[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const bool hi = (lane & 8) != 0;
+        r4[i] = (hi ? r8[i + 4] : r8[i]) + pa906_swz_xor(hi ? r8[i] : r8[i + 4], 8);
+    }
+    float r2[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const bool hi = (lane & 4) != 0;
+        r2[i] = (hi ? r4[i + 2] : r4[i]) + pa906_swz_xor(hi ? r4[i] : r4[i + 2], 4);
+    }
+    const bool hi2 = (lane & 2) != 0;
+    const float r1 = (hi2 ? r2[1] : r2[0]) +
+                     __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, hi2 ? r2[0] : r2[1]), 0x4e, 0xf, 0xf, false));
+    return r1 + __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, r1), 0xb1, 0xf, 0xf, false));
+}
+__device__ __forceinline__ int pa906_head_of_lane(int lane) {
+    return ((lane >> 4) & 1) * 8 + ((lane >> 3) & 1) * 4 + ((lane >> 2) & 1) * 2 + ((lane >> 1) & 1);
+}
+
+template <bool SPLIT, bool GATE>
+__global__ void __launch_bounds__(PA906_TH, 3) prompt_attn_gfx906_kernel(
+    const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids, const int32_t* __restrict__ steps,
+    int n_kv_heads, int page_size, float scale_log2, float* __restrict__ attn, int cap,
+    const float* __restrict__ qf = nullptr, uint16_t* __restrict__ o16 = nullptr, int64_t ld16 = 0) {
+    constexpr int NG = HD / KV_Q8_GROUP;   // 4
+    __shared__ __align__(16) _Float16 sqh[G][HD];
+    __shared__ __align__(16) _Float16 sql[SPLIT ? G : 1][SPLIT ? HD : 1];
+    __shared__ float sp[G][PA906_CH + 1];
+    __shared__ float vs[NG][PA906_CH];
+    __shared__ __align__(16) uint32_t sph_hi[PA906_CH / 2][NG][G];
+    __shared__ __align__(16) uint32_t sph_lo[SPLIT ? (PA906_CH / 2) : 1][SPLIT ? NG : 1][SPLIT ? G : 1];
+    __shared__ long long srow[PA906_CH];
+    __shared__ float qmax_s[8];
+    __shared__ float mrow[G], lsum[G], alpha[G];
+    __shared__ float vup[NG], vdown[NG];
+
+    const int qi = blockIdx.x, kvh = blockIdx.y;
+    const int n_head = n_kv_heads * G;
+    const int t = threadIdx.x, lane64 = t & 63, lane = t & 31, warp = t >> 5;
+    q += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+    if constexpr (!GATE) attn += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+    ids += (size_t) qi * cap;
+    const int n = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
+    if (n <= 0) {
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            if constexpr (GATE) o16[(size_t) qi * ld16 + (size_t) (kvh * G + h) * HD + t] = 0;
+            else attn[(size_t) h * HD + t] = 0.0f;
+        }
+        return;
+    }
+
+    // Load & scale Q once for all chunks (frexpf keeps FP16 in high-exponent sweet spot)
+    float qm = 0.0f;
+    for (int i = t; i < G * HD; i += PA906_TH) qm = fmaxf(qm, fabsf(q[i]));
+    qm = pa906_dpp_max32(qm, lane64);
+    if (lane == 0) qmax_s[warp] = qm;
+    if (t < G) { mrow[t] = -INFINITY; lsum[t] = 0.0f; }
+    __syncthreads();
+    qm = fmaxf(fmaxf(fmaxf(qmax_s[0], qmax_s[1]), fmaxf(qmax_s[2], qmax_s[3])),
+               fmaxf(fmaxf(qmax_s[4], qmax_s[5]), fmaxf(qmax_s[6], qmax_s[7])));
+    int qe = 0;
+    if (qm > 0.0f) frexpf(qm, &qe);
+    const float qup = ldexpf(1.0f, 14 - qe);
+    const float qdown = ldexpf(scale_log2, qe - 14);
+    for (int i = t; i < G * HD; i += PA906_TH) {
+        const float v = q[i] * qup;
+        const _Float16 hi = (_Float16) v;
+        sqh[i / HD][i % HD] = hi;
+        if constexpr (SPLIT) sql[i / HD][i % HD] = (_Float16) (v - (float) hi);
+    }
+
+    float acc[G];
+#pragma unroll
+    for (int h = 0; h < G; ++h) acc[h] = 0.0f;
+    const int vg_t = t / KV_Q8_GROUP;
+    const int n_chunks = (n + PA906_CH - 1) / PA906_CH;
+
+    for (int ci = 0; ci < n_chunks; ++ci) {
+        const int c0 = ci * PA906_CH;
+        const int n_here = min(PA906_CH, n - c0);
+        if (t < PA906_CH) {
+            long long r = -1;
+            if (t < n_here) {
+                const int cell = __ldg(ids + c0 + t);
+                const long long page = (long long) __ldg(p.page_table + cell / page_size);
+                if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            }
+            srow[t] = r;
+            if (r >= 0) {
+                const uint2 vsc4 = __ldg(reinterpret_cast<const uint2*>(p.v_scale + r * NG));
+                vs[0][t] = __half2float(__ushort_as_half((uint16_t) (vsc4.x & 0xffffu)));
+                vs[1][t] = __half2float(__ushort_as_half((uint16_t) (vsc4.x >> 16)));
+                vs[2][t] = __half2float(__ushort_as_half((uint16_t) (vsc4.y & 0xffffu)));
+                vs[3][t] = __half2float(__ushort_as_half((uint16_t) (vsc4.y >> 16)));
+            } else {
+                vs[0][t] = 0.0f; vs[1][t] = 0.0f; vs[2][t] = 0.0f; vs[3][t] = 0.0f;
+            }
+        }
+        __syncthreads();   // sqh/sql (ci==0), srow, vs ready; previous chunk's PV done
+
+        // Compute per-group vup/vdown (warps 0..3) before QK^T so it's ready right after QK^T's barrier
+        if (warp < NG) {
+            const float vm = pa906_dpp_max32(vs[warp][lane], lane64);
+            if (lane == 0) {
+                vup[warp] = vm > 0.0f ? (16384.0f / vm) : 0.0f;
+                vdown[warp] = vm * (1.0f / 16384.0f);
+            }
+        }
+
+        // Pipelined QK^T: 8 sub-warps of 32 lanes, 4 cells/sub-warp, double-buffered kraw+ksc + 3-cycle i8x2_to_h2
+        auto load_k = [&](int c, uint2& kr, uint16_t& ks) {
+            const long long row = (c < n_here) ? srow[c] : -1LL;
+            if (row >= 0) {
+                kr = __ldg(reinterpret_cast<const uint2*>(p.k_q + row * HD + lane * 8));
+                ks = __ldg(p.k_scale + row * NG + (lane >> 3));
+            } else {
+                kr = make_uint2(0u, 0u);
+                ks = 0u;
+            }
+        };
+        uint2 nk_raw;
+        uint16_t nk_sc;
+        load_k(warp, nk_raw, nk_sc);
+        for (int ic = 0; ic < 4; ++ic) {
+            const int c = warp + ic * 8;
+            const uint2 kraw = nk_raw;
+            const uint16_t ksc_u = nk_sc;
+            if (ic + 1 < 4) load_k(c + 8, nk_raw, nk_sc);
+            if (c >= n_here || srow[c] < 0) {
+                if (lane < G) sp[lane][c] = -INFINITY;
+                continue;
+            }
+            const float ksc = __half2float(__ushort_as_half(ksc_u));
+            const uint32_t k0 = pa906_i8x2_to_h2(kraw.x, 0x04010400u);
+            const uint32_t k1 = pa906_i8x2_to_h2(kraw.x, 0x04030402u);
+            const uint32_t k2 = pa906_i8x2_to_h2(kraw.y, 0x04010400u);
+            const uint32_t k3 = pa906_i8x2_to_h2(kraw.y, 0x04030402u);
+            float part[16];
+#pragma unroll
+            for (int h = 0; h < G; ++h) {
+                const uint4 qh4 = *reinterpret_cast<const uint4*>(&sqh[h][lane * 8]);
+                float s = pa906_fdot2(qh4.x, k0, 0.0f);
+                s = pa906_fdot2(qh4.y, k1, s);
+                s = pa906_fdot2(qh4.z, k2, s);
+                s = pa906_fdot2(qh4.w, k3, s);
+                if constexpr (SPLIT) {
+                    const uint4 ql4 = *reinterpret_cast<const uint4*>(&sql[h][lane * 8]);
+                    s = pa906_fdot2(ql4.x, k0, s);
+                    s = pa906_fdot2(ql4.y, k1, s);
+                    s = pa906_fdot2(ql4.z, k2, s);
+                    s = pa906_fdot2(ql4.w, k3, s);
+                }
+                part[h] = s * ksc;
+            }
+#pragma unroll
+            for (int h = G; h < 16; ++h) part[h] = 0.0f;
+            const float score = pa906_reduce12(part, lane);
+            const int head = pa906_head_of_lane(lane);
+            if ((lane & 1) == 0 && head < G) sp[head][c] = score * qdown;
+        }
+        __syncthreads();
+
+        // Online softmax across 32 cells (1 sub-warp per head) + pack transposed half2 sph_hi / sph_lo with v_scale folded
+        for (int h = warp; h < G; h += 8) {
+            const float sc = sp[h][lane];
+            const float mx = pa906_dpp_max32(sc, lane64);
+            const float m_old = mrow[h];
+            const float m_new = fmaxf(m_old, mx);
+            const float e0 = (sc == -INFINITY) ? 0.0f : exp2f(sc - m_new);
+            const float sum = pa906_dpp_sum32(e0, lane64);
+            const float e1 = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, e0), 0xb1, 0xf, 0xf, false));
+            if ((lane & 1) == 0) {
+                const int cp = lane >> 1;
+#pragma unroll
+                for (int vg = 0; vg < NG; ++vg) {
+                    const float p0 = e0 * (vs[vg][lane] * vup[vg]);
+                    const float p1 = e1 * (vs[vg][lane + 1] * vup[vg]);
+                    const _Float16 hi0 = (_Float16) p0, hi1 = (_Float16) p1;
+                    sph_hi[cp][vg][h] = pa906_pack_h2(hi0, hi1);
+                    if constexpr (SPLIT)
+                        sph_lo[cp][vg][h] = pa906_pack_h2((_Float16) (p0 - (float) hi0), (_Float16) (p1 - (float) hi1));
+                }
+            }
+            if (lane == 0) {
+                const float a = (m_old == -INFINITY) ? 0.0f : exp2f(m_old - m_new);
+                alpha[h] = a;
+                lsum[h] = fmaf(lsum[h], a, sum);
+                mrow[h] = m_new;
+            }
+        }
+        __syncthreads();
+
+        // Pipelined PV: 2-pair lookahead (unrolled by 2 -> static registers, 0 spills) + 3-cycle pa906_u8pair_to_h2
+        float tmp[G];
+#pragma unroll
+        for (int h = 0; h < G; ++h) tmp[h] = 0.0f;
+        const int n_pairs = (n_here + 1) >> 1;
+        auto load_vpair = [&](int cp, uint8_t& v0, uint8_t& v1) {
+            const long long r0 = srow[2 * cp], r1 = srow[2 * cp + 1];
+            v0 = r0 >= 0 ? (uint8_t) __ldg(p.v_q + r0 * HD + t) : 0u;
+            v1 = r1 >= 0 ? (uint8_t) __ldg(p.v_q + r1 * HD + t) : 0u;
+        };
+        auto accum_vpair = [&](int cp, uint8_t cv0, uint8_t cv1) {
+            const uint32_t vb = pa906_u8pair_to_h2(cv0, cv1);
+            const uint4* ph4 = reinterpret_cast<const uint4*>(&sph_hi[cp][vg_t][0]);
+            const uint4 p0 = ph4[0], p1 = ph4[1], p2 = ph4[2];
+            tmp[0]  = pa906_fdot2(p0.x, vb, tmp[0]);  tmp[1]  = pa906_fdot2(p0.y, vb, tmp[1]);
+            tmp[2]  = pa906_fdot2(p0.z, vb, tmp[2]);  tmp[3]  = pa906_fdot2(p0.w, vb, tmp[3]);
+            tmp[4]  = pa906_fdot2(p1.x, vb, tmp[4]);  tmp[5]  = pa906_fdot2(p1.y, vb, tmp[5]);
+            tmp[6]  = pa906_fdot2(p1.z, vb, tmp[6]);  tmp[7]  = pa906_fdot2(p1.w, vb, tmp[7]);
+            tmp[8]  = pa906_fdot2(p2.x, vb, tmp[8]);  tmp[9]  = pa906_fdot2(p2.y, vb, tmp[9]);
+            tmp[10] = pa906_fdot2(p2.z, vb, tmp[10]); tmp[11] = pa906_fdot2(p2.w, vb, tmp[11]);
+            if constexpr (SPLIT) {
+                const uint4* pl4 = reinterpret_cast<const uint4*>(&sph_lo[cp][vg_t][0]);
+                const uint4 l0 = pl4[0], l1 = pl4[1], l2 = pl4[2];
+                tmp[0]  = pa906_fdot2(l0.x, vb, tmp[0]);  tmp[1]  = pa906_fdot2(l0.y, vb, tmp[1]);
+                tmp[2]  = pa906_fdot2(l0.z, vb, tmp[2]);  tmp[3]  = pa906_fdot2(l0.w, vb, tmp[3]);
+                tmp[4]  = pa906_fdot2(l1.x, vb, tmp[4]);  tmp[5]  = pa906_fdot2(l1.y, vb, tmp[5]);
+                tmp[6]  = pa906_fdot2(l1.z, vb, tmp[6]);  tmp[7]  = pa906_fdot2(l1.w, vb, tmp[7]);
+                tmp[8]  = pa906_fdot2(l2.x, vb, tmp[8]);  tmp[9]  = pa906_fdot2(l2.y, vb, tmp[9]);
+                tmp[10] = pa906_fdot2(l2.z, vb, tmp[10]); tmp[11] = pa906_fdot2(l2.w, vb, tmp[11]);
+            }
+        };
+        uint8_t a0 = 0, a1 = 0, b0 = 0, b1 = 0;
+        if (n_pairs > 0) load_vpair(0, a0, a1);
+        if (n_pairs > 1) load_vpair(1, b0, b1);
+        for (int cp = 0; cp < n_pairs; cp += 2) {
+            const uint8_t ca0 = a0, ca1 = a1;
+            if (cp + 2 < n_pairs) load_vpair(cp + 2, a0, a1);
+            accum_vpair(cp, ca0, ca1);
+            if (cp + 1 < n_pairs) {
+                const uint8_t cb0 = b0, cb1 = b1;
+                if (cp + 3 < n_pairs) load_vpair(cp + 3, b0, b1);
+                accum_vpair(cp + 1, cb0, cb1);
+            }
+        }
+        const float vd = vdown[vg_t];
+#pragma unroll
+        for (int h = 0; h < G; ++h) acc[h] = fmaf(acc[h], alpha[h], tmp[h] * vd);
+        if (ci + 1 < n_chunks) __syncthreads();
+    }
+
+#pragma unroll
+    for (int h = 0; h < G; ++h) {
+        const float l = lsum[h];
+        const float a = l > 0.0f ? (acc[h] / l) : 0.0f;
+        if constexpr (GATE) {
+            const int hh = kvh * G + h;
+            const float g = qf[(size_t) qi * n_head * 2 * HD + (size_t) hh * 2 * HD + HD + t];
+            o16[(size_t) qi * ld16 + (size_t) hh * HD + t] = __half_as_ushort(__float2half_rn(a * (1.0f / (1.0f + expf(-g)))));
+        } else {
+            attn[(size_t) h * HD + t] = a;
+        }
+    }
+}
+
+bool gfx906_pa_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_GFX906_PROMPT_ATTN");
+        return e == nullptr || e[0] == '\0' || e[0] != '0';
+    }();
+    return on;
+}
+
+bool launch_gfx906(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                   const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st, const float* gate_qf = nullptr,
+                   uint16_t* gate_o16 = nullptr, int64_t gate_ld = 0) {
+    if (!gfx906_pa_enabled()) return false;
+    if (pools.k_q == nullptr || pools.v_q == nullptr || pools.k_scale == nullptr || pools.v_scale == nullptr ||
+        pools.k_q4 != nullptr || pools.v_q4 != nullptr || s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv ||
+        cap <= 0 || !ids || !steps || !pools.page_table)
+        return false;
+    static const bool fast = [] { const char* e = std::getenv("STRATA_PA_FAST"); return e != nullptr && e[0] == '1'; }();
+    const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
+    for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
+        const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
+        const dim3 grid((unsigned) nb, (unsigned) s.n_head_kv);
+        const float* qq = q + q0 * s.n_head * HD;
+        const int32_t* idq = ids + q0 * cap;
+        const int32_t* stq = steps + q0 * kStepCount;
+        if (gate_qf != nullptr) {
+            const float* qfq = gate_qf + (size_t) q0 * s.n_head * 2 * HD;
+            uint16_t* o16q = gate_o16 + (size_t) q0 * gate_ld;
+            if (fast) prompt_attn_gfx906_kernel<false, true><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, nullptr, (int) cap, qfq, o16q, gate_ld);
+            else prompt_attn_gfx906_kernel<true, true><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, nullptr, (int) cap, qfq, o16q, gate_ld);
+        } else {
+            float* aq = attn + q0 * s.n_head * HD;
+            if (fast) prompt_attn_gfx906_kernel<false, false><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap);
+            else prompt_attn_gfx906_kernel<true, false><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap);
+        }
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "qsa_prompt_attn_batch (gfx906): %s\n", cudaGetErrorString(e));
+        return false;
+    }
+    return true;
+}
+#endif
+
 bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                                  int64_t cap, const QsaShapes& s, const float* qf, uint16_t* o16, int64_t ld16, int64_t n_q,
                                  void* stream) {
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(STRATA_HIP_GFX906)
+    if (n_q <= 0 || qf == nullptr || o16 == nullptr || ld16 < s.n_head * HD) return false;
+    return launch_gfx906(q, pools, ids, steps, cap, s, nullptr, n_q, (cudaStream_t) stream, qf, o16, ld16);
+#elif defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if (n_q <= 0 || qf == nullptr || o16 == nullptr || ld16 < s.n_head * HD) return false;
     if (pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
         pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv &&
@@ -2477,7 +2851,7 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         // keeps the old kernel.
         // #371: the compute capability with its minor - sm_70 (V100) has no m16n8k8 (the kernels trap below sm_75)
 #if defined(STRATA_HIP_GFX906)
-        return false;   // gfx906: the tensor-core and WMMA kernels are not for it; the FP32 kernel runs
+        return launch_gfx906(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream);
 #endif
         static int cc[64] = {};
         int dev = 0;

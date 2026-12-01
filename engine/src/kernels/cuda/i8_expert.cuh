@@ -134,7 +134,13 @@ __device__ __forceinline__ int i8_dot0(int a, int b) {
 constexpr int I8_NRAW = 6;
 #if defined(__HIPCC__)
 typedef uint32_t i8_u32a __attribute__((aligned(2)));
+typedef uint32_t i8_u32x4a4 __attribute__((ext_vector_type(4), aligned(4)));
+typedef uint32_t i8_v4u __attribute__((ext_vector_type(4), aligned(16)));
 __device__ __forceinline__ uint32_t i8_ld32(I8P p) { return *(const I8_AS i8_u32a*) p; }   // AMD global loads may be unaligned
+__device__ __forceinline__ uint4 i8_ld128_4(I8P p) {
+    const i8_u32x4a4 v = *(const I8_AS i8_u32x4a4*) p;
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
 #else
 __device__ __forceinline__ uint32_t i8_ld32(I8P p) { return i8_ld16(p) | (i8_ld16(p + 2) << 16); }   // NVIDIA: a 32-bit load must be 4-byte aligned ("misaligned address" otherwise)
 #endif
@@ -290,6 +296,21 @@ __device__ __forceinline__ void i8_pack(const uint32_t (&r)[I8NR<T>], int ib, ui
 
 // 8 nibbles through a 16-entry int8 table (4 words): the low nibbles' values in lo, the high ones' in hi
 __device__ __forceinline__ void i8_table16(uint32_t q4, const uint32_t (&t)[4], uint32_t& lo, uint32_t& hi) {
+#if defined(__gfx906__)
+    // Native v_perm_b32: low nibbles are already in bytes 0..3 of q4, high nibbles in bytes 0..3 of (q4 >> 4).
+    // Cuts ~70 VALU ops (via __byte_perm nibble expansion) down to 13 ops, bit-identical.
+    const uint32_t idx_l = q4 & 0x07070707u;
+    const uint32_t sel_l = ((q4 & 0x08080808u) >> 1) | 0x03020100u;
+    const uint32_t ll = __builtin_amdgcn_perm(t[1], t[0], idx_l);
+    const uint32_t hl = __builtin_amdgcn_perm(t[3], t[2], idx_l);
+    lo = __builtin_amdgcn_perm(hl, ll, sel_l);
+    const uint32_t qh = q4 >> 4;
+    const uint32_t idx_h = qh & 0x07070707u;
+    const uint32_t sel_h = ((qh & 0x08080808u) >> 1) | 0x03020100u;
+    const uint32_t lh = __builtin_amdgcn_perm(t[1], t[0], idx_h);
+    const uint32_t hh = __builtin_amdgcn_perm(t[3], t[2], idx_h);
+    hi = __builtin_amdgcn_perm(hh, lh, sel_h);
+#else
     uint32_t tmp[2];
     const uint32_t sel = 0x32103210u | ((q4 & 0x88888888u) >> 1);
 #pragma unroll
@@ -300,6 +321,7 @@ __device__ __forceinline__ void i8_table16(uint32_t q4, const uint32_t (&t)[4], 
     }
     lo = __byte_perm(tmp[0], tmp[1], 0x6420);
     hi = __byte_perm(tmp[0], tmp[1], 0x7531);
+#endif
 }
 
 // 8 grid bytes with a sign pattern applied: t = {byte mask of the 4 low values, byte mask of the 4 high values} (the +1 of a negated byte is its mask's low bit); per byte
@@ -436,6 +458,14 @@ __device__ __forceinline__ void i8_convert(const uint32_t (&w)[I8NW<T>], const u
         m0 = m1 = 1;
         base = i8_half(w[4]);
     } else {   // Q2_0: code - 1 through the byte table {-1, 0, 1, 2}
+#if defined(__gfx906__)
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint32_t b = (w[k >> 2] >> (8 * (k & 3))) & 0xFFu;
+            const uint32_t sel = (b | (b << 6) | (b << 12) | (b << 18)) & 0x03030303u;
+            q[k] = __builtin_amdgcn_perm(0x020100FFu, 0x020100FFu, sel);
+        }
+#else
 #pragma unroll
         for (int h = 0; h < 4; ++h) {
             const uint32_t c = (w[h >> 1] >> (16 * (h & 1))) & 0xFFFF;
@@ -444,6 +474,7 @@ __device__ __forceinline__ void i8_convert(const uint32_t (&w)[I8NW<T>], const u
             q[2 * h] = __byte_perm(qe, qo, 0x5140);
             q[2 * h + 1] = __byte_perm(qe, qo, 0x7362);
         }
+#endif
         m0 = m1 = 1;
         base = i8_half(w[2]);
     }
@@ -1103,14 +1134,28 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
 // with __launch_bounds__(I8_NT, 2) so MI50 (gfx906: 64 KB LDS/CU, 256 VGPRs/SIMD) runs 2 blocks/CU = 2 waves/SIMD (50%
 // occupancy) instead of 1 block/CU, while keeping variant B wave-broadcast activation reads and bit-identical arithmetic.
 constexpr int I8B64_BM = 64;
+constexpr int I8B64_AGRP = 17;   // 8 entries * 2 uint4 + 1 uint4 pad per wave-group -> odd/even warps of a wave64 hit disjoint LDS banks
 template <int T>
 struct I8B64Smem {
-    static constexpr int GW = (i8_grid_words(T) + 3) / 4 * 4;
+    // Double-buffered transposed W + bank-padded row-major A (<= 32,512 B <= 32 KB for ALL formats -> 2 blocks/CU, 1 barrier/stage, 0 bank conflicts).
+    // Big-grid formats (> 2 KB: IQ2_S, IQ2_XS, IQ1_M) read their 4-8 KB codebook from L1-cached global memory (GG=true).
+    static constexpr bool GG = i8_grid_words(T) > 512;
+    static constexpr int GW = GG ? 0 : (i8_grid_words(T) + 3) / 4 * 4;
     static constexpr int SG = i8_sign_type(T) ? 512 : 0;
-    static constexpr int SZ_W = 128 * I8B_LD, SZ_A = I8B64_BM * I8B_LD, SZ_R = 2 * 128 * 4, SZ_D = 2 * I8B64_BM;
-    static constexpr int o_sg = GW, o_w = o_sg + SG, o_a = o_w + SZ_W, o_r = o_a + SZ_A, o_d = o_r + SZ_R, o_src = o_d + SZ_D,
-                         total = (o_src + I8B64_BM + 3) / 4 * 4;
+    static constexpr int SZ_W = 16 * 128;                                  // [16 k-dwords][128 rows]: 8,192 B, 0 bank conflicts
+    static constexpr int SZ_A4 = 2 * 8 * I8B64_AGRP;                       // [2 blk][8 wave-groups][17 uint4]: 4,352 B, 0 Wave64 broadcast conflicts
+    static constexpr int SZ_A = SZ_A4 * 4;
+    static constexpr int SZ_R = i8_two_scales(T) ? (2 * 128 * 2) : (2 * 128);
+    static constexpr int SZ_D = 2 * I8B64_BM;
+    static constexpr int o_sg = GW;
+    static constexpr int o_w = o_sg + SG;
+    static constexpr int o_a = o_w + 2 * SZ_W;
+    static constexpr int o_r = o_a + 2 * SZ_A;
+    static constexpr int o_d = o_r + 2 * SZ_R;
+    static constexpr int o_src = o_d + 2 * SZ_D;
+    static constexpr int total = (o_src + I8B64_BM + 3) / 4 * 4;
     static constexpr size_t bytes = (size_t) total * 4;
+    static_assert(bytes <= 32768, "I8B64Smem must fit 2 blocks/CU (<= 32 KB) on gfx906");
 };
 
 template <int T, bool GU>
@@ -1118,14 +1163,20 @@ __global__ void __launch_bounds__(I8_NT, 2)
 i8b64_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
              const int32_t* __restrict__ tile_off, const int32_t* __restrict__ ent_idx, const block_q8_1* __restrict__ A,
              block_q8_1* __restrict__ hq, float* __restrict__ out, NativeExpertLayout L, int bisect) {
+    (void) bisect;
     using SM = I8B64Smem<T>;
     extern __shared__ uint4 i8_dyn[];
     uint32_t* const smem = (uint32_t*) i8_dyn;
     uint32_t* const s_grid = smem;
     uint32_t* const s_sg = smem + SM::o_sg;
     uint32_t* const s_w = smem + SM::o_w;
-    uint32_t* const s_a = smem + SM::o_a;
-    uint32_t* const s_r = smem + SM::o_r;
+#if defined(__HIPCC__)
+    i8_v4u* const s_a4 = (i8_v4u*) __builtin_assume_aligned(i8_dyn + (SM::o_a >> 2), 16);
+#else
+    uint4* const s_a4 = i8_dyn + (SM::o_a >> 2);
+#endif
+    float* const s_r1 = (float*) (smem + SM::o_r);
+    float2* const s_r2 = (float2*) (smem + SM::o_r);
     float* const s_ad = (float*) (smem + SM::o_d);
     int* const s_src = (int*) (smem + SM::o_src);
 
@@ -1147,10 +1198,11 @@ i8b64_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __re
     const int ns = K / I8B_KS;
     const size_t wrb = GU ? L.gu_row : L.d_row;
 
-    if constexpr (i8_grid_words(T) > 4) {
+    if constexpr (i8_grid_words(T) > 4 && !SM::GG) {
         const uint32_t* src = i8_grid_src<T>();
         for (int i = tid; i < i8_grid_words(T); i += I8_NT) s_grid[i] = src[i];
     }
+    const uint32_t* const grid_p = (i8_grid_words(T) > 4 && !SM::GG) ? s_grid : i8_grid_src<T>();
     if constexpr (i8_sign_type(T)) {
         const uint32_t b = (uint32_t) tid;
         uint32_t sb = b;
@@ -1172,14 +1224,15 @@ i8b64_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __re
     if (tid < I8B64_BM) s_src[tid] = (e_lo + tid < e_hi) ? (GU ? ent_idx[e_lo + tid] : e_lo + tid) : -1;
     __syncthreads();
 
-    const int wr = tid >> 1, wp = tid & 1;
+    // Conflict-free staging: consecutive lanes write consecutive rows/entries -> 32 distinct banks, 0 conflicts.
+    const int wr = tid & 127, wp = tid >> 7;
     size_t row_off;
     if constexpr (GU) row_off = (wr >= 64 ? L.up_off : (size_t) 0) + (size_t) (blockIdx.y * 64 + (wr & 63)) * wrb;
     else row_off = L.down_off + (size_t) (blockIdx.y * 128 + wr) * wrb;
     I8P const wrowb = blob + row_off;
 
     const bool a_thr = tid < 2 * I8B64_BM;
-    const int ea = tid >> 1, ba = tid & 1;
+    const int ea = tid & (I8B64_BM - 1), ba = tid >> 6;
     I8P const abase = I8_GPTR(A);
     uint32_t a_vo = 0;
     if (a_thr) {
@@ -1195,30 +1248,49 @@ i8b64_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __re
         else { bi = sb; ib = 0; }
         i8_load_bp<T>(wrowb + (size_t) bi * i8_block_bytes(T), ib, r);
     };
-    auto store_w = [&](int st, const uint32_t (&r)[I8NR<T>]) {
+    auto store_w = [&](int b, int st, const uint32_t (&r)[I8NR<T>]) {
         uint32_t q[8], w[I8NW<T>];
         int m0, m1;
         float base;
         i8_pack<T>(r, (2 * st + wp) & 7, w);
-        i8_convert<T>(w, s_grid, (const uint2*) s_sg, kv, q, m0, m1, base);
-        uint4* dst = (uint4*) (s_w + wr * I8B_LD + wp * 8);
-        dst[0] = make_uint4(q[0], q[1], q[2], q[3]);
-        dst[1] = make_uint4(q[4], q[5], q[6], q[7]);
-        *(uint4*) (s_r + (wp * 128 + wr) * 4) = make_uint4((uint32_t) m0, (uint32_t) m1, __float_as_uint(base), 0u);
-    };
-    auto load_a = [&](int st, uint32_t (&ar)[9]) {
-        if (a_thr) {
-            I8P p = abase + (size_t) st * 72 + a_vo;
+        i8_convert<T>(w, grid_p, (const uint2*) s_sg, kv, q, m0, m1, base);
+        uint32_t* dst = s_w + b * SM::SZ_W + wp * 8 * 128 + wr;
 #pragma unroll
-            for (int k = 0; k < 9; ++k) ar[k] = i8_ldw(p + 4 * k);
+        for (int k = 0; k < 8; ++k) dst[k * 128] = q[k];
+        if constexpr (i8_two_scales(T)) {
+            s_r2[b * 256 + wp * 128 + wr] = make_float2(base * (float) m0, base * (float) m1);
+        } else if constexpr (i8_unit_scale(T)) {
+            s_r1[b * 256 + wp * 128 + wr] = base;
+        } else {
+            s_r1[b * 256 + wp * 128 + wr] = base * (float) m0;
         }
     };
-    auto store_a = [&](const uint32_t (&ar)[9]) {
+    auto load_a = [&](int st, uint32_t& ad_raw, uint4& aq0, uint4& aq1) {
         if (a_thr) {
-            uint4* d = (uint4*) (s_a + ea * I8B_LD + ba * 8);
-            d[0] = make_uint4(ar[1], ar[2], ar[3], ar[4]);
-            d[1] = make_uint4(ar[5], ar[6], ar[7], ar[8]);
-            s_ad[ba * I8B64_BM + ea] = __uint_as_float(ar[0]);
+            I8P p = abase + (size_t) st * 72 + a_vo;
+            ad_raw = i8_ldw(p);
+#if defined(__HIPCC__)
+            aq0 = i8_ld128_4(p + 4);
+            aq1 = i8_ld128_4(p + 20);
+#else
+            aq0 = make_uint4(i8_ldw(p + 4), i8_ldw(p + 8), i8_ldw(p + 12), i8_ldw(p + 16));
+            aq1 = make_uint4(i8_ldw(p + 20), i8_ldw(p + 24), i8_ldw(p + 28), i8_ldw(p + 32));
+#endif
+        }
+    };
+    auto store_a = [&](int b, uint32_t ad_raw, const uint4& aq0, const uint4& aq1) {
+        if (a_thr) {
+            const int a_off = b * SM::SZ_A4 + ba * (8 * I8B64_AGRP) + (ea >> 3) * I8B64_AGRP + (ea & 7) * 2;
+#if defined(__HIPCC__)
+            i8_v4u* d = s_a4 + a_off;
+            d[0] = i8_v4u{aq0.x, aq0.y, aq0.z, aq0.w};
+            d[1] = i8_v4u{aq1.x, aq1.y, aq1.z, aq1.w};
+#else
+            uint4* d = s_a4 + a_off;
+            d[0] = aq0;
+            d[1] = aq1;
+#endif
+            s_ad[b * SM::SZ_D + ba * I8B64_BM + ea] = __uint_as_float(ad_raw);
         }
     };
 
@@ -1228,65 +1300,96 @@ i8b64_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __re
 #pragma unroll
         for (int i = 0; i < 4; ++i) acc[j][i] = 0.0f;
 
-    uint32_t wraw[I8NR<T>], ar[9];
-#pragma unroll
-    for (int k = 0; k < 9; ++k) ar[k] = 0;
+    uint32_t wraw[I8NR<T>];
+    uint32_t ad_raw = 0;
+    uint4 aq0 = make_uint4(0, 0, 0, 0), aq1 = make_uint4(0, 0, 0, 0);
     load_w(0, wraw);
-    load_a(0, ar);
-    store_w(0, wraw);
-    store_a(ar);
+    load_a(0, ad_raw, aq0, aq1);
+    store_w(0, 0, wraw);
+    store_a(0, ad_raw, aq0, aq1);
     __syncthreads();
     const int ebase = 8 * wave;
+    int buf = 0;
+
     for (int st = 0; st < ns; ++st) {
-        if (st + 1 < ns) { load_w(st + 1, wraw); load_a(st + 1, ar); }
+        if (st + 1 < ns) { load_w(st + 1, wraw); load_a(st + 1, ad_raw, aq0, aq1); }
+        const uint32_t* const Wb = s_w + buf * SM::SZ_W;
+        const auto* const Ab4 = s_a4 + buf * SM::SZ_A4;
+        const float* const Db = s_ad + buf * SM::SZ_D;
 #pragma unroll 1
         for (int blk = 0; blk < 2; ++blk) {
-            uint4 rc[4], wv[4][2];
+            uint32_t wv[4][8];
+            float sc1[4];
+            float2 sc2[4];
+            const uint32_t* const Wk = Wb + blk * 8 * 128 + lane;
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const int row = lane + 32 * i;
-                rc[i] = *(const uint4*) (s_r + blk * 512 + row * 4);
-                wv[i][0] = *(const uint4*) (s_w + row * I8B_LD + blk * 8);
-                wv[i][1] = *(const uint4*) (s_w + row * I8B_LD + blk * 8 + 4);
+                if constexpr (i8_two_scales(T)) sc2[i] = s_r2[buf * 256 + blk * 128 + row];
+                else sc1[i] = s_r1[buf * 256 + blk * 128 + row];
+#pragma unroll
+                for (int k = 0; k < 8; ++k) wv[i][k] = Wk[k * 128 + 32 * i];
             }
+            const auto* const Ak4 = Ab4 + blk * (8 * I8B64_AGRP) + wave * I8B64_AGRP;
+            const float* const Dk = Db + blk * I8B64_BM + ebase;
+            // Bank-conflict-free Wave64 broadcast ds_read_b128 + split half-subblock software pipeline (0 spills for all formats).
+            auto ac0 = Ak4[0];
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                if (ebase + j < nv) {
-                const int e = ebase + j;
-                const float ax = s_ad[blk * I8B64_BM + e];
-                const uint4 a0 = *(const uint4*) (s_a + e * I8B_LD + blk * 8);
-                const uint4 a1 = *(const uint4*) (s_a + e * I8B_LD + blk * 8 + 4);
+                const float ax = Dk[j];
+                const auto ac1 = Ak4[j * 2 + 1];
+#if defined(__gfx906__)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
+#if defined(__HIPCC__)
+                const uint32_t a0 = ac0[0], a1 = ac0[1], a2 = ac0[2], a3 = ac0[3];
+#else
+                const uint32_t a0 = ac0.x, a1 = ac0.y, a2 = ac0.z, a3 = ac0.w;
+#endif
+                int s0[4];
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    int s0 = i8_dot0((int) wv[i][0].x, (int) a0.x);
-                    s0 = ggml_cuda_dp4a((int) wv[i][0].y, (int) a0.y, s0);
-                    s0 = ggml_cuda_dp4a((int) wv[i][0].z, (int) a0.z, s0);
-                    s0 = ggml_cuda_dp4a((int) wv[i][0].w, (int) a0.w, s0);
-                    int t;
-                    if constexpr (i8_two_scales(T)) {
-                        int s1 = i8_dot0((int) wv[i][1].x, (int) a1.x);
-                        s1 = ggml_cuda_dp4a((int) wv[i][1].y, (int) a1.y, s1);
-                        s1 = ggml_cuda_dp4a((int) wv[i][1].z, (int) a1.z, s1);
-                        s1 = ggml_cuda_dp4a((int) wv[i][1].w, (int) a1.w, s1);
-                        t = __mul24(s1, (int) rc[i].y) + __mul24(s0, (int) rc[i].x);
-                    } else {
-                        s0 = ggml_cuda_dp4a((int) wv[i][1].x, (int) a1.x, s0);
-                        s0 = ggml_cuda_dp4a((int) wv[i][1].y, (int) a1.y, s0);
-                        s0 = ggml_cuda_dp4a((int) wv[i][1].z, (int) a1.z, s0);
-                        s0 = ggml_cuda_dp4a((int) wv[i][1].w, (int) a1.w, s0);
-                        if constexpr (i8_unit_scale(T)) t = s0;
-                        else if constexpr (i8_wide_scale(T)) t = s0 * (int) rc[i].x;
-                        else t = __mul24(s0, (int) rc[i].x);
-                    }
-                    acc[j][i] = fmaf((float) t, __uint_as_float(rc[i].z) * ax, acc[j][i]);
+                    int v = i8_dot0((int) wv[i][0], (int) a0);
+                    v = ggml_cuda_dp4a((int) wv[i][1], (int) a1, v);
+                    v = ggml_cuda_dp4a((int) wv[i][2], (int) a2, v);
+                    s0[i] = ggml_cuda_dp4a((int) wv[i][3], (int) a3, v);
                 }
-            }}
+                if (j + 1 < 8) ac0 = Ak4[(j + 1) * 2 + 0];
+#if defined(__gfx906__)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
+#if defined(__HIPCC__)
+                const uint32_t a4 = ac1[0], a5 = ac1[1], a6 = ac1[2], a7 = ac1[3];
+#else
+                const uint32_t a4 = ac1.x, a5 = ac1.y, a6 = ac1.z, a7 = ac1.w;
+#endif
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    if constexpr (i8_two_scales(T)) {
+                        int s1 = i8_dot0((int) wv[i][4], (int) a4);
+                        s1 = ggml_cuda_dp4a((int) wv[i][5], (int) a5, s1);
+                        s1 = ggml_cuda_dp4a((int) wv[i][6], (int) a6, s1);
+                        s1 = ggml_cuda_dp4a((int) wv[i][7], (int) a7, s1);
+                        acc[j][i] = fmaf(fmaf((float) s1, sc2[i].y, (float) s0[i] * sc2[i].x), ax, acc[j][i]);
+                    } else {
+                        int v = ggml_cuda_dp4a((int) wv[i][4], (int) a4, s0[i]);
+                        v = ggml_cuda_dp4a((int) wv[i][5], (int) a5, v);
+                        v = ggml_cuda_dp4a((int) wv[i][6], (int) a6, v);
+                        v = ggml_cuda_dp4a((int) wv[i][7], (int) a7, v);
+                        acc[j][i] = fmaf((float) v, sc1[i] * ax, acc[j][i]);
+                    }
+                }
+#if defined(__gfx906__)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
+            }
         }
         if (st + 1 < ns) {
+            const int nb = buf ^ 1;
+            store_w(nb, st + 1, wraw);
+            store_a(nb, ad_raw, aq0, aq1);
             __syncthreads();
-            store_w(st + 1, wraw);
-            store_a(ar);
-            __syncthreads();
+            buf = nb;
         }
     }
 
@@ -1299,7 +1402,11 @@ i8b64_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __re
 #pragma unroll
             for (int half = 0; half < 2; ++half) {
                 const float g0 = acc[j][half], u0 = acc[j][2 + half];
+#if defined(__gfx906__)
+                const float h0 = (g0 * __builtin_amdgcn_rcpf(1.0f + __expf(-g0))) * u0;
+#else
                 const float h0 = (g0 / (1.0f + __expf(-g0))) * u0;
+#endif
                 float amax = fabsf(h0);
 #pragma unroll
                 for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));

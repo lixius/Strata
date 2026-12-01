@@ -202,25 +202,29 @@ int main(int argc, char** argv) {
     int device = 0;
     cudaDeviceProp props{};
     ck(cudaGetDevice(&device), "device"); ck(cudaGetDeviceProperties(&props, device), "properties");
-    const bool wmma = strata::kernels::gfx_arch_is_gfx11_wmma(props.gcnArchName) || strata::kernels::gfx_arch_is_gfx12_wmma(props.gcnArchName);
-    std::printf("device=%s chunked=%d wmma=%d\n", props.gcnArchName, !off, wmma);
+    const bool is_gfx906 = strata::kernels::gfx_arch_is(props.gcnArchName, "gfx906");
+    const bool wmma = strata::kernels::gfx_arch_is_gfx11_wmma(props.gcnArchName) ||
+                      strata::kernels::gfx_arch_is_gfx12_wmma(props.gcnArchName) || is_gfx906;
+    const bool is_default = argc > 1 && std::strcmp(argv[1], "--default") == 0;
+    const bool effective_off = off && !(is_default && is_gfx906);
+    std::printf("device=%s chunked=%d wmma=%d\n", props.gcnArchName, !effective_off, wmma);
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) { bench("chunked"); return 0; }
     if (bench_default) { bench("default"); return 0; }
     int failures = 0;
     for (int64_t t : {0, 1, 15, 16, 17, 63, 64, 65, 79, 80, 81, 257, 2051, 16385}) {
-        if (off && t > 2051) continue;
+        if (effective_off && t > 2051) continue;
         const Input in(t, 2, 1, false);
         for (int padding : {0, 8, 1}) {
             if (t > 257 && padding != 8) continue;
             const int ld = ROW + padding;
             const auto ref = run(in, ld, true), got = run(in, ld, false);
-            const bool exact = off || !wmma || t < 64 || ld % 8;
+            const bool exact = effective_off || !wmma || t < 64 || ld % 8;
             failures += !compare(in, ld, ref, got, exact, "dispatch");
             if (t == 65 && padding == 8) failures += !cpu_check(in, ld, got);
             if (t == 257 && padding == 8) failures += !compare(in, ld, got, run(in, ld, false, 129), false, "continuation");
         }
     }
-    if (!off) {
+    if (!effective_off) {
         for (const float decay : {0.f, 0.01f}) {
             const Input in(2051, decay, 16, false);
             failures += !compare(in, ROW + 8, run(in, ROW + 8, true), run(in, ROW + 8, false), !wmma, "weak-decay");

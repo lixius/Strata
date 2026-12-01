@@ -315,7 +315,7 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
     double worst = 0;
     // (tile code, shared-memory limit to pretend: 0 = the device's own).  Tile code 8 is variant B (128 entries); with a 48 KB limit (a Pascal card) the
     // call must fall to a tile that fits, or the format is unsupported there (then the pass is skipped).
-    for (const auto& tl : std::vector<std::pair<int, int>>{{2, 0}, {3, 0}, {4, 0}, {8, 0}, {8, 49152}, {4, 49152}}) {
+    for (const auto& tl : std::vector<std::pair<int, int>>{{2, 0}, {3, 0}, {4, 0}, {6, 0}, {8, 0}, {8, 49152}, {4, 49152}}) {
         const int tm = tl.first;
 #ifdef _WIN32
         _putenv_s("STRATA_I8_TM", std::to_string(tm).c_str());
@@ -383,7 +383,7 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
         }
     }
     set_env("STRATA_I8_SMEM_LIMIT", "0");
-    for (const int tm : {2, 3, 4, 8}) {   // the carved layer of a CPU share (check_carved), the device's own limit
+    for (const int tm : {2, 3, 4, 6, 8}) {   // the carved layer of a CPU share (check_carved), the device's own limit
         set_env("STRATA_I8_TM", std::to_string(tm).c_str());
         check_carved(S, H, FF, s, rng, tm, bad, worst, calls);
     }

@@ -14,8 +14,8 @@
 #    SPEC=8 (strata1 默认 8 -> 95+ tok/s; 原版 DFlash2 默认 6; MTP 默认 4)  DRAFT_CONF=0.50  SPEC_MIN_P=0.7
 #    POOL_WORKERS=18  AUX_CPUS=19,39  PLE_IO=ram  VRAM_RESERVE_MIB=512  CONV_CACHE_MIB=16384
 #    MI50_OC_PROFILE=ultra|balanced|stock (perf-max 时默认 ultra: 1850/1175MHz 275W 1050mV + FCLK=1278MHz)
-#    DENSE_I8=1 (W8A8 INT8 sdot4 预填充; 设 0 回退 FP16)  GR_SPLIT=1  GR_DOWN_ROWS=1
-#    BIT_EXACT=1 (一键回退 100% 比特精确 FP16 预填充 + 非拆分 HC 解码)
+#    DENSE_I8=1 (W8A8 INT8 sdot4 BK=64 预填充; 设 0 回退 FP16)  HC_Q8=1 (Wave64 sdot4 Q8_0 HC)  PA_FAST=1 (Flash QSA)
+#    BIT_EXACT=1 (一键回退 100% 比特精确模式：关闭 dense_i8、HC_Q8、PA_FAST、GDN_CHUNKED 与 GR_SPLIT)
 #    ATTN_DOT2=2 (0=FP32, 1=V_DOT2, 2=V_DOT2+推荐)  DECODE_TIMING=0  PREFILL_TIMING=0
 # =============================================================================
 set -euo pipefail
@@ -87,9 +87,12 @@ HIP_SWIGLU_FUSED="${HIP_SWIGLU_FUSED:-1}"
 PROMPT_F16="${PROMPT_F16:-1}"
 DENSE_I8="${DENSE_I8:-1}"
 DENSE_I8_ROT_BLOCK="${DENSE_I8_ROT_BLOCK:-256}"
-DENSE_I8_MIN_N="${DENSE_I8_MIN_N:-512}"
+DENSE_I8_MIN_N="${DENSE_I8_MIN_N:-256}"
 DENSE_I8_SLICE_MIB="${DENSE_I8_SLICE_MIB:-64}"
 DENSE_I8_SKIP_K="${DENSE_I8_SKIP_K:-}"
+HC_Q8="${HC_Q8:-1}"
+PA_FAST="${PA_FAST:-1}"
+GDN_CHUNKED="${GDN_CHUNKED:-1}"
 GR_SPLIT="${GR_SPLIT:-1}"
 GR_DOWN_ROWS="${GR_DOWN_ROWS:-1}"
 IQ_MT_MIN="${IQ_MT_MIN:-1}"
@@ -106,6 +109,9 @@ ROCBLAS_TABLE="${ROCBLAS_TABLE:-/work/Strata/terminal/tools/hip/gfx906-rocblas-5
 
 if [[ "$BIT_EXACT" == "1" ]]; then
   DENSE_I8=0
+  HC_Q8=0
+  PA_FAST=0
+  GDN_CHUNKED=0
   GR_SPLIT=0
   GR_DOWN_ROWS=0
 fi
@@ -186,6 +192,9 @@ cfg = {
     "STRATA_SELECT_SIMT": "${SELECT_SIMT}",
     "STRATA_ROCBLAS_TUNING": "${ROCBLAS_TABLE}",
     "STRATA_HIP_SWIGLU_FUSED": "${HIP_SWIGLU_FUSED}",
+    "STRATA_HC_Q8": "${HC_Q8}",
+    "STRATA_PA_FAST": "${PA_FAST}",
+    "STRATA_GDN_CHUNKED": "${GDN_CHUNKED}",
     "STRATA_GR_SPLIT": "${GR_SPLIT}",
     "STRATA_GR_DOWN_ROWS": "${GR_DOWN_ROWS}",
     "STRATA_IQ_MT_MIN": "${IQ_MT_MIN}",

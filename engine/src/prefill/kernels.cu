@@ -2237,6 +2237,587 @@ bool gdn_rec_wmma(float* state, const float* h, const float* gate, const float* 
                                                    eps, y16, T, ld16);
     return true;
 }
+
+#if defined(STRATA_HIP_GFX906)
+// gfx906 (MI50 / Vega20) WY chunked GDN recurrence (G906_CH = 32):
+// - Prep: exact FP32 Gram (k.k, q.k via XOR-swizzled float4 LDS, 32 KB -> 2 blocks/CU), register-resident forward
+//   substitution for T = (I + A)^-1, exact FP32 P and gamma stored in y scratch ([nch][HV][2080] floats, <= 75% of y
+//   for all T >= 64, zero extra VRAM).
+// - Scan: 48 blocks (1 wave on 60 CUs), 256 threads (1 wave/SIMD -> full 256 VGPRs, 0 spills, 58.3 KB LDS).
+//   K*S0, Q*S0, and K^T*Dd run on gfx906 v_dot2_f32_f16 (28.4 TFLOP/s) with dynamic power-of-2 scaling of S and Dd;
+//   T*Y and P*D run in exact FP32 with paired triangular load balancing; RMSNorm + sigmoid(z) -> y16 is fused with
+//   barrier-free 32-lane sub-warp DPP reduction.
+constexpr int G906_CH = 32;
+constexpr int G906_TP = G906_CH + 1;
+constexpr int G906_VPK = HV / HK;
+constexpr int G906_BLK_FLOATS = 2 * G906_CH * G906_CH + G906_CH;   // 2080 floats = 8320 B (128B-aligned) per (chunk, vh)
+static_assert(G906_BLK_FLOATS == 2080, "gdn906: expected 2080 floats per (chunk, vh)");
+
+__device__ __forceinline__ void gdn906_lds_wait() {
+#if defined(__gfx906__)
+    __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void gdn906_lds_barrier() {
+#if defined(__gfx906__)
+    __asm__ volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
+__device__ __forceinline__ float gdn906_wave64_max(float v) {
+    v = fmaxf(v, __shfl_xor(v, 1, 64));
+    v = fmaxf(v, __shfl_xor(v, 2, 64));
+    v = fmaxf(v, __shfl_xor(v, 4, 64));
+    v = fmaxf(v, __shfl_xor(v, 8, 64));
+    v = fmaxf(v, __shfl_xor(v, 16, 64));
+    v = fmaxf(v, __shfl_xor(v, 32, 64));
+    return v;
+}
+__device__ __forceinline__ float gdn906_sub32_sum(float v) {
+    v += __shfl_xor(v, 1, 32);
+    v += __shfl_xor(v, 2, 32);
+    v += __shfl_xor(v, 4, 32);
+    v += __shfl_xor(v, 8, 32);
+    v += __shfl_xor(v, 16, 32);
+    return v;
+}
+__device__ __forceinline__ int gdn906_scale_exp(float m) {
+    if (m == 0.0f) return 0;
+    const int e = 14 - ((__float_as_int(m) >> 23) - 127);
+    return e < -60 ? -60 : (e > 60 ? 60 : e);
+}
+__device__ __forceinline__ float gdn906_pow2(int e) {
+    return __int_as_float((e + 127) << 23);
+}
+__device__ __forceinline__ uint32_t gdn906_pack_h2(float a, float b) {
+    const __half2 h = __floats2half2_rn(a, b);
+    return __builtin_bit_cast(uint32_t, h);
+}
+__device__ __forceinline__ float gdn906_fdot2(uint32_t a, uint32_t b, float c) {
+#if defined(__gfx906__)
+    using h2_t = _Float16 __attribute__((ext_vector_type(2)));
+    return __builtin_amdgcn_fdot2(__builtin_bit_cast(h2_t, a), __builtin_bit_cast(h2_t, b), c, false);
+#else
+    (void) a; (void) b; return c;
+#endif
+}
+__device__ __forceinline__ float gdn906_sigm(float x) {
+#if defined(__gfx906__)
+    return __builtin_amdgcn_rcpf(1.0f + __expf(-x));
+#else
+    return 1.0f / (1.0f + __expf(-x));
+#endif
+}
+
+__global__ void __launch_bounds__(256, 2)
+gdn_chunk_prep_gfx906_kernel(const float* __restrict__ h, const float* __restrict__ gate,
+                             const float* __restrict__ beta, float* __restrict__ y_tp, int64_t T) {
+    // 32,768 B exact static LDS -> 2 blocks/CU on gfx906.
+    union PrepSmem {
+        struct {
+            float sk[G906_CH][S];   // 16,384 B (XOR-swizzled on float4 index)
+            float sq[G906_CH][S];   // 16,384 B (XOR-swizzled on float4 index)
+        } kq;
+        struct {
+            float skk[G906_CH * G906_TP];          // 4,224 B
+            float sqk[G906_CH * G906_TP];          // 4,224 B
+            float sa[G906_VPK * G906_CH * G906_CH]; // 12,288 B (stride 32 -> 16B-aligned float4 broadcast reads!)
+        } mat;
+    };
+    __shared__ __align__(16) PrepSmem sm;
+
+    const int qh = blockIdx.x, ch = blockIdx.y;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int64_t tb = (int64_t) ch * G906_CH;
+    const int n = (int) min((int64_t) G906_CH, T - tb);
+
+    {   // Stage k and q with 128-bit coalesced loads and XOR-swizzled conflict-free LDS stores.
+        float4 kv[4], qv[4];
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const int p = tid + 256 * m;
+            const int t = p >> 5, r4 = p & 31;
+            if (t < n) {
+                const float* row = h + (tb + t) * C;
+                kv[m] = *reinterpret_cast<const float4*>(row + HK * S + qh * S + 4 * r4);
+                qv[m] = *reinterpret_cast<const float4*>(row + qh * S + 4 * r4);
+            } else {
+                kv[m] = make_float4(0.f, 0.f, 0.f, 0.f);
+                qv[m] = make_float4(0.f, 0.f, 0.f, 0.f);
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const int p = tid + 256 * m;
+            const int t = p >> 5, r4 = p & 31;
+            const int c4 = 4 * (r4 ^ t);
+            *reinterpret_cast<float4*>(&sm.kq.sk[t][c4]) = kv[m];
+            *reinterpret_cast<float4*>(&sm.kq.sq[t][c4]) = qv[m];
+        }
+    }
+    gdn906_lds_barrier();
+
+    float kk[4] = {}, qk[4] = {};
+    for (int r4 = 0; r4 < S / 4; ++r4) {
+        const float4 ki = *reinterpret_cast<const float4*>(&sm.kq.sk[lane][4 * (r4 ^ lane)]);
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const int tm_row = warp + 8 * m;
+            const int c4 = 4 * (r4 ^ tm_row);
+            const float4 kt = *reinterpret_cast<const float4*>(&sm.kq.sk[tm_row][c4]);
+            const float4 qt = *reinterpret_cast<const float4*>(&sm.kq.sq[tm_row][c4]);
+            kk[m] = fmaf(kt.x, ki.x, fmaf(kt.y, ki.y, fmaf(kt.z, ki.z, fmaf(kt.w, ki.w, kk[m]))));
+            qk[m] = fmaf(qt.x, ki.x, fmaf(qt.y, ki.y, fmaf(qt.z, ki.z, fmaf(qt.w, ki.w, qk[m]))));
+        }
+    }
+    gdn906_lds_barrier();
+
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        const int tm_row = warp + 8 * m;
+        sm.mat.skk[tm_row * G906_TP + lane] = lane <= tm_row ? kk[m] : 0.0f;
+        sm.mat.sqk[tm_row * G906_TP + lane] = lane <= tm_row ? qk[m] : 0.0f;
+    }
+    gdn906_lds_barrier();
+
+    if (warp >= 2 * G906_VPK) return;
+    const int j = warp % G906_VPK, vh = qh + j * HK, i = lane;
+    const float b = i < n ? beta[(tb + i) * HV + vh] : 0.0f;
+    float gam = i < n ? gate[(tb + i) * HV + vh] : 0.0f;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const float u = __shfl_up(gam, o, 32);
+        if (i >= o) gam += u;
+    }
+
+    float* blk = y_tp + ((int64_t) ch * HV + vh) * G906_BLK_FLOATS;
+    if (warp >= G906_VPK) {
+        float* P_ = blk + G906_CH * G906_CH;
+        for (int t = 0; t < G906_CH; ++t) {
+            const float gt = __shfl(gam, t, 32);
+            P_[t * G906_CH + i] = i <= t ? __expf(gt - gam) * sm.mat.sqk[t * G906_TP + i] : 0.0f;
+        }
+        blk[2 * G906_CH * G906_CH + i] = gam;
+        return;
+    }
+
+    float* a = sm.mat.sa + j * G906_CH * G906_CH;
+    for (int t = 0; t < G906_CH; ++t) {
+        const float gt = __shfl(gam, t, 32);
+        const float bt = __shfl(b, t, 32);
+        a[t * G906_CH + i] = i < t ? bt * __expf(gt - gam) * sm.mat.skk[t * G906_TP + i] : 0.0f;
+    }
+    gdn906_lds_wait();
+
+    float tv[G906_CH];
+    tv[0] = i == 0 ? 1.0f : 0.0f;
+#pragma unroll
+    for (int t = 1; t < G906_CH; ++t) {
+        float v = 0.0f;
+        const float* ar = a + t * G906_CH;
+        const int n4 = t >> 2;
+#pragma unroll
+        for (int k4 = 0; k4 < n4; ++k4) {
+            const float4 av = *reinterpret_cast<const float4*>(ar + 4 * k4);
+            v = fmaf(-av.x, tv[4 * k4 + 0], v);
+            v = fmaf(-av.y, tv[4 * k4 + 1], v);
+            v = fmaf(-av.z, tv[4 * k4 + 2], v);
+            v = fmaf(-av.w, tv[4 * k4 + 3], v);
+        }
+#pragma unroll
+        for (int k = n4 * 4; k < t; ++k) v = fmaf(-ar[k], tv[k], v);
+        tv[t] = i < t ? v : (i == t ? 1.0f : 0.0f);
+    }
+    float* __restrict__ T_ = blk;
+#pragma unroll
+    for (int t = 0; t < G906_CH; ++t) T_[t * G906_CH + i] = tv[t];
+}
+
+__global__ void __launch_bounds__(512, 2)
+gdn_chunk_scan_gfx906_kernel(float* __restrict__ state, const float* __restrict__ h,
+                             const float* __restrict__ beta, const float* __restrict__ z_g,
+                             const float* __restrict__ gamma, const float* __restrict__ y_tp,
+                             float eps, uint16_t* __restrict__ y16, int64_t nch, int64_t T, int64_t ld16) {
+    // 58,272 B static LDS (<= 65,536 B, 1 block/CU = 512 threads = 2 waves/SIMD, <= 128 VGPRs, 0 spills).
+    union PhaseBuf {
+        struct {
+            uint32_t S_h[S / 2][S];             // 32,768 B: half2(S[2*r2, c], S[2*r2+1, c]) * scale_s
+            uint32_t K_h[G906_CH][S / 2];       //  8,192 B: half2(K[t, 2*r2], K[t, 2*r2+1]) * 256
+            uint32_t Q_h[G906_CH][S / 2];       //  8,192 B: half2(Q[t, 2*r2], Q[t, 2*r2+1]) * 256
+        } p1;                                   // 49,152 B
+        struct {
+            float Y_s[G906_CH][S];              // 16,384 B
+            float D_s[G906_CH][S];              // 16,384 B
+            uint32_t Dd_T[G906_CH / 2][S];      //  8,192 B: half2(Dd[2*t2, c], Dd[2*t2+1, c]) * scale_d
+            float T_s[G906_CH][G906_CH];        //  4,096 B: staged T for zero-global-load Phase 2a
+            float P_s[G906_CH][G906_CH];        //  4,096 B: staged P for zero-global-load Phase 2b
+        } p2;                                   // 49,152 B exact overlay
+    };
+    __shared__ __align__(16) PhaseBuf pb;
+    __shared__ __align__(16) uint32_t K_T[G906_CH / 2][S];   // 8,192 B: half2(K[2*t2, r], K[2*t2+1, r]) * 256
+    __shared__ __align__(16) float sgam[S];                  //   512 B
+    __shared__ float sg[G906_CH], sexpg[G906_CH], sbeta[G906_CH], sscale[8];
+
+    const int vh = blockIdx.x, qh = vh % HK;
+    const int tid = threadIdx.x;
+    const int sr = tid >> 5, cg = tid & 31;      // 16 row-groups x 32 col-groups (4 cols each)
+    const int w = tid >> 6, half = sr & 1;       // 8 Wave64s, 2 halves per wave
+    const int tok0 = 2 * w + half;               // 0..15 (even in half=0, odd in half=1)
+    const int tok1 = 30 - 2 * w + half;          // 16..31 (even in half=0, odd in half=1)
+    const int te = 2 * sr, to = 2 * sr + 1;      // staging token pair
+    const size_t rs = (size_t) HV * S;
+    const float out_scale = rsqrtf((float) S);
+
+    // Load initial state s[8][4] (rows 8*sr..+7, cols 4*cg..+3) and compute initial max|S|.
+    float s[8][4];
+    float local_max_s = 0.0f;
+#pragma unroll
+    for (int ri = 0; ri < 8; ++ri) {
+        const float4 sv = *reinterpret_cast<const float4*>(state + (size_t) (8 * sr + ri) * rs + (size_t) vh * S + 4 * cg);
+        s[ri][0] = sv.x; s[ri][1] = sv.y; s[ri][2] = sv.z; s[ri][3] = sv.w;
+        local_max_s = fmaxf(local_max_s, fmaxf(fmaxf(fabsf(sv.x), fabsf(sv.y)), fmaxf(fabsf(sv.z), fabsf(sv.w))));
+    }
+    if (tid < S) sgam[tid] = gamma[tid];
+    {
+        const float wm = gdn906_wave64_max(local_max_s);
+        if ((tid & 63) == 0) sscale[w] = wm;
+    }
+    gdn906_lds_barrier();
+
+    for (int64_t ch = 0; ch < nch; ++ch) {
+        const int64_t c_t0 = ch * G906_CH;
+        const int n = (int) min((int64_t) G906_CH, T - c_t0);
+        const float* blk = y_tp + (ch * HV + vh) * G906_BLK_FLOATS;
+
+        // ---- Stage 0: issue K/Q/G/beta global loads first, hide behind S_h packing ----
+        float4 ke_p = {}, ko_p = {}, qe_p = {}, qo_p = {};
+        if (te < n) {
+            const float* he = h + (c_t0 + te) * C;
+            ke_p = *reinterpret_cast<const float4*>(he + HK * S + qh * S + 4 * cg);
+            qe_p = *reinterpret_cast<const float4*>(he + qh * S + 4 * cg);
+        }
+        if (to < n) {
+            const float* ho = h + (c_t0 + to) * C;
+            ko_p = *reinterpret_cast<const float4*>(ho + HK * S + qh * S + 4 * cg);
+            qo_p = *reinterpret_cast<const float4*>(ho + qh * S + 4 * cg);
+        }
+        float g_p = 0.0f, b_p = 0.0f;
+        if (tid < G906_CH) {
+            g_p = blk[2 * G906_CH * G906_CH + tid];
+            b_p = tid < n ? beta[(c_t0 + tid) * HV + vh] : 0.0f;
+        }
+
+        const float bmax_s = fmaxf(fmaxf(fmaxf(sscale[0], sscale[1]), fmaxf(sscale[2], sscale[3])),
+                                   fmaxf(fmaxf(sscale[4], sscale[5]), fmaxf(sscale[6], sscale[7])));
+        const int es = gdn906_scale_exp(bmax_s);
+        const float scale_s = bmax_s > 0.0f ? gdn906_pow2(es) : 0.0f;
+        const float unscale_s = bmax_s > 0.0f ? gdn906_pow2(-8 - es) : 0.0f;
+
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int r2 = 4 * sr + u;
+            *reinterpret_cast<uint4*>(&pb.p1.S_h[r2][4 * cg]) = make_uint4(
+                gdn906_pack_h2(s[2 * u][0] * scale_s, s[2 * u + 1][0] * scale_s),
+                gdn906_pack_h2(s[2 * u][1] * scale_s, s[2 * u + 1][1] * scale_s),
+                gdn906_pack_h2(s[2 * u][2] * scale_s, s[2 * u + 1][2] * scale_s),
+                gdn906_pack_h2(s[2 * u][3] * scale_s, s[2 * u + 1][3] * scale_s));
+        }
+
+        const float ksc = 256.0f;
+        ke_p.x *= ksc; ke_p.y *= ksc; ke_p.z *= ksc; ke_p.w *= ksc;
+        ko_p.x *= ksc; ko_p.y *= ksc; ko_p.z *= ksc; ko_p.w *= ksc;
+        *reinterpret_cast<uint2*>(&pb.p1.K_h[te][2 * cg]) =
+            make_uint2(gdn906_pack_h2(ke_p.x, ke_p.y), gdn906_pack_h2(ke_p.z, ke_p.w));
+        *reinterpret_cast<uint2*>(&pb.p1.K_h[to][2 * cg]) =
+            make_uint2(gdn906_pack_h2(ko_p.x, ko_p.y), gdn906_pack_h2(ko_p.z, ko_p.w));
+        *reinterpret_cast<uint2*>(&pb.p1.Q_h[te][2 * cg]) =
+            make_uint2(gdn906_pack_h2(qe_p.x * ksc, qe_p.y * ksc), gdn906_pack_h2(qe_p.z * ksc, qe_p.w * ksc));
+        *reinterpret_cast<uint2*>(&pb.p1.Q_h[to][2 * cg]) =
+            make_uint2(gdn906_pack_h2(qo_p.x * ksc, qo_p.y * ksc), gdn906_pack_h2(qo_p.z * ksc, qo_p.w * ksc));
+        *reinterpret_cast<uint4*>(&K_T[sr][4 * cg]) = make_uint4(
+            gdn906_pack_h2(ke_p.x, ko_p.x), gdn906_pack_h2(ke_p.y, ko_p.y),
+            gdn906_pack_h2(ke_p.z, ko_p.z), gdn906_pack_h2(ke_p.w, ko_p.w));
+
+        if (tid < G906_CH) {
+            sg[tid] = g_p;
+            sexpg[tid] = __expf(g_p);
+            sbeta[tid] = b_p;
+        }
+        gdn906_lds_barrier();   // Barrier 1: S_h, K_h, Q_h, K_T, scalars ready
+
+        // ---- Phase 1: X = K * S0 and QS = Q * S0 on v_dot2_f32_f16 (low VGPR, 2 waves/SIMD) ----
+        float x0[4] = {}, x1[4] = {}, qs0[4] = {}, qs1[4] = {};
+        if (bmax_s > 0.0f) {
+            for (int r8 = 0; r8 < S / 8; ++r8) {
+                const uint4 k0c = *reinterpret_cast<const uint4*>(&pb.p1.K_h[tok0][4 * r8]);
+                const uint4 k1c = *reinterpret_cast<const uint4*>(&pb.p1.K_h[tok1][4 * r8]);
+                const uint4 q0c = *reinterpret_cast<const uint4*>(&pb.p1.Q_h[tok0][4 * r8]);
+                const uint4 q1c = *reinterpret_cast<const uint4*>(&pb.p1.Q_h[tok1][4 * r8]);
+                const uint32_t ka0[4] = {k0c.x, k0c.y, k0c.z, k0c.w};
+                const uint32_t ka1[4] = {k1c.x, k1c.y, k1c.z, k1c.w};
+                const uint32_t qa0[4] = {q0c.x, q0c.y, q0c.z, q0c.w};
+                const uint32_t qa1[4] = {q1c.x, q1c.y, q1c.z, q1c.w};
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const uint4 sv = *reinterpret_cast<const uint4*>(&pb.p1.S_h[4 * r8 + u][4 * cg]);
+                    x0[0]  = gdn906_fdot2(ka0[u], sv.x, x0[0]);
+                    x0[1]  = gdn906_fdot2(ka0[u], sv.y, x0[1]);
+                    x0[2]  = gdn906_fdot2(ka0[u], sv.z, x0[2]);
+                    x0[3]  = gdn906_fdot2(ka0[u], sv.w, x0[3]);
+                    x1[0]  = gdn906_fdot2(ka1[u], sv.x, x1[0]);
+                    x1[1]  = gdn906_fdot2(ka1[u], sv.y, x1[1]);
+                    x1[2]  = gdn906_fdot2(ka1[u], sv.z, x1[2]);
+                    x1[3]  = gdn906_fdot2(ka1[u], sv.w, x1[3]);
+                    qs0[0] = gdn906_fdot2(qa0[u], sv.x, qs0[0]);
+                    qs0[1] = gdn906_fdot2(qa0[u], sv.y, qs0[1]);
+                    qs0[2] = gdn906_fdot2(qa0[u], sv.z, qs0[2]);
+                    qs0[3] = gdn906_fdot2(qa0[u], sv.w, qs0[3]);
+                    qs1[0] = gdn906_fdot2(qa1[u], sv.x, qs1[0]);
+                    qs1[1] = gdn906_fdot2(qa1[u], sv.y, qs1[1]);
+                    qs1[2] = gdn906_fdot2(qa1[u], sv.z, qs1[2]);
+                    qs1[3] = gdn906_fdot2(qa1[u], sv.w, qs1[3]);
+                }
+            }
+        }
+
+        // Load T, P, and v right before Barrier 2 (overlaps global latency with Barrier 2!).
+        const float2 t_ld = *reinterpret_cast<const float2*>(blk + 2 * tid);
+        const float2 p_ld = *reinterpret_cast<const float2*>(blk + G906_CH * G906_CH + 2 * tid);
+        const float4 v0 = tok0 < n
+            ? *reinterpret_cast<const float4*>(h + (c_t0 + tok0) * C + 2 * HK * S + vh * S + 4 * cg)
+            : make_float4(0.f, 0.f, 0.f, 0.f);
+        const float4 v1 = tok1 < n
+            ? *reinterpret_cast<const float4*>(h + (c_t0 + tok1) * C + 2 * HK * S + vh * S + 4 * cg)
+            : make_float4(0.f, 0.f, 0.f, 0.f);
+        gdn906_lds_barrier();   // Barrier 2: all waves done reading S_h, K_h, Q_h
+
+        // ---- Phase 2a: stage Y_s, T_s, P_s -> D = T * Y (exact FP32, zero global loads!) ----
+        {
+            const float bt0 = sbeta[tok0], sc0 = sexpg[tok0] * unscale_s;
+            const float bt1 = sbeta[tok1], sc1 = sexpg[tok1] * unscale_s;
+            *reinterpret_cast<float4*>(&pb.p2.Y_s[tok0][4 * cg]) =
+                make_float4(bt0 * (v0.x - sc0 * x0[0]), bt0 * (v0.y - sc0 * x0[1]),
+                            bt0 * (v0.z - sc0 * x0[2]), bt0 * (v0.w - sc0 * x0[3]));
+            *reinterpret_cast<float4*>(&pb.p2.Y_s[tok1][4 * cg]) =
+                make_float4(bt1 * (v1.x - sc1 * x1[0]), bt1 * (v1.y - sc1 * x1[1]),
+                            bt1 * (v1.z - sc1 * x1[2]), bt1 * (v1.w - sc1 * x1[3]));
+            qs0[0] *= sc0; qs0[1] *= sc0; qs0[2] *= sc0; qs0[3] *= sc0;
+            qs1[0] *= sc1; qs1[1] *= sc1; qs1[2] *= sc1; qs1[3] *= sc1;
+        }
+        *reinterpret_cast<float2*>(&pb.p2.T_s[0][0] + 2 * tid) = t_ld;
+        *reinterpret_cast<float2*>(&pb.p2.P_s[0][0] + 2 * tid) = p_ld;
+        gdn906_lds_barrier();   // Barrier 3: Y_s, T_s, P_s ready
+
+        float d0[4] = {}, d1[4] = {};
+        {
+            const float* Tr0 = pb.p2.T_s[tok0];
+            const float* Tr1 = pb.p2.T_s[tok1];
+            for (int i2 = 0; i2 <= w; ++i2) {
+                const int i = 2 * i2;
+                const float4 ya = *reinterpret_cast<const float4*>(&pb.p2.Y_s[i][4 * cg]);
+                const float4 yb = *reinterpret_cast<const float4*>(&pb.p2.Y_s[i + 1][4 * cg]);
+                const float2 t0 = *reinterpret_cast<const float2*>(Tr0 + i);
+                const float2 t1 = *reinterpret_cast<const float2*>(Tr1 + i);
+                d0[0] = fmaf(t0.y, yb.x, fmaf(t0.x, ya.x, d0[0]));
+                d0[1] = fmaf(t0.y, yb.y, fmaf(t0.x, ya.y, d0[1]));
+                d0[2] = fmaf(t0.y, yb.z, fmaf(t0.x, ya.z, d0[2]));
+                d0[3] = fmaf(t0.y, yb.w, fmaf(t0.x, ya.w, d0[3]));
+                d1[0] = fmaf(t1.y, yb.x, fmaf(t1.x, ya.x, d1[0]));
+                d1[1] = fmaf(t1.y, yb.y, fmaf(t1.x, ya.y, d1[1]));
+                d1[2] = fmaf(t1.y, yb.z, fmaf(t1.x, ya.z, d1[2]));
+                d1[3] = fmaf(t1.y, yb.w, fmaf(t1.x, ya.w, d1[3]));
+            }
+            for (int i2 = w + 1; i2 <= 15 - w; ++i2) {
+                const int i = 2 * i2;
+                const float4 ya = *reinterpret_cast<const float4*>(&pb.p2.Y_s[i][4 * cg]);
+                const float4 yb = *reinterpret_cast<const float4*>(&pb.p2.Y_s[i + 1][4 * cg]);
+                const float2 t1 = *reinterpret_cast<const float2*>(Tr1 + i);
+                d1[0] = fmaf(t1.y, yb.x, fmaf(t1.x, ya.x, d1[0]));
+                d1[1] = fmaf(t1.y, yb.y, fmaf(t1.x, ya.y, d1[1]));
+                d1[2] = fmaf(t1.y, yb.z, fmaf(t1.x, ya.z, d1[2]));
+                d1[3] = fmaf(t1.y, yb.w, fmaf(t1.x, ya.w, d1[3]));
+            }
+        }
+
+        *reinterpret_cast<float4*>(&pb.p2.D_s[tok0][4 * cg]) = make_float4(d0[0], d0[1], d0[2], d0[3]);
+        *reinterpret_cast<float4*>(&pb.p2.D_s[tok1][4 * cg]) = make_float4(d1[0], d1[1], d1[2], d1[3]);
+
+        const float gL = sg[G906_CH - 1];
+        const float f0 = tok0 < n ? __expf(gL - sg[tok0]) : 0.0f;
+        const float f1 = tok1 < n ? __expf(gL - sg[tok1]) : 0.0f;
+        const float dd0[4] = {f0 * d0[0], f0 * d0[1], f0 * d0[2], f0 * d0[3]};
+        const float dd1[4] = {f1 * d1[0], f1 * d1[1], f1 * d1[2], f1 * d1[3]};
+        {
+            const float m0 = fmaxf(fmaxf(fabsf(dd0[0]), fabsf(dd0[1])), fmaxf(fabsf(dd0[2]), fabsf(dd0[3])));
+            const float m1 = fmaxf(fmaxf(fabsf(dd1[0]), fabsf(dd1[1])), fmaxf(fabsf(dd1[2]), fabsf(dd1[3])));
+            const float wm = gdn906_wave64_max(fmaxf(m0, m1));
+            if ((tid & 63) == 0) sscale[w] = wm;
+        }
+        // Issue z global loads right before Barrier 4.
+        const float4 z0 = tok0 < n
+            ? *reinterpret_cast<const float4*>(z_g + (c_t0 + tok0) * (int64_t) HV * S + vh * S + 4 * cg)
+            : make_float4(0.f, 0.f, 0.f, 0.f);
+        const float4 z1 = tok1 < n
+            ? *reinterpret_cast<const float4*>(z_g + (c_t0 + tok1) * (int64_t) HV * S + vh * S + 4 * cg)
+            : make_float4(0.f, 0.f, 0.f, 0.f);
+        gdn906_lds_barrier();   // Barrier 4: D_s and sscale[0..7] ready
+
+        // ---- Phase 2b: O = exp(g)*QS + P*D + fused RMSNorm*sigmoid(z) -> y16 + pack Dd_T ----
+        {
+            const float* Pr0 = pb.p2.P_s[tok0];
+            const float* Pr1 = pb.p2.P_s[tok1];
+            for (int i2 = 0; i2 <= w; ++i2) {
+                const int i = 2 * i2;
+                const float4 da = *reinterpret_cast<const float4*>(&pb.p2.D_s[i][4 * cg]);
+                const float4 db = *reinterpret_cast<const float4*>(&pb.p2.D_s[i + 1][4 * cg]);
+                const float2 p0 = *reinterpret_cast<const float2*>(Pr0 + i);
+                const float2 p1 = *reinterpret_cast<const float2*>(Pr1 + i);
+                qs0[0] = fmaf(p0.y, db.x, fmaf(p0.x, da.x, qs0[0]));
+                qs0[1] = fmaf(p0.y, db.y, fmaf(p0.x, da.y, qs0[1]));
+                qs0[2] = fmaf(p0.y, db.z, fmaf(p0.x, da.z, qs0[2]));
+                qs0[3] = fmaf(p0.y, db.w, fmaf(p0.x, da.w, qs0[3]));
+                qs1[0] = fmaf(p1.y, db.x, fmaf(p1.x, da.x, qs1[0]));
+                qs1[1] = fmaf(p1.y, db.y, fmaf(p1.x, da.y, qs1[1]));
+                qs1[2] = fmaf(p1.y, db.z, fmaf(p1.x, da.z, qs1[2]));
+                qs1[3] = fmaf(p1.y, db.w, fmaf(p1.x, da.w, qs1[3]));
+            }
+            for (int i2 = w + 1; i2 <= 15 - w; ++i2) {
+                const int i = 2 * i2;
+                const float4 da = *reinterpret_cast<const float4*>(&pb.p2.D_s[i][4 * cg]);
+                const float4 db = *reinterpret_cast<const float4*>(&pb.p2.D_s[i + 1][4 * cg]);
+                const float2 p1 = *reinterpret_cast<const float2*>(Pr1 + i);
+                qs1[0] = fmaf(p1.y, db.x, fmaf(p1.x, da.x, qs1[0]));
+                qs1[1] = fmaf(p1.y, db.y, fmaf(p1.x, da.y, qs1[1]));
+                qs1[2] = fmaf(p1.y, db.z, fmaf(p1.x, da.z, qs1[2]));
+                qs1[3] = fmaf(p1.y, db.w, fmaf(p1.x, da.w, qs1[3]));
+            }
+        }
+
+        const float4 gam4 = *reinterpret_cast<const float4*>(&sgam[4 * cg]);
+        if (tok0 < n) {
+            const float o0 = qs0[0] * out_scale, o1 = qs0[1] * out_scale;
+            const float o2 = qs0[2] * out_scale, o3 = qs0[3] * out_scale;
+            const float ss = gdn906_sub32_sum(o0 * o0 + o1 * o1 + o2 * o2 + o3 * o3);
+            const float inv = rsqrtf(ss * (1.0f / (float) S) + eps);
+            const uint32_t out0 = gdn906_pack_h2(o0 * inv * gam4.x * gdn906_sigm(z0.x),
+                                                 o1 * inv * gam4.y * gdn906_sigm(z0.y));
+            const uint32_t out1 = gdn906_pack_h2(o2 * inv * gam4.z * gdn906_sigm(z0.z),
+                                                 o3 * inv * gam4.w * gdn906_sigm(z0.w));
+            *reinterpret_cast<uint2*>(y16 + (c_t0 + tok0) * ld16 + vh * S + 4 * cg) = make_uint2(out0, out1);
+        }
+        if (tok1 < n) {
+            const float o0 = qs1[0] * out_scale, o1 = qs1[1] * out_scale;
+            const float o2 = qs1[2] * out_scale, o3 = qs1[3] * out_scale;
+            const float ss = gdn906_sub32_sum(o0 * o0 + o1 * o1 + o2 * o2 + o3 * o3);
+            const float inv = rsqrtf(ss * (1.0f / (float) S) + eps);
+            const uint32_t out0 = gdn906_pack_h2(o0 * inv * gam4.x * gdn906_sigm(z1.x),
+                                                 o1 * inv * gam4.y * gdn906_sigm(z1.y));
+            const uint32_t out1 = gdn906_pack_h2(o2 * inv * gam4.z * gdn906_sigm(z1.z),
+                                                 o3 * inv * gam4.w * gdn906_sigm(z1.w));
+            *reinterpret_cast<uint2*>(y16 + (c_t0 + tok1) * ld16 + vh * S + 4 * cg) = make_uint2(out0, out1);
+        }
+
+        const float bmax_d = fmaxf(fmaxf(fmaxf(sscale[0], sscale[1]), fmaxf(sscale[2], sscale[3])),
+                                   fmaxf(fmaxf(sscale[4], sscale[5]), fmaxf(sscale[6], sscale[7])));
+        const int ed = gdn906_scale_exp(bmax_d);
+        const float scale_d = bmax_d > 0.0f ? gdn906_pow2(ed) : 0.0f;
+        const float unscale_d = bmax_d > 0.0f ? gdn906_pow2(-8 - ed) : 0.0f;
+        if (bmax_d > 0.0f) {
+            uint32_t pk[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float d0_o = __shfl_xor(dd0[i], 32, 64);
+                const float d1_o = __shfl_xor(dd1[i], 32, 64);
+                const float ev = half ? d1_o : dd0[i];
+                const float od = half ? dd1[i] : d0_o;
+                pk[i] = gdn906_pack_h2(ev * scale_d, od * scale_d);
+            }
+            *reinterpret_cast<uint4*>(&pb.p2.Dd_T[half ? (15 - w) : w][4 * cg]) =
+                make_uint4(pk[0], pk[1], pk[2], pk[3]);
+        }
+        gdn906_lds_barrier();   // Barrier 5: Dd_T ready
+
+        // ---- Phase 3: S = eL * S + (K_T * Dd_T) * unscale_d in-place on s[8][4] (0 spills!) ----
+        const float eL = sexpg[G906_CH - 1];
+        local_max_s = 0.0f;
+        const float inv_unscale_d = bmax_d > 0.0f ? gdn906_pow2(8 + ed) : 0.0f;
+        if (bmax_d > 0.0f && eL * bmax_s * inv_unscale_d < 1.0e30f) {
+            const float pre = eL * inv_unscale_d;
+#pragma unroll
+            for (int ri = 0; ri < 8; ++ri) {
+#pragma unroll
+                for (int ci = 0; ci < 4; ++ci) s[ri][ci] *= pre;
+            }
+#pragma unroll
+            for (int t2 = 0; t2 < G906_CH / 2; ++t2) {
+                const uint4 kac = *reinterpret_cast<const uint4*>(&K_T[t2][8 * sr]);
+                const uint4 kbc = *reinterpret_cast<const uint4*>(&K_T[t2][8 * sr + 4]);
+                const uint4 dac = *reinterpret_cast<const uint4*>(&pb.p2.Dd_T[t2][4 * cg]);
+                const uint32_t kv[8] = {kac.x, kac.y, kac.z, kac.w, kbc.x, kbc.y, kbc.z, kbc.w};
+#pragma unroll
+                for (int ri = 0; ri < 8; ++ri) {
+                    s[ri][0] = gdn906_fdot2(kv[ri], dac.x, s[ri][0]);
+                    s[ri][1] = gdn906_fdot2(kv[ri], dac.y, s[ri][1]);
+                    s[ri][2] = gdn906_fdot2(kv[ri], dac.z, s[ri][2]);
+                    s[ri][3] = gdn906_fdot2(kv[ri], dac.w, s[ri][3]);
+                }
+            }
+#pragma unroll
+            for (int ri = 0; ri < 8; ++ri) {
+#pragma unroll
+                for (int ci = 0; ci < 4; ++ci) {
+                    s[ri][ci] *= unscale_d;
+                    local_max_s = fmaxf(local_max_s, fabsf(s[ri][ci]));
+                }
+            }
+        } else {
+#pragma unroll
+            for (int ri = 0; ri < 8; ++ri) {
+#pragma unroll
+                for (int ci = 0; ci < 4; ++ci) {
+                    s[ri][ci] *= eL;
+                    local_max_s = fmaxf(local_max_s, fabsf(s[ri][ci]));
+                }
+            }
+        }
+
+        if (ch + 1 < nch) {
+            const float wm = gdn906_wave64_max(local_max_s);
+            if ((tid & 63) == 0) sscale[w] = wm;
+            gdn906_lds_barrier();   // Barrier 6: sscale ready and all waves done reading K_T / Dd_T
+        }
+    }
+
+    __asm__ volatile("" : "+s"(state));
+    // Write final state back to global memory.
+#pragma unroll
+    for (int ri = 0; ri < 8; ++ri) {
+        *reinterpret_cast<float4*>(state + (size_t) (8 * sr + ri) * rs + (size_t) vh * S + 4 * cg) =
+            make_float4(s[ri][0], s[ri][1], s[ri][2], s[ri][3]);
+    }
+}
+
+bool gdn_rec_gfx906(float* state, const float* h, const float* gate, const float* beta, const float* z, const float* gamma,
+                    float eps, float* y, uint16_t* y16, int64_t T, cudaStream_t s, int64_t ld16) {
+    if (T < kGdnWmmaMin || ld16 % 8 != 0) return false;
+    static thread_local int last_device = -1;
+    static thread_local bool is_gfx906 = false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    if (dev != last_device) {
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) return false;
+        is_gfx906 = strata::kernels::gfx_arch_is(p.gcnArchName, "gfx906");
+        last_device = dev;
+    }
+    if (!is_gfx906) return false;
+    const int64_t nch = (T + G906_CH - 1) / G906_CH;
+    gdn_chunk_prep_gfx906_kernel<<<dim3(HK, (unsigned) nch), 256, 0, s>>>(h, gate, beta, y, T);
+    gdn_chunk_scan_gfx906_kernel<<<HV, 512, 0, s>>>(state, h, beta, z, gamma, y, eps, y16, nch, T, ld16);
+    return true;
+}
+#endif   // STRATA_HIP_GFX906
 // STRATA_GDN_CHUNKED=1 on gfx12 with the conv folded in (gdn_wmma12f.inc; STRATA_GDN_FUSE=0 keeps conv and recurrence apart):
 // the work of gdn_conv + gdn_recurrence in three launches, no h buffer.  False (nothing launched) when the chunked path or
 // the fusion is off, the device is not gfx12, or the call is short / unaligned: the caller then runs the two entry points.
@@ -3089,9 +3670,16 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
     if (variant == 0 || variant == 1) {
         // STRATA_GDN_CHUNKED=1 (opt-in): the chunked recurrence on the gfx11 matrix cores, FP16 operands (other bits;
         // a shorter chunk or another part takes the kernels below)
-        static const bool chunked = gdn_chunked_env() != 0;   // (unset: gdn_rec_wmma applies the gfx12 length gate)
+        static const bool chunked = gdn_chunked_env() != 0;   // (unset: gfx906 default-on >=64; gfx12 length gate)
         // only with the output: the scan fuses the output normalization (it reads z / gamma and writes y16), which the
         // KVA state-only call passes as null - that combination faulted the device ("unspecified launch failure")
+#if defined(STRATA_HIP_GFX906)
+        if (chunked && !serial && with_out &&
+            gdn_rec_gfx906(state, h, gate, beta, z, gamma, eps, y, y16, T, (cudaStream_t) stream, ld16)) {
+            check("gdn_recurrence (chunked, gfx906)");
+            return;
+        }
+#endif
         if (chunked && !serial && with_out &&
             gdn_rec_wmma(state, h, gate, beta, z, gamma, eps, y, y16, T, (cudaStream_t) stream, ld16)) {
             check("gdn_recurrence (chunked, WMMA)");

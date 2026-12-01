@@ -2673,19 +2673,59 @@ __global__ void native_mmvq_wave_b6x_kernel(const typename F::Block* __restrict_
 
     for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += BPIW) {
         const int kby = kbx * F::KBY;
-        typename XB::X xv[NCOLS];
+        // Burst-load up to 4 columns of activations per pass (keeps full burst overlap for NCOLS<=4
+        // AND avoids 8-column VGPR spills at NCOLS=5..8 while keeping R=2 on Q4_K/Q5_K/IQ4_XS, bit-exact!).
+        constexpr bool heavy_x = std::is_same_v<F, IQ4XSTraits> || std::is_same_v<F, Q5KTraits> || std::is_same_v<F, Q4KTraits>;
+        if constexpr (NCOLS <= 4 || !heavy_x) {
+            typename XB::X xv[NCOLS];
 #pragma unroll
-        for (int j = 0; j < NCOLS; ++j) xv[j] = XB::xload(x + std::size_t(j) * x_stride + kby, kqs);
-        typename XB::W wv[R];
+            for (int j = 0; j < NCOLS; ++j) xv[j] = XB::xload(x + std::size_t(j) * x_stride + kby, kqs);
+            typename XB::W wv[R];
 #pragma unroll
-        for (int i = 0; i < R; ++i) {
-            if (full_r || row0 + i < n_out) wv[i] = XB::wload(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
-        }
+            for (int i = 0; i < R; ++i) {
+                if (full_r || row0 + i < n_out) wv[i] = XB::wload(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
+            }
 #pragma unroll
-        for (int i = 0; i < R; ++i) {
-            if (full_r || row0 + i < n_out) {
+            for (int i = 0; i < R; ++i) {
+                if (full_r || row0 + i < n_out) {
 #pragma unroll
-                for (int j = 0; j < NCOLS; ++j) tmp[j][i] += XB::dot(wv[i], xv[j]);
+                    for (int j = 0; j < NCOLS; ++j) tmp[j][i] += XB::dot(wv[i], xv[j]);
+                }
+            }
+        } else {
+            typename XB::X xv0[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) xv0[j] = XB::xload(x + std::size_t(j) * x_stride + kby, kqs);
+            typename XB::W wv[R];
+#pragma unroll
+            for (int i = 0; i < R; ++i) {
+                if (full_r || row0 + i < n_out) wv[i] = XB::wload(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
+            }
+#pragma unroll
+            for (int i = 0; i < R; ++i) {
+                if (full_r || row0 + i < n_out) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) tmp[j][i] += XB::dot(wv[i], xv0[j]);
+                }
+            }
+            constexpr int REM = NCOLS - 4;
+            constexpr int JC = REM <= 4 ? REM : 4;
+#pragma unroll
+            for (int j0 = 4; j0 < NCOLS; j0 += JC) {
+                typename XB::X xv1[JC];
+#pragma unroll
+                for (int jj = 0; jj < JC; ++jj) {
+                    if (j0 + jj < NCOLS) xv1[jj] = XB::xload(x + std::size_t(j0 + jj) * x_stride + kby, kqs);
+                }
+#pragma unroll
+                for (int i = 0; i < R; ++i) {
+                    if (full_r || row0 + i < n_out) {
+#pragma unroll
+                        for (int jj = 0; jj < JC; ++jj) {
+                            if (j0 + jj < NCOLS) tmp[j0 + jj][i] += XB::dot(wv[i], xv1[jj]);
+                        }
+                    }
+                }
             }
         }
     }
@@ -2743,7 +2783,7 @@ void wave_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in, 
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
-        constexpr int R = (NCOLS <= 4) ? 4 : 2;
+        constexpr int R = (NCOLS <= 8) ? 4 : 2;
         if (n_out >= 1024) {
             const unsigned blocks = unsigned((std::size_t(n_out) + 4 * R - 1) / (4 * R));
             native_mmvq_wave_q80_kernel<NCOLS, R><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
@@ -2756,7 +2796,7 @@ void wave_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in, 
     }
     if constexpr (B6X<F>::ok) {
         constexpr bool heavy = std::is_same_v<F, IQ4XSTraits> || std::is_same_v<F, Q5KTraits> || std::is_same_v<F, Q4KTraits>;
-        constexpr int R = (NCOLS <= 4) ? (heavy ? 2 : 4) : (heavy ? 1 : 2);
+        constexpr int R = (NCOLS <= 4) ? (heavy ? 2 : 4) : (NCOLS <= 8 ? 2 : (heavy ? 1 : 2));
         if (n_out >= 1024) {
             const unsigned blocks = unsigned((std::size_t(n_out) + 4 * R - 1) / (4 * R));
             native_mmvq_wave_b6x_kernel<F, NCOLS, R><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);

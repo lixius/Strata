@@ -33,12 +33,12 @@ template <typename T> std::vector<T> host(const T* d, size_t n) {
 }  // namespace
 
 int main() {
-    // variants 0 and 1 are the references here; STRATA_GDN_CHUNKED=1 would turn them into the opt-in chunked recurrence
-    // (tests/hip/gdn_chunked.cpp), whose bits differ
+    // variants 0 and 1 are the references here; STRATA_GDN_CHUNKED=1 (or gfx906 default) would turn them into the chunked
+    // recurrence (tests/hip/gdn_chunked.cpp), whose bits differ
 #ifdef _WIN32
-    _putenv_s("STRATA_GDN_CHUNKED", "");
+    _putenv_s("STRATA_GDN_CHUNKED", "0");
 #else
-    unsetenv("STRATA_GDN_CHUNKED");
+    setenv("STRATA_GDN_CHUNKED", "0", 1);
 #endif
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.f, 1.f);

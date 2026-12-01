@@ -1,0 +1,214 @@
+# AMD Instinct MI50 32GB (`gfx906`) × Strata 0.1.70+ 全栈极限调优总结报告
+
+> **平台**：`192.168.98.111` — 单卡 AMD Instinct MI50 32GB (`gfx906`, VBIOS `113-D1631711-100`) + Intel Xeon E5-2673 v4 (20C/40T) + 128 GB 四通道 DDR4 ECC + Ubuntu 26.04.1 LTS (Kernel `7.0.0-44`) + ROCm 7.14 容器  
+> **模型**：`Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S`（256K 上下文，KV INT8 32K 显存驻留，PLE 26.8 GiB 全驻内存，**`13,495` 常驻专家槽 / 54.9%**）  
+> **代码分支与标签**：[`lixius/Strata@mi50`](https://github.com/lixius/Strata/tree/mi50) — 最终标签 **`mi50-v0.2.23-algo`**（硬件/超频基线：`mi50-v0.2.23-ultra`；原厂频率 DFlash2 基线：`mi50-v0.2.23-dflash2`；MTP 极限基线：`mi50-v0.2.23-max`；Stage 0 基线：`mi50-v0.2.23`）
+
+---
+
+## 一、最终成果总览
+
+在一张 **2018 年发布的单卡 MI50 32GB** 上，经过 **7 个阶段、33 项软硬件与底层 GPU 算法协同优化**，端到端推理性能相对上游 `0.1.70` 纯默认配置实现 **2.3× ～ 2.5× 预填充、1.5× ～ 1.7× 解码** 的全面跨越：
+
+| 指标 | 上游 `0.1.70` 纯默认 | 旧版 `v0.1.45` | 硬件/超频版 (`ultra`) | **终极算法版 (`mi50-v0.2.23-algo`)** | 较 `ultra` 再提升 | 较上游纯默认总提升 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **4K Prefill (`5,419 tok`)** | `475.5 tok/s` | `588.1 tok/s` | `973.0 tok/s` *(峰 `977.3`)* | **`1,089.5 tok/s`** *(峰 **`1,092.3`**)* | **+12.0%** | **+129.1% (`2.29×`)** |
+| **16K Prefill (`16,401 tok`)** | `519.4 tok/s` | `659.5 tok/s` | `1,173.7 tok/s` *(峰 `1,179.7`)* | **`1,311.8 tok/s`** *(峰 **`1,314.2`**)* | **+11.8%** | **+152.6% (`2.53×`)** |
+| **32K NIAH (`32,045 tok`)** | — | — | `1,212.2 / 68.9 tok/s` | **`1,330.2` / `79.6 tok/s`** *(25.6 s)* | **+9.7% / +15.5%** | — |
+| **104.4K NIAH (`104,410 tok`)** | — | — | — *(52K `1,131.8`)* | **`1,307.6` / `72.9 tok/s`** *(81.1 s, 0 OOM)* | — | — |
+| **Short Decode (`256 tok`)** | `50.2 tok/s` | `43.3 tok/s` | `68.4–72.3 tok/s` | **`82.1 tok/s`** *(峰 **`85.5`**)* | **+13.6% ～ +20.0%** | **+63.5% ～ +70.3%** |
+| **中文总结 (`ZH`) 全段 / 答案段** | — | — | `76.7 / 118.7 tok/s` | **`81.7` / `149.3 tok/s`** | **+6.5% / +25.8%** | — |
+| **多步算术 (`43044`)** | — | — | `73.4 tok/s` | **`93.8–100.7 tok/s`** | **+27.8% ～ +37.2%** | — |
+| **Fib1024 Decode (中位 / 峰值)** | `65.6 / 66.1 tok/s` | `64.3 / 68.7 tok/s` | `95.3 / 99.4–106.7 tok/s` | **`98.7–105.3` / `106.3 tok/s`** | **+3.6% ～ +10.5%** | **+50.5% ～ +60.5%** |
+| **Verify 单窗口 (`T=1 / 4 / 7 / 8`)** | `31 / 43 / — / —` (`T=6: 58`) | — | `23 / 32 / 51 / 57 ms` | **`23 / 30 / 44–45 / 50 ms`** *(总 `687 ms`)* | **`-6.3%` ～ `-13.7%`** | **`-25.8%` / `-30.2%`** |
+| **常驻专家缓存槽位** | `12,888` (52.4%) | `12,888` | `13,277` (54.0%) | **`13,495` (54.9%, +607 槽)** | **+218 槽** | **+4.7% 显存容量** |
+| **稳定性 & 精度门禁** | 基准 | 基准 | 全 6 组 ECC=0，NIAH 100% | **10/10 一致性 0 失败，全 6 组 ECC=0，104K 0 NaN** | 零质量退化 | 零质量退化 |
+
+### 端到端阶段演进图
+
+```mermaid
+xychart-beta
+    title "16K Prefill 吞吐演进 (tok/s)"
+    x-axis ["0.1.70默认", "v0.1.45旧版", "Stage0", "Stage1", "Stage2+3", "Stage4", "Stage5a", "Stage5c", "Stage6算法"]
+    y-axis "tok/s" 400 --> 1400
+    bar [519.4, 659.5, 916.5, 925.7, 1091.6, 1096.0, 1108.3, 1179.7, 1314.2]
+```
+
+```mermaid
+xychart-beta
+    title "Fib1024 Decode 吞吐演进 (tok/s, 中位实测)"
+    x-axis ["0.1.70默认", "Stage0", "Stage1", "Stage2+3", "Stage4原版", "Stage4微调", "Stage5a", "Stage5c", "Stage6算法"]
+    y-axis "tok/s" 55 --> 115
+    bar [65.6, 65.9, 80.2, 81.9, 88.1, 91.4, 92.5, 95.3, 105.3]
+```
+
+---
+
+## 二、逐项调优明细与单项提升百分比（全 33 项）
+
+> 表格中**「单项微基准 / 阶段提升」**均来自同机受控 A/B 实测或隔离微基准；**「精度属性」**分为三档：
+> - **逐比特一致**：与参考核输出逐 bit 0 差异（通过 `mmvq_multi_parity` / `gdn_parity` / `gr_parity` / `native_grouped_parity` / `iq_avx2_parity` / `dflash2_gemm_bench` 校验）；
+> - **数学无损**：投机草稿器或硬件系统级优化，所有输出 token 均经主模型严格验证；
+> - **舍入/量化级**：极小数值误差（`2e-6 ~ 1e-2`），全部可通过启动参数 `BIT_EXACT=1` 一键回退至 100% 逐比特模式。
+
+---
+
+### Stage 0：上游 0.1.70 适配与 `gfx906` 核心算子奠基（Tag `mi50-v0.2.23`）
+
+*端到端跃升：4K Prefill `475.5 → 782.6 tok/s (+64.6%)`，16K Prefill `519.4 → 916.5 tok/s (+76.5%)`，Short Decode `50.2 → 53.0 tok/s (+5.6%)`。*
+
+| # | 优化项目 | 涉及文件 / 参数 | 核心原理 | 单项实测提升 | 精度属性 |
+| :-: | :--- | :--- | :--- | :--- | :---: |
+| 1 | **HIP P2P 兼容 + rocBLAS 实机调优表** | `strata_hip.h`, `gfx906-rocblas-*.txt` | 补齐 P2P 宏并实机校准 112 个 GEMM 形状（84/112 胜出，0 回退） | 主力 GEMM 最高 **+135% (`2.35×`)**；4K Dense FP16 **-17.2%** | FP16 同精度 |
+| 2 | **`V_DOT2+` QSA INT8 注意力内核** | `qsa_decode_attn.cu` (`ATTN_DOT2=2`) | 转置 `sph_t` 合并 12×`b32`→3×`b128` + 流水化 V，48 VGPR / 5 waves/SIMD | `attn_chunk_bench`：`37.54 → 25.67 ms` (**-31.6%**) | INT8/FP16 点积级 |
+| 3 | **`i8b64_kernel` 50% 占用率 MoE Prefill** | `i8_expert.cuh`, `iq_kernels.cu` | 3-op `v_dot4_i32_i8` + 单缓冲 `128×64` Tile（2 blocks/CU） | `prefill_expert_paths_bench` **+26% ～ +80% (`1.26×–1.80×`)** | **100% 逐比特一致** |
+| 4 | **Wave64 突发加载 MMVQ (`__launch_bounds__`)** | `native_mmvq.cu` | `__launch_bounds__(256, 2)` 破除 24-VGPR 串行悬崖 + 多行突发加载 | `Q8_0` **+75%～+112%**；`Q6_K/Q4_K/IQ4` **+16%～+44%** | **100% 逐比特一致** |
+| 5 | **混合 `EXP_MODE=8` + `--ple-io ram`** | `iq_kernels.cu`, `--ple-io ram` | 融合路由专家 `gate+up+SwiGLU+q8_1`；26.8 GiB PLE 常驻大内存 | `IQ3_XXS/IQ3_S/IQ4_XS` **-14%～-39%**；消除长文磁盘停顿 | **100% 逐比特一致** |
+
+---
+
+### Stage 1：Decode 逐比特内核冲刺 + CPU 调频修复（`1dba07b16`）
+
+*端到端跃升：Short Decode `53.0 → 66.2 tok/s (+24.9%)`，Fib1024 `65.9 → 80.2 tok/s (+21.7%)`，`T=4: 41→35 ms (-14.6%)`。*
+
+| # | 优化项目 | 涉及文件 / 参数 | 核心原理 | 单项实测提升 | 精度属性 |
+| :-: | :--- | :--- | :--- | :--- | :---: |
+| 6 | **1 周期硬件洗牌 `strata_shfl_xor`** | `strata_hip.h`, `native_mmvq.cu`, `router_top10.cu` | Vega 20 原生 DPP `quad_perm` + `ds_swizzle` 替代 `ds_bpermute_b32` | 消除 wave64 洗牌 LDS 往返延迟 | **100% 逐比特一致** |
+| 7 | **全 48 层融合 `IQ2_S` + 无借位符号 + `iq_mul24`** | `iq_kernels.cu` | `nib_mask` 无进位 1-`dp4a` + `row_dot2_40_sub8` + 1 周期 24-bit 乘 | `IQ2_S T=4` **-24.4%** (`gu -31.4%`)；`IQ4_NL down` **-7.1%** | **100% 逐比特一致** |
+| 8 | **`Q6_K` `sub32_bytes` 预计算 + `IQ4_XS` 提外缩放** | `native_mmvq.cu` | 消除内层循环软件模拟 `__vsubss4` | `gdn qkv Q6_K` 再降 **-15.1%**（累计 **-40.1%**） | **100% 逐比特一致** |
+| 9 | **`native_bf16` 修复 `T=1..3` 调度停顿** | `native_bf16.cu` | `RPB=2` + `mmvf_rows()` | `router BF16 T=1`：**`49.8 → 12.8 us (-74.3%)`** | **100% 逐比特一致** |
+| 10 | **`fused_gr` BF16 重写** | `fused_gr.cu` (`GR_SPLIT=1`, `GR_DOWN_ROWS=1`) | `GR_UP_OCC` + `gr_up_fast` + `gr_down_rows` (`wave_sum64_dpp`) | `fused_gr_bench T=4`：**`77.7 → 49.4 us (-36.4%)`** | 浮点归约级 |
+| 11 | **8 路流水化采样 + Xeon `performance` + `IQ_MT_MIN=1`** | `sampler.cu`, `perf-max` | 解除 `schedutil` 1.4–2.2 GHz 降频，全核锁 3.43 GHz | `per-layer host` **-26.3%**、`waitCPU` **-41.2%** | **100% 逐比特一致** |
+
+---
+
+### Stage 2：W8A8 `sdot4` INT8 Prefill 突破 1,100+ tok/s（`ec42b213d`）
+
+*端到端跃升：4K `788.9 → 902.3 tok/s (+14.4%)`，16K `925.7 → 1,091.6 tok/s (+17.9%)`。*
+
+| # | 优化项目 | 涉及文件 / 参数 | 核心原理 | 单项实测提升 | 精度属性 |
+| :-: | :--- | :--- | :--- | :--- | :---: |
+| 12 | **移植 W8A8 `sdot4` `dense_i8` + `BK=32` 2-blk/CU** | `dense_i8.{h,cu}` (`STRATA_DENSE_I8=1`) | 释放 56.8 TOPS `v_dot4_i32_i8`；缩 LDS 进 32 KB 实现 2 blk/CU | 16K `977 → 1,045 (+7.0%)`，`gdn -38.6%`、`hc up -49.4%` | W8A8 (`BIT_EXACT=1` 可退) |
+| 13 | **`quant_rows_v2` DPP/`ds_swizzle` Hadamard 旋转** | `dense_i8.cu` (`QV2=1`) | 零 LDS 寄存器旋转与量化（21–34 VGPR, 0 spill） | 48 组逐字节 0 差异 | **100% 逐字节一致** |
+| 14 | **`SLICE_MIB=64` + `ROT_BLOCK=256` 切片调校** | `STRATA_DENSE_I8_*` | 消除 16K 下权重重复读 3 遍 + 覆盖 `K=6144` | `SLICE_MIB=64`: 16K **+2.8%**；`ROT_BLOCK=256`: 省 **235 ms** | W8A8 量化级 |
+
+---
+
+### Stage 3：Broadwell AVX2 甜点与显存槽位扩容（`61bf07d5a`）
+
+*端到端跃升：Fib1024 `80.2 → 81.9 tok/s` (`spec6: 85.6`)，`T=1: 24 ms / T=4: 34 ms`。*
+
+| # | 优化项目 | 涉及文件 / 参数 | 核心原理 | 单项实测提升 | 精度属性 |
+| :-: | :--- | :--- | :--- | :--- | :---: |
+| 15 | **Broadwell 16-YMM `A=2` + `iq4nl_rows` + `GATHER=0`** | `iq_avx2_rows.inl`, `IQ256_GATHER=0` | 打破 8 级依赖链不溢 YMM + 消除 204K 次重复 `h2f` + 避开慢 `vpgatherdd` | `kq_cpu_bench` 18T：**+3.1% ～ +6.3%** (40.2 GB/s) | **100% 逐比特一致** |
+| 16 | **显存预留压缩 (`--vram-reserve-mib 1024 → 512`)** | `strata-714-upstream.sh` | 释放 512 MiB 扩至 `13,156` 槽 | 缓存命中率升至 **96.8%–98.3%** | **数学无损** |
+
+---
+
+### Stage 4：DFlash2 并行块扩散草稿器 `gfx906` 适配（Tag `mi50-v0.2.23-dflash2`）
+
+*端到端跃升：原厂频率下 Fib1024 `81.9 → 91.4 tok/s (+11.6%)`，Short `62.2 → 66.2–70.5`，槽位增至 `13,277`。*
+
+| # | 优化项目 | 涉及文件 / 参数 | 核心原理 | 单项实测提升 | 精度属性 |
+| :-: | :--- | :--- | :--- | :--- | :---: |
+| 17 | **`df2_q4_auto` `gfx906` wave64 调优 (`v20/v42`)** | `dflash2.cu` | 实测全 8 形状 × 38 变体，换用 `v42`/`v20` | 全草稿 Q4 GEMM **+19% ～ +79% (`1.20×–1.79×`)** | **100% 逐比特一致** |
+| 18 | **修复 `gfx906` + DFlash2 `SH_STREAM` +16 ms Bug** | `strata-714-upstream.sh` (`SH_STREAM=0`) | 消除多流分叉 HIP Graph 停顿 | `T=4: 49→34 (-30.6%)`、`T=8: 77→59 (-23.4%)`；`s8` **+24.5%** | **数学无损** |
+| 19 | **升级 Strata 量化微调版 `strata1.q4_0-selq4.pack`** | `SPEC=8`, `DRAFT_CONF=0.50` | 625 MiB VRAM 替代 837 MiB MTP，8-tok 接受率高达 82%–91% | `fib1024` 再涨 **+7.2%** + 多出 121 专家槽 | **数学无损** |
+
+---
+
+### Stage 5：全宿主减阻 + MI50 `pp_table` 降压超频（Tag `mi50-v0.2.23-ultra`）
+
+*端到端跃升：4K `902.6 → 973.0 (+7.8%)`，16K `1,096 → 1,173.7 (+7.1%)`，32K `1,212.2`，Fib1024 `91.4 → 95.3–99.4`。*
+
+| # | 优化项目 | 涉及文件 / 参数 | 核心原理 | 单项实测提升 | 精度属性 |
+| :-: | :--- | :--- | :--- | :--- | :---: |
+| 20 | **补齐 `FUSE_HITS` + `FUSE_WAIT` + `DF2_FORK=0`** | `verify.cpp`, 启动脚本 | 合并 48 次 `moe_hit_add` 启动 + 单流 DFlash2 捕获 + HIP 防死锁 | 总窗口热身 `1,211 → 721 ms (-40.5%)` | **100% 逐比特一致** |
+| 21 | **CPU Core 0/19 隔离 + `amdgpu` IRQ 55 绑核** | `--aux-cpus 19,39`, `IRQ→19,39` | 消除与主线程及 worker 核的超线程争抢 | `ih2 ring buffer overflow` 归零 | **数学无损** |
+| 22 | **PCIe ASPM 全关 + `MRRS=4096` + `mitigations=off` + THP + `FCLK=1278`** | GRUB + `perf-max` | 消除 64 µs L1 唤醒与 KPTI/MDS 核态开销，解锁 FCLK +18.3% | PCIe DMA **+4.0%** (`12.49 GB/s`)；Short **+7.1%**、Prefill **+1.1%** | **数学无损** |
+| 23 | **MI50 `pp_table` 软改 HBM2 `1000 → 1175 MHz`** | `mi50-pptable.py` (`--profile ultra`) | 运行期内存改写 `pp_table`（免刷 VBIOS），压至 SMU 最高稳频 | 512 MB D2D **`750.9 → 876.7 GB/s (+16.8%)`**，0 ECC 错 | **100% 逐比特一致** |
+| 24 | **MI50 核心降压超频 (`1850 MHz`, `275 W`, `1050 mV`)** | `mi50-pptable.py` | 解除 225 W 降频墙并降压至 `1050 mV` 控温 | 叠加 HBM2：4K **+6.6%**、16K **+5.9%**、`T=1/4/8` **-5%～-8%** | **100% 逐比特一致** |
+
+---
+
+### Stage 6：底层 GPU 算法与 Vega 20 HIP 内核全面重构（Tag `mi50-v0.2.23-algo`，本轮核心）
+
+*端到端二次跨越（在 `ultra` 硬件满频极限之上）：4K **`973.0 → 1,089.5 (+12.0%, 峰 1,092.3)`**、16K **`1,173.7 → 1,311.8 (+11.8%, 峰 1,314.2)`**、32K **`1,212.2 → 1,330.2 (+9.7%)`**、104.4K **`1,307.6`**、Short **`72.3 → 82.1–85.5 (+13.6%～+20.0%)`**、ZH 答案段 **`118.7 → 149.3 (+25.8%)`**、Math **`73.4 → 93.8–100.7 (+28%～+37%)`**、Fib1024 **`95.3 → 98.7–105.3 (+3.6%～+10.5%)`**、`T=8` **`57 → 50 ms (-12.3%)`**、专家槽 **`13,277 → 13,495 (+218 槽)`**！*
+
+| # | 优化项目 | 涉及文件 / 参数 | 核心原理 | 单项实测提升 | 精度属性 |
+| :-: | :--- | :--- | :--- | :--- | :---: |
+| 25 | **MMVQ `NCOLS=5..8` 4 列突发分块（消除宽窗口溢出）** | `native_mmvq.cu` | 4 列突发分块 + `R=2/4`，根治 `T=5..8` 寄存器溢出 | `b6_mmvq_bench col=5/8`：**-6.0% ～ -25.5%** | **100% 逐比特一致** |
+| 26 | **`gdn_ab_multi_gfx906` + 跳过死 PCIe 启动** | `verify_kernels.cu`, `verify.cpp`, `generate.cpp` | `gdn_ab_multi` 摊满 60 CU；解耦 `no_pcie_off` 在 `--pcie-frac 0` 时跳过无效启动 | `gdn_parity` T=1..8 逐比特通过；消除多余 kernel 启动开销 | **100% 逐比特一致** |
+| 27 | **DFlash2 `attn_part_gfx906_kernel` (`3.08×`)** | `dflash2.cu` | 针对 Vega 20 重写 DFlash2 注意力分区归约（127 VGPR / 0 spill） | DFlash2 注意力 **`282.6 → 91.7 us (3.08×)`**；整块草稿 `4.15 → 3.24 ms` | **100% 逐比特一致** |
+| 28 | **Wave64 `sdot4` Q8_0 `fused_gr`（逆转 `HC_Q8` 为核心大赢！）** | `fused_gr.cu` (`STRATA_HC_Q8=1`) | 4 核 Wave64 `sdot4` Q8_0 流水线，权重带宽减半并省出 0.62 GiB VRAM | `fused_gr_bench T=8` 冷态 **`80.1 → 51.9 us (-35.2%)`**；释放 **+218 专家槽**，`T=8` 再降 **-4 ms**、`Fib1024` **+7.7%** (`97.8→105.3`) | Q8_0 权重级 (`BIT_EXACT=1` 可退) |
+| 29 | **Decode 显存路由专家深度压榨 (`NT=8` / `Q2_0` / `v_perm`)** | `iq_kernels.cu` (`STRATA_EXP_NT8`) | `Split<22>` 64-bit `uint2`、`Split<42>` `v_perm_b32`、`row_dot2_20_sub8`、8 激活复用 + DPP、`NT=8` 融合核（全 0 spill） | `native_expert_bench 12×8` **-6.9%～-20.3%**、`gu` **-28%～-31%**、`Q2_0 down` **-32.5%～-44.1%** | **100% 逐比特一致** |
+| 30 | **单遍 Flash QSA 提示词注意力 (`v_dot2_f32_f16` + 融合 `gate_attn`)** | `qsa_prompt_attn.cu` (`STRATA_PA_FAST=1`) | `prompt_attn_gfx906_kernel`（82 VGPR / 0 spill / 3 blk/CU），消除 Split-K `part_acc` HBM 读写与独立 `attn_reduce`/`gate_attn` | `qsa_prompt_attn_parity`：精确模式 **`1.54×`** (`2.2e-6`)，`PA_FAST=1` **`2.08×`**；16K `qsa attn` **`4,100 → 1,880 ms (-54%)`**，40K 省 `1.68 s` | FP16 注意力级 (`PA_FAST=0` `2.2e-6`) |
+| 31 | **零额外显存 WY Chunked GDN 扫描 (`G906_CH=32`)** | `prefill/kernels.cu` (`STRATA_GDN_CHUNKED=1`) | `prep`（FP32 Gram + 32 KB XOR-swizzle LDS 2 blk/CU，复用 `y` 0 额外显存）+ `scan`（512T 原地 `v_dot2` Phase 3 + 动态缩放 + DPP RMSNorm） | `T=16384: 23.35 → 12.16 ms (1.92×)`；`T=32768: 47.11 → 24.22 ms (1.95×)`；16K 端到端省 **~403 ms** | FP16/FP32 混合级 (`y_rms 8.8e-5`) |
+| 32 | **零填充 XOR-Swizzle `BK=64` `dense_i8` (32 KB = 2 blk/CU) + `MIN_N=256`** | `prefill/dense_i8.cu` (`DENSE_I8_MIN_N=256`) | `r ^ ((k & 12) << 1)` 去掉 `kLdsPad=4` 的 1 KB 溢出，让 `BK=64` 恰好 32,768 B（0 bank conflict, 2 blk/CU, 0 spill）+ 单遍 `k320` 量化 + 窄 N 核 | `hc_up` **-17.1%**；`hc_read` 压至 `1.605 ms` 逆转 `MIN_N=256` 为正收益（16K 净省 **116 ms / +1.25%**） | W8A8 量化级 (`rel_l2 1.4e-3~8.5e-3`) |
+| 33 | **`i8b64_kernel` V4 双缓冲 + Wave64 无冲突广播软流水 (`26.8 TOPS`)** | `i8_expert.cuh` | `v_perm_b32` 查表、`global_load_dwordx4`、双缓冲转置 `s_w` + 17-`uint4` 波组填充消除 Wave64 广播 bank conflict、预折叠缩放、拆分半子块软流水（全 13 格式 0 spill） | `IQ3_S/IQ4_NL` **`18.82 → 15.27 ms (-18.9%, 26.37 TOPS)`**、`IQ3_XXS` **-19.2% (`26.80 TOPS`)**、`IQ4_XS` **`20.00 → 15.06 ms (-24.7%)`** | `native_i8` 量化级 (`tm=6` 0 失败) |
+
+---
+
+## 三、最终版功耗、温度与能效实测
+
+在终极版（`ultra` 频率 `1850 / 1175 / 1278 MHz`, `275 W`, `1050 mV`）下的平台功耗基线（200 ms 间隔实测）：
+
+| 阶段 | MI50 GPU PPT (均 / 中位 / 峰) | Xeon CPU 封装 (均 / 峰) | GPU + CPU 合计 | 估算整机墙插功耗 | 温度 (`Edge / 结温 / HBM2`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **待机 Idle** | `26.0 / 26.0 / 27 W` | `29.1 / 33.8 W` | `55.1 W` | ~`110 W` | `38 / 41 / 41 °C` |
+| **16K 预填充 (`1,314 tok/s`)** | **`236 / 257 / 298 W`** | `58 / 67 W` | `294 W` | ~`360–390 W` | `52 / 83 (峰 90) / 55 (峰 61) °C` |
+| **长解码 (`99–106 tok/s`)** | **`184 / 191 / 302 W`** | `78 / 86 W` | `262 W` | ~`330–350 W` | `54 / 80 (峰 84) / 59 (峰 61) °C` |
+
+- **能效再创新高**：随着 16K 预填充跃升至 **`1,314 tok/s`**，MI50 预填充 GPU 能效突破 **`5.56 tok/s/W`**（较上游默认提升 **2.5×+**，单 token 能耗缩减超 60%）；HBM2 温度稳控在 `59–61 °C`（距 `94 °C` 阈值余量充足）。
+
+---
+
+## 四、全链路质量、精度与硬件 ECC 门禁总表（10/10 底层 + 线上实测）
+
+| 验证项 | 结果 | 实测指标 |
+| :--- | :---: | :--- |
+| `mmvq_multi_parity` | **PASS** | `148,480 / 148,480` 逐比特 0 差异，0 非有限值 |
+| `gdn_parity` + `gr_parity` | **PASS** | `0 failures`（含 `gdn_ab_multi` T=1..8 逐比特一致与 Wave64 `sdot4` Q8_0 `fused_gr`） |
+| `native_grouped_parity` (layers `0,2,17,47`) | **PASS** | `0 failures`，全 14 组格式含 `NT=8` / `Q2_0` 逐比特一致 |
+| `native_i8_parity` (含 `tm=6` `i8b64` V4) | **PASS** | `all ok`（全 4 浪格式 × 82 次调用/组，0 失败） |
+| `qsa_prompt_attn_parity` | **PASS** | `FAILURES: 0`（`SPLIT=true` `2.24e-6` vs FP64 `1.54×`；`PA_FAST=1` `2.08×`） |
+| `gfx906_gdn_chunked` + `gfx906_gdn_rec_head` | **PASS** | `FAILURES: 0`（`y_rms = 8.83e-5`，CPU FP64 通过，16K `1.92×` / 32K `1.95×`） |
+| `dflash2_q4_parity` + `iq_avx2_parity` | **PASS** | `40/40` (`6.7e-8..1.4e-7`) + `0 failures` |
+| `STRATA_DENSE_I8_QV2=2` & `CHECK=32` | **PASS** | DPP 旋转逐字节 0 差异；含 `N=320, K=10240` 误差 `rel_l2 = 1.4e-3 ~ 8.5e-3`，`nonfinite = 0` |
+| 线上多步算术 `(137*249)+(881-194)*13` | **PASS** | 精确输出 `43044` @ **`93.8–100.7 tok/s`** |
+| 线上中文总结 + Fib1024 代码生成 | **PASS** | 中文 **`81.7 tok/s`**（答案段 **`149.3 tok/s`**）；Fib1024 **`98.7–105.3 tok/s`**（峰值 **`106.3 tok/s`**） |
+| **32K NIAH** (`32,045 tok`) | **PASS** | 精确召回 `QUARTZ-9914-DELTA`，预填充 **`1,330.2 tok/s`**（25.6 s）/ 解码 **`79.6 tok/s`** |
+| **104.4K 高多样性超长文 NIAH** (`104,410 tok`, KV 流式 + PLE-in-RAM) | **PASS** | 精确召回 `EIGER-9053-KAPA`，预填充 **`1,307.6 tok/s`**（81.1 s）/ 解码 **`72.9 tok/s`**，0 OOM / 0 NaN |
+| **全 6 组 RAS ECC 硬件计数** (`gfx/hdp/mmhub/pcie/sdma/umc`) | **PASS** | 104K 满载后全部 **`ue: 0, ce: 0, de: 0`**；日志 **0 Error / 0 NaN** |
+
+---
+
+## 五、关键经验与踩坑避雷清单
+
+1. **HIP `uint4` 是 struct 而非向量**：在 ROCm 7.x 中对 `extern __shared__` 强转 `uint4*` 会退化成 `ds_read2_b32` 并触发 bank conflict；必须使用 `ext_vector_type(4), aligned(16)` + `__builtin_assume_aligned(..., 16)` 才能发射 128-bit `ds_read_b128`。
+2. **Vega 20 Wave64 广播读也会有 2-way bank conflict**：64 线程波由两个 32-lane 逻辑 warp 组成，若两者同时广播读相距 `16` dwords 倍数的行，会命中完全相同的 4 个 bank；每 8-entry 波组填充 1 个 `uint4`（步长 17）即以仅 512 B 代价彻底清零冲突。
+3. **`MIN_N=256` 与 `STRATA_HC_Q8=1` 从负收益逆转为大赢**：经 Stage 6 零填充 `BK=64` `dense_i8` 与 Wave64 `sdot4` Q8_0 `fused_gr` 重写后，这两项此前被证伪的开关已全部逆转为核心收益，并支持通过 `BIT_EXACT=1` 一键关闭回退。
+4. **切勿把 MI50 HBM2 设到 `1200 MHz`**：Vega 20 SMU 会触发安全回退至 `800 MHz`（`876.7 → 604.4 GB/s`），`1175 MHz` 是最高稳定真频。
+5. **`gfx906` + DFlash2 必须设 `STRATA_SH_STREAM=0`（MTP 保持 `=1`）**，否则触发 `+15～+17 ms` HIP Graph 停顿。
+6. **切勿在 `dense_i8` 内层加分支预取 / Broadwell `nt=1` 开 `A=4` / 开启 `ADAPT_OVERLAP=1`**。
+
+---
+
+## 六、日常运维速查（宿主机 `192.168.98.111`）
+
+- **开机自启**：`mi50-perf-max.service`（systemd）+ `strata714`（`--restart unless-stopped`）+ `/etc/default/grub.d/99-mi50-perf.cfg`。
+- **常用命令**：
+  ```sh
+  # 查看状态（频率、CPU 调频、HBM2 ECC 与服务健康）
+  ~/mi50-rocm/strata-714-upstream.sh status
+
+  # 启动终极算法版（默认 0.0.0.0:8081, HC_Q8=1, MIN_N=256, PA_FAST=1, GDN_CHUNKED=1）
+  ~/mi50-rocm/strata-714-upstream.sh -H 0.0.0.0 -d
+
+  # 一键回退 100% 逐比特精确模式（关闭 dense_i8、HC_Q8、PA_FAST、GDN_CHUNKED、GR_SPLIT）
+  BIT_EXACT=1 ~/mi50-rocm/strata-714-upstream.sh -H 0.0.0.0 -d
+
+  # 切换低温均衡档（1800 / 1150 MHz, 260W）或恢复原厂频率（1725 / 1000 MHz, 225W）
+  MI50_OC_PROFILE=balanced ~/mi50-rocm/strata-714-upstream.sh perf-max
+  MI50_OC_PROFILE=stock ~/mi50-rocm/strata-714-upstream.sh perf-max
+  ```

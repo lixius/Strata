@@ -8,14 +8,15 @@
 > **Fork note — this is the [`mi50`](https://github.com/lixius/Strata/tree/mi50) branch of
 > [lixius/Strata](https://github.com/lixius/Strata), based on upstream [Niko1221/Strata](https://github.com/Niko1221/Strata)
 > v0.2.23 (`0.1.71` / engine `0.1.70`).** It pushes a single **AMD Instinct MI50 32GB (`gfx906`) + Xeon E5-2673 v4** to
-> **973–977 tok/s (4K) / 1,174–1,179 tok/s (16K) / `1,212.2 tok/s` (32K) prefill** and
-> **95.3–99.4 tok/s overall (`--spec 8`, answer-phase `119.8 tok/s`) `fib1024` & `72.3–76.7 tok/s` short/ZH decode**
-> (+105% 4K / +126% 16K prefill and +45%–52% decode vs upstream defaults) via `gfx906` W8A8 `sdot4` `BK=32` `dense_i8`
-> prefill, DFlash2 `strata1.q4_0-selq4` with tuned `gfx906` `df2_q4_auto` (`v42`/`v20`) + `STRATA_SH_STREAM=0` + `FUSE_HITS`/`FUSE_WAIT`,
-> 1-cycle DPP/`ds_swizzle` shuffles, `V_DOT2+` QSA attention, `i8b64` `OWN-I8`, carry-free `IQ2_S`/`Q6_K`/`__mul24`
-> decode kernels, `fused_gr` K-slice rows, Broadwell AVX2 `A=2`, full-host PCIe ASPM-off / MRRS=4096 / IRQ+Core isolation /
-> `mitigations=off`, and safe runtime MI50 `pp_table` tuning (`SCLK 1850 / HBM2 1175 / FCLK 1278 MHz`, `1050 mV` undervolt, `877 GB/s` D2D, 0 ECC errors).
-> Full report, tuning lessons & setup guide: **[docs/MI50.md](docs/MI50.md)**. `main` stays identical to upstream.
+> **1,089.5–1,092.3 tok/s (4K) / 1,311.8–1,314.2 tok/s (16K) / `1,330.2 tok/s` (32K) / `1,307.6 tok/s` (104K) prefill** and
+> **98.7–106.3 tok/s (`--spec 8`) `fib1024`, `82.1–85.5 tok/s` short, `81.7 tok/s` ZH (answer-phase `149.3 tok/s`), and `93.8–100.7 tok/s` math decode**
+> (+129% 4K / +153% 16K prefill and +51%–70% decode vs upstream defaults; `T=8` verify window `50 ms`, `13,495` VRAM expert slots) via custom Vega 20 `gfx906` algorithms:
+> single-pass `v_dot2_f32_f16` Flash QSA prompt attention (`-54%`, fused `gate_attn`), WY Chunked GDN scan (`1.95×`, 0 extra VRAM),
+> zero-pad XOR-swizzled `BK=64` 32 KB `dense_i8` (2 blk/CU, `MIN_N=256`), double-buffered bank-conflict-free Wave64 `i8b64_kernel` V4 (`26.8 TOPS`, 0 spills across all 13 formats),
+> Wave64 `sdot4` Q8_0 `fused_gr` (`-35%`), `3.08×` DFlash2 `attn_part_gfx906`, spill-free `NCOLS=5..8` MMVQ & `NT=8` fused routed decode experts,
+> 1-cycle DPP/`ds_swizzle` shuffles, Broadwell AVX2 `A=2`, full-host PCIe ASPM-off / MRRS=4096 / IRQ+Core isolation / `mitigations=off`,
+> and safe runtime MI50 `pp_table` tuning (`SCLK 1850 / HBM2 1175 / FCLK 1278 MHz`, `1050 mV` undervolt, `877 GB/s` D2D, 0 ECC errors).
+> Full report, tuning lessons & setup guide: **[docs/MI50.md](docs/MI50.md)** & **[docs/MI50_TUNING_REPORT.md](docs/MI50_TUNING_REPORT.md)**. `main` stays identical to upstream.
 
 <h3 align="center">Run powerful AI on your own computer.</h3>
 <p align="center">Chat, code and work with images, locally.</p>
