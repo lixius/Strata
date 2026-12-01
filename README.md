@@ -8,13 +8,16 @@
 > **Fork note — this is the [`mi50`](https://github.com/lixius/Strata/tree/mi50) branch of
 > [lixius/Strata](https://github.com/lixius/Strata), based on upstream [Niko1221/Strata](https://github.com/Niko1221/Strata)
 > v0.2.23 (`0.1.71` / engine `0.1.70`).** It pushes a single **AMD Instinct MI50 32GB (`gfx906`) + Xeon E5-2673 v4** to
-> **1,089.5–1,092.3 tok/s (4K) / 1,311.8–1,314.2 tok/s (16K) / `1,330.2 tok/s` (32K) / `1,307.6 tok/s` (104K) prefill** and
-> **up to `117.1 tok/s` (`--spec 8`, 88.8% accept) `fib1024` greedy, `68.1–77.6 tok/s` (`T=1.0`, +10.9% via lossless selector rejection sampling) / `68–80 tok/s` (`T=0.6`) everyday sampled decode, `82.1–85.5 tok/s` short, `81.7 tok/s` ZH (answer-phase `149.3 tok/s`), and `93.8–100.7 tok/s` math decode**
-> (+129% 4K / +153% 16K prefill and +64%–78% decode vs upstream defaults; `T=8` verify window `50 ms`, `669 ms` warm-up, **`13,535` VRAM expert slots**, `765 MiB` free VRAM) via custom Vega 20 `gfx906` algorithms:
+> **1,089.5–1,092.3 tok/s (4K) / 1,305–1,314.2 tok/s (16K) / `1,330.2 tok/s` (32K) / `1,307.6 tok/s` (104K) prefill** and
+> **up to `124.5 tok/s` (`--spec 8`) `fib1024` greedy (`105.7–109.7` cold / `121.3–124.5` warm), `76.7–79.0 tok/s` (`T=0.6`, `logic` up to `98.5`, `py_code` up to `90.5`) / `75.6–77.3 tok/s` (`T=1.0`, `logic` up to `96.1`) everyday lossless sampled decode, `110.5–111.3 tok/s` 16K long-context decode, `82.1–85.5 tok/s` short, `81.7 tok/s` ZH (answer-phase `149.3 tok/s`), and `97.5–100.7 tok/s` math decode**
+> (+129% 4K / +153% 16K prefill and +85%–90% greedy / +25.9% sampled decode vs upstream/Stage 6; **`T=2` verify window `20 ms`, `T=4` `26 ms`, `T=8` `43 ms`**, **`624–628 ms` warm-up**, **`13,535` VRAM expert slots**, `765 MiB` free VRAM) via custom Vega 20 `gfx906` algorithms:
+> **512-thread XOR-swizzled 0-bank-conflict LDS-`x` + 8-lane/block `gfx906` MMVQ (`STRATA_MMVQ_FAST=1`, `Q6_K`/`Q4_K`/`Q5_K`/`IQ4_XS`, 1.2×–2.4× faster, +0 MiB VRAM)**,
+> **2-kernel zero-`s_w` (`T<=2`) + vectorized `KS=8` (`T>=3`) Wave64 `sdot4` Q8_0 `fused_gr` (`1.24×–1.59×` faster, `20.7–38.0 µs`, -192 launches/window at `T<=2`)**,
 > **DFlash2 selector-backed lossless speculative rejection sampling (`STRATA_DF2_PROB=1`, 0% quality loss / `TV < 0.01`, `STRATA_DF2_HEAD=native` full 248K vocab + +109 expert slots, `STRATA_DF2_MIN_T=2`)**,
+> zero-VRAM bitwise-exact decode/prefill switch pack (`LFUSE`, `VERIFY_QDEDUP`, `HEAD_MIX_MULTI`, `TSUM`, `SMALL_UNR=3`, `PLE_BATCH`, `ATTN_MERGE_V2`, `GDN_CONVL2/NOY`, `CVEC_FUSE`) + `#477` persistent learned expert profile (`--expert-profile-save`),
 > single-pass `v_dot2_f32_f16` Flash QSA prompt attention (`-54%`, fused `gate_attn`), WY Chunked GDN scan (`1.95×`, 0 extra VRAM),
 > zero-pad XOR-swizzled `BK=64` 32 KB `dense_i8` (2 blk/CU, `MIN_N=256`), double-buffered bank-conflict-free Wave64 `i8b64_kernel` V4 (`26.8 TOPS`, 0 spills across all 13 formats),
-> Wave64 `sdot4` Q8_0 `fused_gr` (`-35%`), `3.08×` DFlash2 `attn_part_gfx906`, spill-free `NCOLS=5..8` MMVQ & `NT=8` fused routed decode experts,
+> `3.08×` DFlash2 `attn_part_gfx906`, `NT=8` fused routed decode experts,
 > 1-cycle DPP/`ds_swizzle` shuffles, Broadwell AVX2 `A=2`, 0-VRAM CPU Vision (`strata-vision`, 18 threads), 32 GiB RAM + 200 GiB persistent NVMe 2-tier conversation cache, `#1053` `reasoning_close_retry`,
 > full-host PCIe ASPM-off / MRRS=4096 / IRQ+Core isolation / `mitigations=off`,
 > and safe runtime MI50 `pp_table` tuning (`SCLK 1850 / HBM2 1175 / FCLK 1278 MHz`, `1050 mV` undervolt, `877 GB/s` D2D, 0 ECC errors).

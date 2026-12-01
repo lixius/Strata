@@ -2582,6 +2582,639 @@ void launch_check() {
 //     activation blocks up front before dotting, reusing each activation load across R rows (bit-identical sums!).
 //  3) Generic wave kernel also gets __launch_bounds__(256, 2) + R=2 burst weight loads (benefits Q6_K head too!).
 bool g_wave_off = std::getenv("STRATA_MMVQ_WAVE") && std::string(std::getenv("STRATA_MMVQ_WAVE")) == "0";
+bool g_mmvq_fast = !(std::getenv("STRATA_MMVQ_FAST") && std::string(std::getenv("STRATA_MMVQ_FAST")) == "0");
+
+// ---- gfx906 Stage 8B-1: 512-thread (8-wave) XOR-swizzled LDS-x + 8-lane/block MMVQ kernels ----
+// Key wins over wave_b6x on Vega 20 (MI50):
+//  1) 512 threads (8 waves/block) x 2 blocks/CU = 16 waves/CU (4 waves/SIMD) with 18-25 KB LDS.
+//  2) XOR-swizzled LDS staging of Q8_1 activations (slot = l8 ^ (kbx & 7)) gives 0 bank conflicts & ds_read_b128.
+//  3) Zero-dead-lane 5/8 tail packing for n_in == 2560 (10 blocks): 4 rows x 10 blocks = 40 blocks = 5 full-wave passes
+//     (Pass 0 computes kbx=8,9 for all 4 rows simultaneously across 4x16 lanes; Passes 1..2/1..4 compute kbx=0..7).
+//  4) 8 lanes/block accumulates 4 or 8 sdot4s in int32 before FP scaling, and Q4_K/Q5_K read Q81Block::ds.y directly
+//     (eliminating 100% of dot2 sdot4 calls).
+//  5) Same per-column math & reduction order for NCOLS=1..8 -> ncols=T is 100% bitwise identical to T x ncols=1!
+//  6) STRATA_MMVQ_FAST=0 (or BIT_EXACT=1) restores exact Stage 7 wave_b6x kernels.
+typedef uint32_t gfx906_u32x4 __attribute__((ext_vector_type(4), aligned(16)));
+typedef uint32_t gfx906_u32x4_a4 __attribute__((ext_vector_type(4), aligned(4)));
+typedef uint32_t gfx906_u32x2_a4 __attribute__((ext_vector_type(2), aligned(4)));
+
+__device__ __forceinline__ int2 iq4_lut_gfx906(int q4) {
+    constexpr uint32_t t0 = 0xbfad9881u;   // -127, -104, -83, -65
+    constexpr uint32_t t1 = 0xf6eaddcfu;   //  -49,  -35, -22, -10
+    constexpr uint32_t t2 = 0x26190d01u;   //    1,   13,  25,  38
+    constexpr uint32_t t3 = 0x71594535u;   //   53,   69,  89, 113
+    const uint32_t qe = uint32_t(q4), qo = uint32_t(q4) >> 4;
+    const uint32_t el = __builtin_amdgcn_perm(t1, t0, qe & 0x07070707u);
+    const uint32_t ol = __builtin_amdgcn_perm(t1, t0, qo & 0x07070707u);
+    const uint32_t eh = __builtin_amdgcn_perm(t3, t2, qe & 0x07070707u);
+    const uint32_t oh = __builtin_amdgcn_perm(t3, t2, qo & 0x07070707u);
+    return make_int2(int(__builtin_amdgcn_perm(eh, el, 0x03020100u | ((qe & 0x08080808u) >> 1))),
+                     int(__builtin_amdgcn_perm(oh, ol, 0x03020100u | ((qo & 0x08080808u) >> 1))));
+}
+
+__device__ __forceinline__ void gfx906_load_q6k_blk(const Q6KBlock* __restrict__ w_raw, int blocks_per_row,
+                                                    int row, int n_out, int kbx, int l8,
+                                                    int qh_u4_idx, int vh_shift, int sc_off,
+                                                    int vi0[4], int vi1[4], float& ds0, float& ds1) {
+    if (row < n_out) {
+        const Q6KBlock* wb = w_raw + std::size_t(row) * blocks_per_row + kbx;
+        const int iqs0 = l8 * 4, qh0 = qh_u4_idx * 4;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int vl = load_int_b2(wb->ql, iqs0 + q);
+            const int vh = load_int_b2(wb->qh, qh0 + q) >> vh_shift;
+            vi0[q] = sub32_bytes(((vl >> 0) & 0x0f0f0f0f) | (((vh >> 0) << 4) & 0x30303030));
+            vi1[q] = sub32_bytes(((vl >> 4) & 0x0f0f0f0f) | (((vh >> 4) << 4) & 0x30303030));
+        }
+        const float wd = __half2float(wb->d);
+        ds0 = wd * float(wb->scales[sc_off]);
+        ds1 = wd * float(wb->scales[sc_off + 4]);
+    } else {
+#pragma unroll
+        for (int q = 0; q < 4; ++q) { vi0[q] = 0; vi1[q] = 0; }
+        ds0 = 0.0f; ds1 = 0.0f;
+    }
+}
+
+template<int KIND>
+__device__ __forceinline__ void gfx906_load_kquant_blk(const void* __restrict__ w_raw, int blocks_per_row,
+                                                       int row, int n_out, int kbx, int l8,
+                                                       int v0[4], int v1[4], float& d_scale, float& m_scale) {
+    if (row >= n_out) {
+#pragma unroll
+        for (int q = 0; q < 4; ++q) { v0[q] = 0; v1[q] = 0; }
+        d_scale = 0.0f; m_scale = 0.0f;
+        return;
+    }
+    const std::size_t blk = std::size_t(row) * blocks_per_row + kbx;
+    if constexpr (KIND == 4) {
+        const Q4KBlock* wb = static_cast<const Q4KBlock*>(w_raw) + blk;
+        const int c = l8 >> 1;
+        const int shift = (l8 & 1) * 4;
+        const gfx906_u32x4_a4 q0 = reinterpret_cast<const gfx906_u32x4_a4*>(wb->qs + c * 32)[0];
+        const gfx906_u32x4_a4 q1 = reinterpret_cast<const gfx906_u32x4_a4*>(wb->qs + c * 32)[1];
+        v0[0] = int((q0[0] >> shift) & 0x0f0f0f0fu);
+        v0[1] = int((q0[1] >> shift) & 0x0f0f0f0fu);
+        v0[2] = int((q0[2] >> shift) & 0x0f0f0f0fu);
+        v0[3] = int((q0[3] >> shift) & 0x0f0f0f0fu);
+        v1[0] = int((q1[0] >> shift) & 0x0f0f0f0fu);
+        v1[1] = int((q1[1] >> shift) & 0x0f0f0f0fu);
+        v1[2] = int((q1[2] >> shift) & 0x0f0f0f0fu);
+        v1[3] = int((q1[3] >> shift) & 0x0f0f0f0fu);
+        int sc, mn;
+        if (l8 < 4) { sc = wb->scales[l8] & 63; mn = wb->scales[l8 + 4] & 63; }
+        else {
+            sc = (wb->scales[l8 + 4] & 0x0f) | ((wb->scales[l8 - 4] >> 6) << 4);
+            mn = (wb->scales[l8 + 4] >> 4) | ((wb->scales[l8] >> 6) << 4);
+        }
+        const float2 dm = __half22float2(wb->dm);
+        d_scale = dm.x * float(sc);
+        m_scale = dm.y * float(mn);
+    } else if constexpr (KIND == 5) {
+        const Q5KBlock* wb = static_cast<const Q5KBlock*>(w_raw) + blk;
+        const int c = l8 >> 1;
+        const int shift = (l8 & 1) * 4;
+        const gfx906_u32x4_a4 q0 = reinterpret_cast<const gfx906_u32x4_a4*>(wb->qs + c * 32)[0];
+        const gfx906_u32x4_a4 h0 = reinterpret_cast<const gfx906_u32x4_a4*>(wb->qh)[0];
+        v0[0] = int(((q0[0] >> shift) & 0x0f0f0f0fu) | (((h0[0] >> l8) & 0x01010101u) << 4));
+        v0[1] = int(((q0[1] >> shift) & 0x0f0f0f0fu) | (((h0[1] >> l8) & 0x01010101u) << 4));
+        v0[2] = int(((q0[2] >> shift) & 0x0f0f0f0fu) | (((h0[2] >> l8) & 0x01010101u) << 4));
+        v0[3] = int(((q0[3] >> shift) & 0x0f0f0f0fu) | (((h0[3] >> l8) & 0x01010101u) << 4));
+        const gfx906_u32x4_a4 q1 = reinterpret_cast<const gfx906_u32x4_a4*>(wb->qs + c * 32)[1];
+        const gfx906_u32x4_a4 h1 = reinterpret_cast<const gfx906_u32x4_a4*>(wb->qh)[1];
+        v1[0] = int(((q1[0] >> shift) & 0x0f0f0f0fu) | (((h1[0] >> l8) & 0x01010101u) << 4));
+        v1[1] = int(((q1[1] >> shift) & 0x0f0f0f0fu) | (((h1[1] >> l8) & 0x01010101u) << 4));
+        v1[2] = int(((q1[2] >> shift) & 0x0f0f0f0fu) | (((h1[2] >> l8) & 0x01010101u) << 4));
+        v1[3] = int(((q1[3] >> shift) & 0x0f0f0f0fu) | (((h1[3] >> l8) & 0x01010101u) << 4));
+        int sc, mn;
+        if (l8 < 4) { sc = wb->scales[l8] & 63; mn = wb->scales[l8 + 4] & 63; }
+        else {
+            sc = (wb->scales[l8 + 4] & 0x0f) | ((wb->scales[l8 - 4] >> 6) << 4);
+            mn = (wb->scales[l8 + 4] >> 4) | ((wb->scales[l8] >> 6) << 4);
+        }
+        const float2 dm = __half22float2(wb->dm);
+        d_scale = dm.x * float(sc);
+        m_scale = dm.y * float(mn);
+    } else {   // IQ4_XS (KIND == 23)
+        const IQ4XSBlock* wb = static_cast<const IQ4XSBlock*>(w_raw) + blk;
+        const gfx906_u32x2_a4 q01 = reinterpret_cast<const gfx906_u32x2_a4*>(wb->qs + l8 * 16)[0];
+        const gfx906_u32x2_a4 q23 = reinterpret_cast<const gfx906_u32x2_a4*>(wb->qs + l8 * 16)[1];
+        const int2 p0 = iq4_lut_gfx906(int(q01[0]));
+        const int2 p1 = iq4_lut_gfx906(int(q01[1]));
+        const int2 p2 = iq4_lut_gfx906(int(q23[0]));
+        const int2 p3 = iq4_lut_gfx906(int(q23[1]));
+        v0[0] = p0.x; v0[1] = p1.x; v0[2] = p2.x; v0[3] = p3.x;
+        v1[0] = p0.y; v1[1] = p1.y; v1[2] = p2.y; v1[3] = p3.y;
+        const int ls = ((wb->scales_l[l8 >> 1] >> (4 * (l8 & 1))) & 0x0f) |
+                       (((wb->scales_h >> (2 * l8)) & 0x03) << 4);
+        d_scale = __half2float(wb->d) * float(ls - 32);
+        m_scale = 0.0f;
+    }
+}
+
+template<int NCOLS, int NTHREADS, bool R2>
+__launch_bounds__(NTHREADS, 2)
+__global__ void gfx906_q6k_2560_tp_kernel(const Q6KBlock* __restrict__ w_raw,
+                                          const Q81Block* __restrict__ x,
+                                          float* __restrict__ y, int n_out) {
+    constexpr int NWAVES = NTHREADS / 64;
+    __shared__ alignas(16) gfx906_u32x4 s_u0[NCOLS][10][8];
+    __shared__ alignas(16) gfx906_u32x4 s_u1[NCOLS][10][8];
+    __shared__ float2 s_d[NCOLS][10][4];
+
+    const int tid = int(threadIdx.x);
+    for (int idx = tid; idx < NCOLS * 80; idx += NTHREADS) {
+        const int l8 = idx & 7;
+        const int tmp = idx >> 3;
+        const int kbx = tmp % 10;
+        const int j = tmp / 10;
+        const int off = 4 * (l8 >> 2) + ((l8 & 3) >> 1);
+        const int w4 = l8 & 1;
+        const int sw = l8 ^ (kbx & 7);
+        const Q81Block* xb = x + std::size_t(j) * 80 + kbx * 8;
+        s_u0[j][kbx][sw] = reinterpret_cast<const gfx906_u32x4_a4*>(xb[off].qs)[w4];
+        s_u1[j][kbx][sw] = reinterpret_cast<const gfx906_u32x4_a4*>(xb[off + 2].qs)[w4];
+        if (w4 == 0)
+            s_d[j][kbx][l8 >> 1] = make_float2(__low2float(xb[off].ds), __low2float(xb[off + 2].ds));
+    }
+    __syncthreads();
+
+    const int lane = tid & 63;
+    const int wave = tid >> 6;
+    const int l8 = lane & 7;
+    const int blk_in_wave = lane >> 3;
+    const int tail_r = lane >> 4;
+    const int tail_kbx = 8 + ((lane >> 3) & 1);
+    const int qh_u4_idx = ((l8 >> 2) << 1) | (l8 & 1);
+    const int vh_shift = 2 * ((l8 & 3) >> 1);
+    const int sc_off = 8 * (l8 >> 2) + (l8 & 3);
+    const int d_idx = l8 >> 1;
+    const int sw_main = l8 ^ blk_in_wave;
+    const int sw_tail = l8 ^ (tail_kbx & 7);
+    const int row0 = (int(blockIdx.x) * NWAVES + wave) * 4;
+    if (row0 >= n_out) return;
+
+    float tail_acc[NCOLS];
+    {
+        int vi0[4], vi1[4]; float ds0, ds1;
+        gfx906_load_q6k_blk(w_raw, 10, row0 + tail_r, n_out, tail_kbx, l8, qh_u4_idx, vh_shift, sc_off, vi0, vi1, ds0, ds1);
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const gfx906_u32x4 u0 = s_u0[j][tail_kbx][sw_tail];
+            const gfx906_u32x4 u1 = s_u1[j][tail_kbx][sw_tail];
+            const float2 d8 = s_d[j][tail_kbx][d_idx];
+            int s0 = STRATA_DP4A(vi0[0], int(u0[0]), 0);
+            s0 = STRATA_DP4A(vi0[1], int(u0[1]), s0);
+            s0 = STRATA_DP4A(vi0[2], int(u0[2]), s0);
+            s0 = STRATA_DP4A(vi0[3], int(u0[3]), s0);
+            int s1 = STRATA_DP4A(vi1[0], int(u1[0]), 0);
+            s1 = STRATA_DP4A(vi1[1], int(u1[1]), s1);
+            s1 = STRATA_DP4A(vi1[2], int(u1[2]), s1);
+            s1 = STRATA_DP4A(vi1[3], int(u1[3]), s1);
+            float v = fmaf(ds1 * d8.y, float(s1), (ds0 * d8.x) * float(s0));
+            v += strata_shfl_xor(v, 8, 64);
+            v += strata_shfl_xor(v, 4, 64);
+            v += strata_shfl_xor(v, 2, 64);
+            v += strata_shfl_xor(v, 1, 64);
+            tail_acc[j] = v;
+        }
+    }
+
+    if constexpr (R2) {
+#pragma nounroll
+        for (int r0 = 0; r0 < 4; r0 += 2) {
+            if (row0 + r0 >= n_out) break;
+            int vi0a[4], vi1a[4], vi0b[4], vi1b[4];
+            float ds0a, ds1a, ds0b, ds1b;
+            gfx906_load_q6k_blk(w_raw, 10, row0 + r0, n_out, blk_in_wave, l8, qh_u4_idx, vh_shift, sc_off, vi0a, vi1a, ds0a, ds1a);
+            gfx906_load_q6k_blk(w_raw, 10, row0 + r0 + 1, n_out, blk_in_wave, l8, qh_u4_idx, vh_shift, sc_off, vi0b, vi1b, ds0b, ds1b);
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const gfx906_u32x4 u0 = s_u0[j][blk_in_wave][sw_main];
+                const gfx906_u32x4 u1 = s_u1[j][blk_in_wave][sw_main];
+                const float2 d8 = s_d[j][blk_in_wave][d_idx];
+                int s0a = STRATA_DP4A(vi0a[0], int(u0[0]), 0);
+                s0a = STRATA_DP4A(vi0a[1], int(u0[1]), s0a);
+                s0a = STRATA_DP4A(vi0a[2], int(u0[2]), s0a);
+                s0a = STRATA_DP4A(vi0a[3], int(u0[3]), s0a);
+                int s1a = STRATA_DP4A(vi1a[0], int(u1[0]), 0);
+                s1a = STRATA_DP4A(vi1a[1], int(u1[1]), s1a);
+                s1a = STRATA_DP4A(vi1a[2], int(u1[2]), s1a);
+                s1a = STRATA_DP4A(vi1a[3], int(u1[3]), s1a);
+                float va = fmaf(ds1a * d8.y, float(s1a), (ds0a * d8.x) * float(s0a));
+
+                int s0b = STRATA_DP4A(vi0b[0], int(u0[0]), 0);
+                s0b = STRATA_DP4A(vi0b[1], int(u0[1]), s0b);
+                s0b = STRATA_DP4A(vi0b[2], int(u0[2]), s0b);
+                s0b = STRATA_DP4A(vi0b[3], int(u0[3]), s0b);
+                int s1b = STRATA_DP4A(vi1b[0], int(u1[0]), 0);
+                s1b = STRATA_DP4A(vi1b[1], int(u1[1]), s1b);
+                s1b = STRATA_DP4A(vi1b[2], int(u1[2]), s1b);
+                s1b = STRATA_DP4A(vi1b[3], int(u1[3]), s1b);
+                float vb = fmaf(ds1b * d8.y, float(s1b), (ds0b * d8.x) * float(s0b));
+
+#pragma unroll
+                for (int m = 32; m > 0; m >>= 1) { va += strata_shfl_xor(va, m, 64); vb += strata_shfl_xor(vb, m, 64); }
+                if (lane == r0 * 16) y[std::size_t(j) * n_out + row0 + r0] = va + tail_acc[j];
+                if (lane == (r0 + 1) * 16 && row0 + r0 + 1 < n_out) y[std::size_t(j) * n_out + row0 + r0 + 1] = vb + tail_acc[j];
+            }
+        }
+    } else {
+#pragma nounroll
+        for (int r = 0; r < 4; ++r) {
+            if (row0 + r >= n_out) break;
+            int vi0[4], vi1[4]; float ds0, ds1;
+            gfx906_load_q6k_blk(w_raw, 10, row0 + r, n_out, blk_in_wave, l8, qh_u4_idx, vh_shift, sc_off, vi0, vi1, ds0, ds1);
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const gfx906_u32x4 u0 = s_u0[j][blk_in_wave][sw_main];
+                const gfx906_u32x4 u1 = s_u1[j][blk_in_wave][sw_main];
+                const float2 d8 = s_d[j][blk_in_wave][d_idx];
+                int s0 = STRATA_DP4A(vi0[0], int(u0[0]), 0);
+                s0 = STRATA_DP4A(vi0[1], int(u0[1]), s0);
+                s0 = STRATA_DP4A(vi0[2], int(u0[2]), s0);
+                s0 = STRATA_DP4A(vi0[3], int(u0[3]), s0);
+                int s1 = STRATA_DP4A(vi1[0], int(u1[0]), 0);
+                s1 = STRATA_DP4A(vi1[1], int(u1[1]), s1);
+                s1 = STRATA_DP4A(vi1[2], int(u1[2]), s1);
+                s1 = STRATA_DP4A(vi1[3], int(u1[3]), s1);
+                float v = fmaf(ds1 * d8.y, float(s1), (ds0 * d8.x) * float(s0));
+#pragma unroll
+                for (int m = 32; m > 0; m >>= 1) v += strata_shfl_xor(v, m, 64);
+                if (lane == r * 16) y[std::size_t(j) * n_out + row0 + r] = v + tail_acc[j];
+            }
+        }
+    }
+}
+
+template<int NCOLS, bool R2>
+__launch_bounds__(512, 2)
+__global__ void gfx906_q6k_k8_kernel(const Q6KBlock* __restrict__ w_raw,
+                                     const Q81Block* __restrict__ x,
+                                     float* __restrict__ y, int n_in, int n_out) {
+    __shared__ alignas(16) gfx906_u32x4 s_u0[NCOLS][8][8];
+    __shared__ alignas(16) gfx906_u32x4 s_u1[NCOLS][8][8];
+    __shared__ float2 s_d[NCOLS][8][4];
+    const int blocks_per_row = n_in / 256;
+    const int x_stride = n_in / 32;
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 63;
+    const int wave = tid >> 6;
+    const int l8 = lane & 7;
+    const int blk_in_wave = lane >> 3;
+    const int qh_u4_idx = ((l8 >> 2) << 1) | (l8 & 1);
+    const int vh_shift = 2 * ((l8 & 3) >> 1);
+    const int sc_off = 8 * (l8 >> 2) + (l8 & 3);
+    const int d_idx = l8 >> 1;
+    const int sw = l8 ^ blk_in_wave;
+    constexpr int RW = R2 ? 2 : 1;
+    const int row0 = (int(blockIdx.x) * 8 + wave) * RW;
+
+    float acca[NCOLS], accb[NCOLS];
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) { acca[j] = 0.0f; if constexpr (R2) accb[j] = 0.0f; }
+
+#pragma nounroll
+    for (int k0 = 0; k0 < blocks_per_row; k0 += 8) {
+        for (int idx = tid; idx < NCOLS * 64; idx += 512) {
+            const int bl = idx & 7;
+            const int tmp = idx >> 3;
+            const int kb = tmp & 7;
+            const int j = tmp >> 3;
+            const int off = 4 * (bl >> 2) + ((bl & 3) >> 1);
+            const int w4 = bl & 1;
+            const int swl = bl ^ kb;
+            const Q81Block* xb = x + std::size_t(j) * x_stride + (k0 + kb) * 8;
+            s_u0[j][kb][swl] = reinterpret_cast<const gfx906_u32x4_a4*>(xb[off].qs)[w4];
+            s_u1[j][kb][swl] = reinterpret_cast<const gfx906_u32x4_a4*>(xb[off + 2].qs)[w4];
+            if (w4 == 0) s_d[j][kb][bl >> 1] = make_float2(__low2float(xb[off].ds), __low2float(xb[off + 2].ds));
+        }
+        __syncthreads();
+        if (row0 < n_out) {
+            const int kbx = k0 + blk_in_wave;
+            int vi0a[4], vi1a[4]; float ds0a, ds1a;
+            gfx906_load_q6k_blk(w_raw, blocks_per_row, row0, n_out, kbx, l8, qh_u4_idx, vh_shift, sc_off, vi0a, vi1a, ds0a, ds1a);
+            int vi0b[4], vi1b[4]; float ds0b, ds1b;
+            if constexpr (R2) {
+                gfx906_load_q6k_blk(w_raw, blocks_per_row, row0 + 1, n_out, kbx, l8, qh_u4_idx, vh_shift, sc_off, vi0b, vi1b, ds0b, ds1b);
+            }
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const gfx906_u32x4 u0 = s_u0[j][blk_in_wave][sw];
+                const gfx906_u32x4 u1 = s_u1[j][blk_in_wave][sw];
+                const float2 d8 = s_d[j][blk_in_wave][d_idx];
+                int s0a = STRATA_DP4A(vi0a[0], int(u0[0]), 0);
+                s0a = STRATA_DP4A(vi0a[1], int(u0[1]), s0a);
+                s0a = STRATA_DP4A(vi0a[2], int(u0[2]), s0a);
+                s0a = STRATA_DP4A(vi0a[3], int(u0[3]), s0a);
+                int s1a = STRATA_DP4A(vi1a[0], int(u1[0]), 0);
+                s1a = STRATA_DP4A(vi1a[1], int(u1[1]), s1a);
+                s1a = STRATA_DP4A(vi1a[2], int(u1[2]), s1a);
+                s1a = STRATA_DP4A(vi1a[3], int(u1[3]), s1a);
+                acca[j] = fmaf(ds0a * d8.x, float(s0a), acca[j]);
+                acca[j] = fmaf(ds1a * d8.y, float(s1a), acca[j]);
+                if constexpr (R2) {
+                    int s0b = STRATA_DP4A(vi0b[0], int(u0[0]), 0);
+                    s0b = STRATA_DP4A(vi0b[1], int(u0[1]), s0b);
+                    s0b = STRATA_DP4A(vi0b[2], int(u0[2]), s0b);
+                    s0b = STRATA_DP4A(vi0b[3], int(u0[3]), s0b);
+                    int s1b = STRATA_DP4A(vi1b[0], int(u1[0]), 0);
+                    s1b = STRATA_DP4A(vi1b[1], int(u1[1]), s1b);
+                    s1b = STRATA_DP4A(vi1b[2], int(u1[2]), s1b);
+                    s1b = STRATA_DP4A(vi1b[3], int(u1[3]), s1b);
+                    accb[j] = fmaf(ds0b * d8.x, float(s0b), accb[j]);
+                    accb[j] = fmaf(ds1b * d8.y, float(s1b), accb[j]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (row0 < n_out) {
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            float va = acca[j];
+            float vb = 0.0f;
+            if constexpr (R2) vb = accb[j];
+#pragma unroll
+            for (int m = 32; m > 0; m >>= 1) {
+                va += strata_shfl_xor(va, m, 64);
+                if constexpr (R2) vb += strata_shfl_xor(vb, m, 64);
+            }
+            if (lane == 0) {
+                y[std::size_t(j) * n_out + row0] = va;
+                if constexpr (R2) {
+                    if (row0 + 1 < n_out) y[std::size_t(j) * n_out + row0 + 1] = vb;
+                }
+            }
+        }
+    }
+}
+
+template<int KIND, int NCOLS, int NTHREADS, bool R2>
+__launch_bounds__(NTHREADS, 2)
+__global__ void gfx906_kquant_2560_tp_kernel(const void* __restrict__ w_raw,
+                                             const Q81Block* __restrict__ x,
+                                             float* __restrict__ y, int n_out) {
+    constexpr int NWAVES = NTHREADS / 64;
+    __shared__ alignas(16) gfx906_u32x4 s_u0[NCOLS][10][8];
+    __shared__ alignas(16) gfx906_u32x4 s_u1[NCOLS][10][8];
+    using DS_T = std::conditional_t<KIND == 23, float, float2>;
+    __shared__ DS_T s_ds[NCOLS][10][8];
+
+    const int tid = int(threadIdx.x);
+    for (int idx = tid; idx < NCOLS * 80; idx += NTHREADS) {
+        const int sb = idx & 7;
+        const int tmp = idx >> 3;
+        const int kbx = tmp % 10;
+        const int j = tmp / 10;
+        const int sw = sb ^ (kbx & 7);
+        const Q81Block* xb = x + std::size_t(j) * 80 + kbx * 8 + sb;
+        const gfx906_u32x4 u0 = reinterpret_cast<const gfx906_u32x4_a4*>(xb->qs)[0];
+        const gfx906_u32x4 u1 = reinterpret_cast<const gfx906_u32x4_a4*>(xb->qs)[1];
+        s_u0[j][kbx][sw] = u0;
+        s_u1[j][kbx][sw] = u1;
+        const float d8 = __low2float(xb->ds);
+        if constexpr (KIND == 23) {
+            s_ds[j][kbx][sw] = d8;
+        } else {
+            int sumu = STRATA_DP4A(0x01010101, int(u0[0]), 0);
+            sumu = STRATA_DP4A(0x01010101, int(u0[1]), sumu);
+            sumu = STRATA_DP4A(0x01010101, int(u0[2]), sumu);
+            sumu = STRATA_DP4A(0x01010101, int(u0[3]), sumu);
+            sumu = STRATA_DP4A(0x01010101, int(u1[0]), sumu);
+            sumu = STRATA_DP4A(0x01010101, int(u1[1]), sumu);
+            sumu = STRATA_DP4A(0x01010101, int(u1[2]), sumu);
+            sumu = STRATA_DP4A(0x01010101, int(u1[3]), sumu);
+            s_ds[j][kbx][sw] = make_float2(d8, d8 * float(sumu));
+        }
+    }
+    __syncthreads();
+
+    const int lane = tid & 63;
+    const int wave = tid >> 6;
+    const int l8 = lane & 7;
+    const int blk_in_wave = lane >> 3;
+    const int tail_r = lane >> 4;
+    const int tail_kbx = 8 + ((lane >> 3) & 1);
+    const int sw_main = l8 ^ blk_in_wave;
+    const int sw_tail = l8 ^ (tail_kbx & 7);
+    const int row0 = (int(blockIdx.x) * NWAVES + wave) * 4;
+    if (row0 >= n_out) return;
+
+    float tail_acc[NCOLS];
+    {
+        int v0[4], v1[4]; float ds, ms;
+        gfx906_load_kquant_blk<KIND>(w_raw, 10, row0 + tail_r, n_out, tail_kbx, l8, v0, v1, ds, ms);
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const gfx906_u32x4 u0 = s_u0[j][tail_kbx][sw_tail];
+            const gfx906_u32x4 u1 = s_u1[j][tail_kbx][sw_tail];
+            const DS_T xds = s_ds[j][tail_kbx][sw_tail];
+            int s = STRATA_DP4A(v0[0], int(u0[0]), 0);
+            s = STRATA_DP4A(v0[1], int(u0[1]), s);
+            s = STRATA_DP4A(v0[2], int(u0[2]), s);
+            s = STRATA_DP4A(v0[3], int(u0[3]), s);
+            s = STRATA_DP4A(v1[0], int(u1[0]), s);
+            s = STRATA_DP4A(v1[1], int(u1[1]), s);
+            s = STRATA_DP4A(v1[2], int(u1[2]), s);
+            s = STRATA_DP4A(v1[3], int(u1[3]), s);
+            float v;
+            if constexpr (KIND == 23) v = (ds * xds) * float(s);
+            else v = fmaf(ds * xds.x, float(s), -ms * xds.y);
+            v += strata_shfl_xor(v, 8, 64);
+            v += strata_shfl_xor(v, 4, 64);
+            v += strata_shfl_xor(v, 2, 64);
+            v += strata_shfl_xor(v, 1, 64);
+            tail_acc[j] = v;
+        }
+    }
+
+    if constexpr (R2) {
+#pragma nounroll
+        for (int r0 = 0; r0 < 4; r0 += 2) {
+            if (row0 + r0 >= n_out) break;
+            int v0a[4], v1a[4], v0b[4], v1b[4];
+            float dsa, msa, dsb, msb;
+            gfx906_load_kquant_blk<KIND>(w_raw, 10, row0 + r0, n_out, blk_in_wave, l8, v0a, v1a, dsa, msa);
+            gfx906_load_kquant_blk<KIND>(w_raw, 10, row0 + r0 + 1, n_out, blk_in_wave, l8, v0b, v1b, dsb, msb);
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const gfx906_u32x4 u0 = s_u0[j][blk_in_wave][sw_main];
+                const gfx906_u32x4 u1 = s_u1[j][blk_in_wave][sw_main];
+                const DS_T xds = s_ds[j][blk_in_wave][sw_main];
+                int sa = STRATA_DP4A(v0a[0], int(u0[0]), 0);
+                sa = STRATA_DP4A(v0a[1], int(u0[1]), sa);
+                sa = STRATA_DP4A(v0a[2], int(u0[2]), sa);
+                sa = STRATA_DP4A(v0a[3], int(u0[3]), sa);
+                sa = STRATA_DP4A(v1a[0], int(u1[0]), sa);
+                sa = STRATA_DP4A(v1a[1], int(u1[1]), sa);
+                sa = STRATA_DP4A(v1a[2], int(u1[2]), sa);
+                sa = STRATA_DP4A(v1a[3], int(u1[3]), sa);
+                float va;
+                if constexpr (KIND == 23) va = (dsa * xds) * float(sa);
+                else va = fmaf(dsa * xds.x, float(sa), -msa * xds.y);
+
+                int sb = STRATA_DP4A(v0b[0], int(u0[0]), 0);
+                sb = STRATA_DP4A(v0b[1], int(u0[1]), sb);
+                sb = STRATA_DP4A(v0b[2], int(u0[2]), sb);
+                sb = STRATA_DP4A(v0b[3], int(u0[3]), sb);
+                sb = STRATA_DP4A(v1b[0], int(u1[0]), sb);
+                sb = STRATA_DP4A(v1b[1], int(u1[1]), sb);
+                sb = STRATA_DP4A(v1b[2], int(u1[2]), sb);
+                sb = STRATA_DP4A(v1b[3], int(u1[3]), sb);
+                float vb;
+                if constexpr (KIND == 23) vb = (dsb * xds) * float(sb);
+                else vb = fmaf(dsb * xds.x, float(sb), -msb * xds.y);
+
+#pragma unroll
+                for (int m = 32; m > 0; m >>= 1) { va += strata_shfl_xor(va, m, 64); vb += strata_shfl_xor(vb, m, 64); }
+                if (lane == r0 * 16) y[std::size_t(j) * n_out + row0 + r0] = va + tail_acc[j];
+                if (lane == (r0 + 1) * 16 && row0 + r0 + 1 < n_out) y[std::size_t(j) * n_out + row0 + r0 + 1] = vb + tail_acc[j];
+            }
+        }
+    } else {
+#pragma nounroll
+        for (int r = 0; r < 4; ++r) {
+            if (row0 + r >= n_out) break;
+            int v0[4], v1[4]; float ds, ms;
+            gfx906_load_kquant_blk<KIND>(w_raw, 10, row0 + r, n_out, blk_in_wave, l8, v0, v1, ds, ms);
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const gfx906_u32x4 u0 = s_u0[j][blk_in_wave][sw_main];
+                const gfx906_u32x4 u1 = s_u1[j][blk_in_wave][sw_main];
+                const DS_T xds = s_ds[j][blk_in_wave][sw_main];
+                int s = STRATA_DP4A(v0[0], int(u0[0]), 0);
+                s = STRATA_DP4A(v0[1], int(u0[1]), s);
+                s = STRATA_DP4A(v0[2], int(u0[2]), s);
+                s = STRATA_DP4A(v0[3], int(u0[3]), s);
+                s = STRATA_DP4A(v1[0], int(u1[0]), s);
+                s = STRATA_DP4A(v1[1], int(u1[1]), s);
+                s = STRATA_DP4A(v1[2], int(u1[2]), s);
+                s = STRATA_DP4A(v1[3], int(u1[3]), s);
+                float v;
+                if constexpr (KIND == 23) v = (ds * xds) * float(s);
+                else v = fmaf(ds * xds.x, float(s), -ms * xds.y);
+#pragma unroll
+                for (int m = 32; m > 0; m >>= 1) v += strata_shfl_xor(v, m, 64);
+                if (lane == r * 16) y[std::size_t(j) * n_out + row0 + r] = v + tail_acc[j];
+            }
+        }
+    }
+}
+
+template<int KIND, int NCOLS, bool R2>
+__launch_bounds__(512, 2)
+__global__ void gfx906_kquant_k8_kernel(const void* __restrict__ w_raw,
+                                        const Q81Block* __restrict__ x,
+                                        float* __restrict__ y, int n_in, int n_out) {
+    __shared__ alignas(16) gfx906_u32x4 s_u0[NCOLS][8][8];
+    __shared__ alignas(16) gfx906_u32x4 s_u1[NCOLS][8][8];
+    using DS_T = std::conditional_t<KIND == 23, float, float2>;
+    __shared__ DS_T s_ds[NCOLS][8][8];
+    const int blocks_per_row = n_in / 256;
+    const int x_stride = n_in / 32;
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 63;
+    const int wave = tid >> 6;
+    const int l8 = lane & 7;
+    const int blk_in_wave = lane >> 3;
+    const int sw = l8 ^ blk_in_wave;
+    constexpr int RW = R2 ? 2 : 1;
+    const int row0 = (int(blockIdx.x) * 8 + wave) * RW;
+
+    float acca[NCOLS], accb[NCOLS];
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) { acca[j] = 0.0f; if constexpr (R2) accb[j] = 0.0f; }
+
+#pragma nounroll
+    for (int k0 = 0; k0 < blocks_per_row; k0 += 8) {
+        for (int idx = tid; idx < NCOLS * 64; idx += 512) {
+            const int sb = idx & 7;
+            const int tmp = idx >> 3;
+            const int kb = tmp & 7;
+            const int j = tmp >> 3;
+            const int swl = sb ^ kb;
+            const Q81Block* xb = x + std::size_t(j) * x_stride + (k0 + kb) * 8 + sb;
+            const gfx906_u32x4 u0 = reinterpret_cast<const gfx906_u32x4_a4*>(xb->qs)[0];
+            const gfx906_u32x4 u1 = reinterpret_cast<const gfx906_u32x4_a4*>(xb->qs)[1];
+            s_u0[j][kb][swl] = u0;
+            s_u1[j][kb][swl] = u1;
+            const float d8 = __low2float(xb->ds);
+            if constexpr (KIND == 23) {
+                s_ds[j][kb][swl] = d8;
+            } else {
+                int sumu = STRATA_DP4A(0x01010101, int(u0[0]), 0);
+                sumu = STRATA_DP4A(0x01010101, int(u0[1]), sumu);
+                sumu = STRATA_DP4A(0x01010101, int(u0[2]), sumu);
+                sumu = STRATA_DP4A(0x01010101, int(u0[3]), sumu);
+                sumu = STRATA_DP4A(0x01010101, int(u1[0]), sumu);
+                sumu = STRATA_DP4A(0x01010101, int(u1[1]), sumu);
+                sumu = STRATA_DP4A(0x01010101, int(u1[2]), sumu);
+                sumu = STRATA_DP4A(0x01010101, int(u1[3]), sumu);
+                s_ds[j][kb][swl] = make_float2(d8, d8 * float(sumu));
+            }
+        }
+        __syncthreads();
+        if (row0 < n_out) {
+            const int kbx = k0 + blk_in_wave;
+            int v0a[4], v1a[4]; float dsa, msa;
+            gfx906_load_kquant_blk<KIND>(w_raw, blocks_per_row, row0, n_out, kbx, l8, v0a, v1a, dsa, msa);
+            int v0b[4], v1b[4]; float dsb, msb;
+            if constexpr (R2) {
+                gfx906_load_kquant_blk<KIND>(w_raw, blocks_per_row, row0 + 1, n_out, kbx, l8, v0b, v1b, dsb, msb);
+            }
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const gfx906_u32x4 u0 = s_u0[j][blk_in_wave][sw];
+                const gfx906_u32x4 u1 = s_u1[j][blk_in_wave][sw];
+                const DS_T xds = s_ds[j][blk_in_wave][sw];
+                int sa = STRATA_DP4A(v0a[0], int(u0[0]), 0);
+                sa = STRATA_DP4A(v0a[1], int(u0[1]), sa);
+                sa = STRATA_DP4A(v0a[2], int(u0[2]), sa);
+                sa = STRATA_DP4A(v0a[3], int(u0[3]), sa);
+                sa = STRATA_DP4A(v1a[0], int(u1[0]), sa);
+                sa = STRATA_DP4A(v1a[1], int(u1[1]), sa);
+                sa = STRATA_DP4A(v1a[2], int(u1[2]), sa);
+                sa = STRATA_DP4A(v1a[3], int(u1[3]), sa);
+                if constexpr (KIND == 23) acca[j] += (dsa * xds) * float(sa);
+                else acca[j] += fmaf(dsa * xds.x, float(sa), -msa * xds.y);
+
+                if constexpr (R2) {
+                    int sb = STRATA_DP4A(v0b[0], int(u0[0]), 0);
+                    sb = STRATA_DP4A(v0b[1], int(u0[1]), sb);
+                    sb = STRATA_DP4A(v0b[2], int(u0[2]), sb);
+                    sb = STRATA_DP4A(v0b[3], int(u0[3]), sb);
+                    sb = STRATA_DP4A(v1b[0], int(u1[0]), sb);
+                    sb = STRATA_DP4A(v1b[1], int(u1[1]), sb);
+                    sb = STRATA_DP4A(v1b[2], int(u1[2]), sb);
+                    sb = STRATA_DP4A(v1b[3], int(u1[3]), sb);
+                    if constexpr (KIND == 23) accb[j] += (dsb * xds) * float(sb);
+                    else accb[j] += fmaf(dsb * xds.x, float(sb), -msb * xds.y);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (row0 < n_out) {
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            float va = acca[j];
+            float vb = 0.0f;
+            if constexpr (R2) vb = accb[j];
+#pragma unroll
+            for (int m = 32; m > 0; m >>= 1) {
+                va += strata_shfl_xor(va, m, 64);
+                if constexpr (R2) vb += strata_shfl_xor(vb, m, 64);
+            }
+            if (lane == 0) {
+                y[std::size_t(j) * n_out + row0] = va;
+                if constexpr (R2) {
+                    if (row0 + 1 < n_out) y[std::size_t(j) * n_out + row0 + 1] = vb;
+                }
+            }
+        }
+    }
+}
 
 template<int NCOLS, int R>
 __launch_bounds__(256, 2)
@@ -2782,6 +3415,50 @@ template<typename F, int NCOLS>
 void wave_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    if constexpr (NCOLS <= 8) {
+        if (g_mmvq_fast) {
+            if constexpr (std::is_same_v<F, Q6KTraits>) {
+                if (n_in == 2560 && n_out >= 1024) {
+                    const unsigned blocks = unsigned((std::size_t(n_out) + 31) / 32);
+                    gfx906_q6k_2560_tp_kernel<NCOLS, 512, true><<<blocks, 512, 0, s>>>(w, x, y, n_out);
+                    return;
+                }
+                if (n_in == 2560 && n_out >= 512) {
+                    const unsigned blocks = unsigned((std::size_t(n_out) + 7) / 8);
+                    gfx906_q6k_2560_tp_kernel<NCOLS, 128, true><<<blocks, 128, 0, s>>>(w, x, y, n_out);
+                    return;
+                }
+                if ((n_in % 2048) == 0 && n_out >= 1024) {
+                    constexpr bool R2 = (NCOLS <= 3);
+                    constexpr int RB = R2 ? 16 : 8;
+                    const unsigned blocks = unsigned((std::size_t(n_out) + RB - 1) / RB);
+                    gfx906_q6k_k8_kernel<NCOLS, R2><<<blocks, 512, 0, s>>>(w, x, y, n_in, n_out);
+                    return;
+                }
+            } else if constexpr (std::is_same_v<F, Q4KTraits> || std::is_same_v<F, Q5KTraits> || std::is_same_v<F, IQ4XSTraits>) {
+                constexpr int KIND = std::is_same_v<F, Q4KTraits> ? 4 : (std::is_same_v<F, Q5KTraits> ? 5 : 23);
+                if (n_in == 2560 && n_out >= 1024) {
+                    constexpr bool R2 = (KIND == 4) ? true : (KIND == 23 ? (NCOLS <= 4) : false);
+                    const unsigned blocks = unsigned((std::size_t(n_out) + 31) / 32);
+                    gfx906_kquant_2560_tp_kernel<KIND, NCOLS, 512, R2><<<blocks, 512, 0, s>>>(w, x, y, n_out);
+                    return;
+                }
+                if (n_in == 2560 && n_out >= 512) {
+                    constexpr bool R2 = (KIND == 4) ? true : (KIND == 23 ? (NCOLS <= 4) : false);
+                    const unsigned blocks = unsigned((std::size_t(n_out) + 7) / 8);
+                    gfx906_kquant_2560_tp_kernel<KIND, NCOLS, 128, R2><<<blocks, 128, 0, s>>>(w, x, y, n_out);
+                    return;
+                }
+                if ((n_in % 2048) == 0 && n_out >= 1024) {
+                    constexpr bool R2 = (KIND == 4) ? (NCOLS <= 4) : (KIND == 23 ? (NCOLS <= 3) : false);
+                    constexpr int RB = R2 ? 16 : 8;
+                    const unsigned blocks = unsigned((std::size_t(n_out) + RB - 1) / RB);
+                    gfx906_kquant_k8_kernel<KIND, NCOLS, R2><<<blocks, 512, 0, s>>>(w, x, y, n_in, n_out);
+                    return;
+                }
+            }
+        }
+    }
     if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
         constexpr int R = (NCOLS <= 8) ? 4 : 2;
         if (n_out >= 1024) {

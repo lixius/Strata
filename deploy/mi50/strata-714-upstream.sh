@@ -11,14 +11,15 @@
 #  常用环境变量覆盖:
 #    QUANT=iq3_s  CTX=262144  KV_RESIDENT=32768  PORT=8081  HOST=127.0.0.1
 #    DRAFTING=auto|dflash2|mtp (默认 auto: 优先 Strata 微调版 DFlash2 strata1 pack，其次原版 DFlash2，最后回退 MTP)
-#    SPEC=8 (strata1 默认 8 -> 117 tok/s 贪婪 / 68-77 tok/s 采样)  DRAFT_CONF=0.50  SPEC_MIN_P=0.7
+#    SPEC=8 (strata1 默认 8 -> 124+ tok/s 贪婪 / 77-79 tok/s 采样)  DRAFT_CONF=0.50  SPEC_MIN_P=0.7
 #    DF2_PROB=1 (选择器无损拒绝采样)  DF2_PROB_CONF=0.60  DF2_PROB_DT=1.0  DF2_MIN_T=2  DF2_LOOKUP_SKIP=8  DF2_HEAD=native (248K 全词表 + 省 213 MiB 显存 -> +109 专家槽)
+#    EXPERT_PROFILE_SAVE=1 (#477: 周期/退出保存自适应热点专家画像到 /work/run/learned-expert-profile.bin，下次重启直接热启动)
 #    POOL_WORKERS=18  AUX_CPUS=19,39  PLE_IO=ram  VRAM_RESERVE_MIB=640  CONV_CACHE_MIB=32768  CONV_CACHE_SLOTS=48  CONV_SPILL_MIB=204800  CONV_SPILL_PERSIST=1
 #    REASONING_CLOSE_RETRY=1 (#1053: 未闭合 </think> 吐 EOS 时自动补 </think> 续写答案)  DEFAULT_TEMP=0.6 (覆盖默认采样温度; 置空沿用模型卡 1.0)
 #    VISION=cpu|off (默认 cpu: 0 显存占用, 20C Xeon 原生 AVX2 编码)  VISION_THREADS=18  VISION_MAX_TOKENS=1024
 #    MI50_OC_PROFILE=ultra|balanced|stock (perf-max 时默认 ultra: 1850/1175MHz 275W 1050mV + FCLK=1278MHz)
-#    DENSE_I8=1 (W8A8 INT8 sdot4 BK=64 预填充; 设 0 回退 FP16)  HC_Q8=1 (Wave64 sdot4 Q8_0 HC)  PA_FAST=1 (Flash QSA)
-#    BIT_EXACT=1 (一键回退 100% 比特精确模式：关闭 dense_i8、HC_Q8、PA_FAST、GDN_CHUNKED 与 GR_SPLIT)
+#    DENSE_I8=1 (W8A8 INT8 sdot4 BK=64 预填充; 设 0 回退 FP16)  HC_Q8=1 (Wave64 sdot4 Q8_0 HC, T<=2 2-kernel / T>=3 KS=8)  MMVQ_FAST=1 (512T LDS-x + 8-lane/block gfx906 MMVQ)  PA_FAST=1 (Flash QSA)
+#    BIT_EXACT=1 (一键回退 100% 比特精确模式：关闭 dense_i8、HC_Q8、MMVQ_FAST、PA_FAST、GDN_CHUNKED 与 GR_SPLIT)
 #    ATTN_DOT2=2 (0=FP32, 1=V_DOT2, 2=V_DOT2+推荐)  DECODE_TIMING=0  PREFILL_TIMING=0
 # =============================================================================
 set -euo pipefail
@@ -105,10 +106,24 @@ DENSE_I8_MIN_N="${DENSE_I8_MIN_N:-256}"
 DENSE_I8_SLICE_MIB="${DENSE_I8_SLICE_MIB:-64}"
 DENSE_I8_SKIP_K="${DENSE_I8_SKIP_K:-}"
 HC_Q8="${HC_Q8:-1}"
+MMVQ_FAST="${MMVQ_FAST:-1}"
 PA_FAST="${PA_FAST:-1}"
 GDN_CHUNKED="${GDN_CHUNKED:-1}"
 GR_SPLIT="${GR_SPLIT:-1}"
 GR_DOWN_ROWS="${GR_DOWN_ROWS:-1}"
+LFUSE="${LFUSE:-1}"
+VERIFY_QDEDUP="${VERIFY_QDEDUP:-1}"
+HEAD_MIX_MULTI="${HEAD_MIX_MULTI:-1}"
+TSUM="${TSUM:-1}"
+SMALL_UNR="${SMALL_UNR:-3}"
+SCORES_THREAD="${SCORES_THREAD:-1}"
+TOPK_SAMPLE="${TOPK_SAMPLE:-1}"
+GDN_CONVL2="${GDN_CONVL2:-1}"
+GDN_NOY="${GDN_NOY:-1}"
+CVEC_FUSE="${CVEC_FUSE:-1}"
+PLE_BATCH="${PLE_BATCH:-1}"
+ATTN_MERGE_V2="${ATTN_MERGE_V2:-1}"
+EXPERT_PROFILE_SAVE="${EXPERT_PROFILE_SAVE:-1}"
 IQ_MT_MIN="${IQ_MT_MIN:-1}"
 IQ256_GATHER="${IQ256_GATHER:-0}"
 FUSE_HITS="${FUSE_HITS:-1}"
@@ -130,6 +145,7 @@ ROCBLAS_TABLE="${ROCBLAS_TABLE:-/work/Strata/terminal/tools/hip/gfx906-rocblas-5
 if [[ "$BIT_EXACT" == "1" ]]; then
   DENSE_I8=0
   HC_Q8=0
+  MMVQ_FAST=0
   PA_FAST=0
   GDN_CHUNKED=0
   GR_SPLIT=0
@@ -169,6 +185,12 @@ write_cfg() {
   local gguf_dir="/models/Qwen3.8-Flash-Next-GSQ-RCO-GGUF-IQ3_S/IQ3_S"
   local s1="$gguf_dir/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf"
   local s2="$gguf_dir/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf"
+  local learned_prof_host="$RUN_DIR/learned-expert-profile.bin"
+  local learned_prof_ctr="/work/run/learned-expert-profile.bin"
+  local prof_ctr="/work/Strata/terminal/data/expert-profile.bin"
+  if [[ "$EXPERT_PROFILE_SAVE" == "1" && -s "$learned_prof_host" ]]; then
+    prof_ctr="$learned_prof_ctr"
+  fi
   python3 - "$CFG_HOST" << PYEOF
 import json, sys
 cfg = {
@@ -177,7 +199,7 @@ cfg = {
     "--pack", "/work/Strata-data/packs/${QUANT}",
     "--native", "${s1}",
     "--ple-gguf", "${s2}",
-    "--expert-profile", "/work/Strata/terminal/data/expert-profile.bin",
+    "--expert-profile", "${prof_ctr}",
     "--expert-cache", "auto",
     "--prefill", "auto",
     "--max-context", "${CTX}",
@@ -215,10 +237,23 @@ cfg = {
     "STRATA_ROCBLAS_TUNING": "${ROCBLAS_TABLE}",
     "STRATA_HIP_SWIGLU_FUSED": "${HIP_SWIGLU_FUSED}",
     "STRATA_HC_Q8": "${HC_Q8}",
+    "STRATA_MMVQ_FAST": "${MMVQ_FAST}",
     "STRATA_PA_FAST": "${PA_FAST}",
     "STRATA_GDN_CHUNKED": "${GDN_CHUNKED}",
     "STRATA_GR_SPLIT": "${GR_SPLIT}",
     "STRATA_GR_DOWN_ROWS": "${GR_DOWN_ROWS}",
+    "STRATA_LFUSE": "${LFUSE}",
+    "STRATA_VERIFY_QDEDUP": "${VERIFY_QDEDUP}",
+    "STRATA_HEAD_MIX_MULTI": "${HEAD_MIX_MULTI}",
+    "STRATA_TSUM": "${TSUM}",
+    "STRATA_SMALL_UNR": "${SMALL_UNR}",
+    "STRATA_SCORES_THREAD": "${SCORES_THREAD}",
+    "STRATA_TOPK_SAMPLE": "${TOPK_SAMPLE}",
+    "STRATA_GDN_CONVL2": "${GDN_CONVL2}",
+    "STRATA_GDN_NOY": "${GDN_NOY}",
+    "STRATA_CVEC_FUSE": "${CVEC_FUSE}",
+    "STRATA_PLE_BATCH": "${PLE_BATCH}",
+    "STRATA_ATTN_MERGE_V2": "${ATTN_MERGE_V2}",
     "STRATA_IQ_MT_MIN": "${IQ_MT_MIN}",
     "STRATA_IQ256_GATHER": "${IQ256_GATHER}",
     "STRATA_FUSE_HITS": "${FUSE_HITS}",
@@ -232,6 +267,8 @@ cfg = {
     "STRATA_DF2_LOOKUP_SKIP": "${DF2_LOOKUP_SKIP}",
   }
 }
+if "${EXPERT_PROFILE_SAVE}" == "1":
+  cfg["args"].extend(["--expert-profile-save", "${learned_prof_ctr}"])
 if "${DF2_HEAD}":
   cfg["env"]["STRATA_DF2_HEAD"] = "${DF2_HEAD}"
 if "${CONV_SPILL_PERSIST}" == "1":
