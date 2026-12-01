@@ -10,8 +10,9 @@
 #
 #  常用环境变量覆盖:
 #    QUANT=iq3_s  CTX=262144  KV_RESIDENT=32768  PORT=8081  HOST=127.0.0.1
-#    POOL_WORKERS=18  PLE_IO=ram  SPEC=4 (或 6 冲刺最高热代码解码)  SPEC_MIN_P=0.7
-#    VRAM_RESERVE_MIB=512  CONV_CACHE_MIB=16384
+#    DRAFTING=auto|dflash2|mtp (默认 auto: 优先 Strata 微调版 DFlash2 strata1 pack，其次原版 DFlash2，最后回退 MTP)
+#    SPEC=8 (strata1 默认 8 -> 91.4~96.6+ tok/s; 原版 DFlash2 默认 6; MTP 默认 4)  DRAFT_CONF=0.50  SPEC_MIN_P=0.7
+#    POOL_WORKERS=18  PLE_IO=ram  VRAM_RESERVE_MIB=512  CONV_CACHE_MIB=16384
 #    DENSE_I8=1 (W8A8 INT8 sdot4 预填充; 设 0 回退 FP16)  GR_SPLIT=1  GR_DOWN_ROWS=1
 #    BIT_EXACT=1 (一键回退 100% 比特精确 FP16 预填充 + 非拆分 HC 解码)
 #    ATTN_DOT2=2 (0=FP32, 1=V_DOT2, 2=V_DOT2+推荐)  DECODE_TIMING=0  PREFILL_TIMING=0
@@ -32,7 +33,45 @@ API_KEY="${API_KEY:-}"
 POOL_WORKERS="${POOL_WORKERS:-18}"
 AUX_CPUS="${AUX_CPUS:-auto}"
 PLE_IO="${PLE_IO:-ram}"
-SPEC="${SPEC:-4}"
+DRAFTING="${DRAFTING:-auto}"
+DF2_TUNED_HOST="$WORK_ROOT/Strata-data/dflash2/qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack"
+DF2_TUNED_CTR="/work/Strata-data/dflash2/qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack"
+DF2_STOCK_HOST="$WORK_ROOT/Strata-data/dflash2/qwen3.8-flash-next-dflash2.q4_0-selq4.pack"
+DF2_STOCK_CTR="/work/Strata-data/dflash2/qwen3.8-flash-next-dflash2.q4_0-selq4.pack"
+DF2_IS_TUNED=0
+if [[ -z "${DF2_PACK_HOST:-}" ]]; then
+  if [[ -f "$DF2_TUNED_HOST" ]]; then
+    DF2_PACK_HOST="$DF2_TUNED_HOST"
+    DF2_PACK_CTR="${DF2_PACK_CTR:-$DF2_TUNED_CTR}"
+    DF2_IS_TUNED=1
+  else
+    DF2_PACK_HOST="$DF2_STOCK_HOST"
+    DF2_PACK_CTR="${DF2_PACK_CTR:-$DF2_STOCK_CTR}"
+  fi
+else
+  DF2_PACK_CTR="${DF2_PACK_CTR:-/work/Strata-data/dflash2/$(basename "$DF2_PACK_HOST")}"
+  [[ "$DF2_PACK_HOST" == *"strata1"* ]] && DF2_IS_TUNED=1
+fi
+if [[ "$DRAFTING" == "auto" ]]; then
+  if [[ -f "$DF2_PACK_HOST" ]]; then
+    DRAFTING="dflash2"
+  else
+    DRAFTING="mtp"
+  fi
+fi
+if [[ "$DRAFTING" == "dflash2" ]]; then
+  if [[ "$DF2_IS_TUNED" == "1" ]]; then
+    SPEC="${SPEC:-8}"
+  else
+    SPEC="${SPEC:-6}"
+  fi
+  DRAFT_CONF="${DRAFT_CONF:-0.50}"
+  SH_STREAM="${SH_STREAM:-0}"
+else
+  SPEC="${SPEC:-4}"
+  DRAFT_CONF="${DRAFT_CONF:-0.50}"
+  SH_STREAM="${SH_STREAM:-1}"
+fi
 SPEC_MIN_P="${SPEC_MIN_P:-0.7}"
 VRAM_RESERVE_MIB="${VRAM_RESERVE_MIB:-512}"
 CONV_CACHE_MIB="${CONV_CACHE_MIB:-16384}"
@@ -108,9 +147,6 @@ cfg = {
     "--expert-profile", "/work/Strata/terminal/data/expert-profile.bin",
     "--expert-cache", "auto",
     "--prefill", "auto",
-    "--spec", "${SPEC}",
-    "--spec-min-p", "${SPEC_MIN_P}",
-    "--mtp", "/work/Strata-data/mtp/rt",
     "--max-context", "${CTX}",
     "--kv", "int8",
     "--kv-resident", "${KV_RESIDENT}",
@@ -133,6 +169,7 @@ cfg = {
     "STRATA_ROUTE_TAIL_SKIP": "0",
     "STRATA_ADAPT_OVERLAP": "0",
     "STRATA_NAN_GUARD": "1",
+    "STRATA_SH_STREAM": "${SH_STREAM}",
     "STRATA_HIP_PROMPT_F16": "${PROMPT_F16}",
     "STRATA_GFX906_ATTN_QUERY_SWIZZLE": "1",
     "STRATA_GFX906_ATTN_REDUCE12": "1",
@@ -148,6 +185,17 @@ cfg = {
     "STRATA_IQ256_GATHER": "${IQ256_GATHER}",
   }
 }
+if "${DRAFTING}" == "dflash2":
+  cfg["drafting"] = "dflash2"
+  cfg["args"].extend(["--mtp-draft-vocab", "/work/Strata-data/mtp/rt/draft_vocab.bin"])
+  cfg["user_args"] = [
+    "--draft-model", "${DF2_PACK_CTR}",
+    "--spec", "${SPEC}",
+    "--draft-conf", "${DRAFT_CONF}",
+  ]
+else:
+  cfg["drafting"] = "mtp"
+  cfg["args"].extend(["--mtp", "/work/Strata-data/mtp/rt", "--spec", "${SPEC}", "--spec-min-p", "${SPEC_MIN_P}"])
 if "${DENSE_I8}" == "1":
   cfg["env"].update({
     "STRATA_DENSE_I8": "1",
