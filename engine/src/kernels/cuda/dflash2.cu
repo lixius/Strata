@@ -1767,7 +1767,12 @@ void df2_attention_variant(int v) { g_attn_variant = v; }
 // (26) is 25-45% faster on every matrix of 1000 rows and more (gate+up 56 -> 44.5 us, down 39 -> 23.4, qkv 26.8 -> 21.4, o 23.6 -> 14.9, fc 61.5 -> 35.2, kv 15.2 -> 10.0), and one
 // warp a row with unroll 1 (31) is 2x faster on the 256 and 640 row matrices (akp / mkp 12.1 -> 6.3 us, selector 11.1 -> 5.2); all bitwise the same results.
 static int df2_q4_auto(int rows) {
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_HIP_GFX906)
+    // MI50 (gfx906 wave64): dflash2_gemm_bench q4 (all 8 shapes, bitwise equal to v1/v17):
+    // v42 (W=2/1 wave64, R=4, U=1) beats v17 by 18-44% on rows >= 1024 (gate+up 119->85 us, down 94->57.5 us, fc 167->93 us);
+    // v20 (W=4, R=1, U=8) beats v17 by 28-39% on small rows <= 640 (akp 13.4->9.6 us, sel 13.2->8.1 us).
+    return rows <= 640 ? 20 : 42;
+#elif defined(STRATA_USE_HIP)
     static strata::core::PerDeviceFlag<> rdna34_dev;   // per card (#4431): RDNA3 (gfx1100..gfx1151) + RDNA4 (gfx12) Wave32 tuning
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) (void) cudaGetLastError();
