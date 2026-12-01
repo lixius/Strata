@@ -12,7 +12,7 @@
 #    QUANT=iq3_s  CTX=262144  KV_RESIDENT=32768  PORT=8081  HOST=127.0.0.1
 #    DRAFTING=auto|dflash2|mtp (默认 auto: 优先 Strata 微调版 DFlash2 strata1 pack，其次原版 DFlash2，最后回退 MTP)
 #    SPEC=8 (strata1 默认 8 -> 95+ tok/s; 原版 DFlash2 默认 6; MTP 默认 4)  DRAFT_CONF=0.50  SPEC_MIN_P=0.7
-#    POOL_WORKERS=18  AUX_CPUS=19,39  PLE_IO=ram  VRAM_RESERVE_MIB=512  CONV_CACHE_MIB=16384
+#    POOL_WORKERS=18  AUX_CPUS=19,39  PLE_IO=ram  VRAM_RESERVE_MIB=512  CONV_CACHE_MIB=32768  CONV_CACHE_SLOTS=48  CONV_SPILL_MIB=204800  CONV_SPILL_PERSIST=1
 #    MI50_OC_PROFILE=ultra|balanced|stock (perf-max 时默认 ultra: 1850/1175MHz 275W 1050mV + FCLK=1278MHz)
 #    DENSE_I8=1 (W8A8 INT8 sdot4 BK=64 预填充; 设 0 回退 FP16)  HC_Q8=1 (Wave64 sdot4 Q8_0 HC)  PA_FAST=1 (Flash QSA)
 #    BIT_EXACT=1 (一键回退 100% 比特精确模式：关闭 dense_i8、HC_Q8、PA_FAST、GDN_CHUNKED 与 GR_SPLIT)
@@ -75,7 +75,10 @@ else
 fi
 SPEC_MIN_P="${SPEC_MIN_P:-0.7}"
 VRAM_RESERVE_MIB="${VRAM_RESERVE_MIB:-512}"
-CONV_CACHE_MIB="${CONV_CACHE_MIB:-16384}"
+CONV_CACHE_MIB="${CONV_CACHE_MIB:-32768}"
+CONV_CACHE_SLOTS="${CONV_CACHE_SLOTS:-48}"
+CONV_SPILL_MIB="${CONV_SPILL_MIB:-204800}"
+CONV_SPILL_PERSIST="${CONV_SPILL_PERSIST:-1}"
 MODEL_ID="${MODEL_ID:-qwen3.8-flash}"
 
 BIT_EXACT="${BIT_EXACT:-0}"
@@ -169,6 +172,8 @@ cfg = {
     "--pcie-frac", "0",
     "--vram-reserve-mib", "${VRAM_RESERVE_MIB}",
     "--conversation-cache-mib", "${CONV_CACHE_MIB}",
+    "--conversation-cache-slots", "${CONV_CACHE_SLOTS}",
+    "--conversation-spill-mib", "${CONV_SPILL_MIB}",
   ],
   "cwd": "/work/Strata",
   "tokenizer": "/work/Strata-data/packs/${QUANT}/tokenizer",
@@ -205,6 +210,8 @@ cfg = {
     "STRATA_DF2_PRIO": "${DF2_PRIO}",
   }
 }
+if "${CONV_SPILL_PERSIST}" == "1":
+  cfg["args"].append("--conversation-spill-persist")
 if "${DRAFTING}" == "dflash2":
   cfg["drafting"] = "dflash2"
   cfg["args"].extend(["--mtp-draft-vocab", "/work/Strata-data/mtp/rt/draft_vocab.bin"])
