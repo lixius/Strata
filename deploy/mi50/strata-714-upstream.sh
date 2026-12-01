@@ -12,7 +12,8 @@
 #    QUANT=iq3_s  CTX=262144  KV_RESIDENT=32768  PORT=8081  HOST=127.0.0.1
 #    DRAFTING=auto|dflash2|mtp (默认 auto: 优先 Strata 微调版 DFlash2 strata1 pack，其次原版 DFlash2，最后回退 MTP)
 #    SPEC=8 (strata1 默认 8 -> 95+ tok/s; 原版 DFlash2 默认 6; MTP 默认 4)  DRAFT_CONF=0.50  SPEC_MIN_P=0.7
-#    POOL_WORKERS=18  AUX_CPUS=19,39  PLE_IO=ram  VRAM_RESERVE_MIB=512  CONV_CACHE_MIB=32768  CONV_CACHE_SLOTS=48  CONV_SPILL_MIB=204800  CONV_SPILL_PERSIST=1
+#    POOL_WORKERS=18  AUX_CPUS=19,39  PLE_IO=ram  VRAM_RESERVE_MIB=640  CONV_CACHE_MIB=32768  CONV_CACHE_SLOTS=48  CONV_SPILL_MIB=204800  CONV_SPILL_PERSIST=1
+#    REASONING_CLOSE_RETRY=1 (#1053: 未闭合 </think> 吐 EOS 时自动补 </think> 续写答案)  DEFAULT_TEMP=0.6 (覆盖默认采样温度; 置空沿用模型卡 1.0)
 #    VISION=cpu|off (默认 cpu: 0 显存占用, 20C Xeon 原生 AVX2 编码)  VISION_THREADS=18  VISION_MAX_TOKENS=1024
 #    MI50_OC_PROFILE=ultra|balanced|stock (perf-max 时默认 ultra: 1850/1175MHz 275W 1050mV + FCLK=1278MHz)
 #    DENSE_I8=1 (W8A8 INT8 sdot4 BK=64 预填充; 设 0 回退 FP16)  HC_Q8=1 (Wave64 sdot4 Q8_0 HC)  PA_FAST=1 (Flash QSA)
@@ -75,11 +76,13 @@ else
   SH_STREAM="${SH_STREAM:-1}"
 fi
 SPEC_MIN_P="${SPEC_MIN_P:-0.7}"
-VRAM_RESERVE_MIB="${VRAM_RESERVE_MIB:-512}"
+VRAM_RESERVE_MIB="${VRAM_RESERVE_MIB:-640}"
 CONV_CACHE_MIB="${CONV_CACHE_MIB:-32768}"
 CONV_CACHE_SLOTS="${CONV_CACHE_SLOTS:-48}"
 CONV_SPILL_MIB="${CONV_SPILL_MIB:-204800}"
 CONV_SPILL_PERSIST="${CONV_SPILL_PERSIST:-1}"
+REASONING_CLOSE_RETRY="${REASONING_CLOSE_RETRY:-1}"
+DEFAULT_TEMP="${DEFAULT_TEMP:-0.6}"
 VISION="${VISION:-cpu}"
 VISION_EXE_CTR="${VISION_EXE_CTR:-/work/Strata/build-vision/bin/strata-vision}"
 VISION_MMPROJ_HOST="${VISION_MMPROJ_HOST:-$MODELS_HOST/mmproj-Qwen3.8-Flash-Next-BF16.gguf}"
@@ -219,6 +222,10 @@ cfg = {
 }
 if "${CONV_SPILL_PERSIST}" == "1":
   cfg["args"].append("--conversation-spill-persist")
+if "${REASONING_CLOSE_RETRY}" == "1":
+  cfg["reasoning_close_retry"] = True
+if "${DEFAULT_TEMP}":
+  cfg["sampling"] = {"temperature": float("${DEFAULT_TEMP}")}
 if "${VISION}" == "cpu" and "${VISION_MMPROJ_HOST}":
   import os
   if os.path.isfile("${VISION_MMPROJ_HOST}"):
