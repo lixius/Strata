@@ -88,7 +88,7 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
         rows_ahead(blk, pf);
         // EX: independent integer accumulators a token (A of them) cut the dependent madd+add chain from eight steps to 8/A -
         // few tokens have too little else in flight to hide it (integer sums, the same bits)
-        constexpr int A = EX ? (NT == 1 ? 4 : NT == 2 ? 2 : 1) : 1;
+        constexpr int A = EX ? (NT == 1 ? 4 : NT == 2 ? 2 : 1) : (NT <= 2 ? 2 : 1);
         __m256i acci[NT][A];
         for (int t = 0; t < NT; ++t)
             for (int a = 0; a < A; ++a) acci[t][a] = _mm256_setzero_si256();
@@ -616,6 +616,18 @@ void iq4nl_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* con
     const __m128i m4b = _mm_set1_epi8(0x0f);
     const int nb = n / QK4_NL;
     const int pf = prefetch_distance();
+    // Hoist per-block FP16->FP32 activation scales once outside the row loop (bit-exact).
+    float dy_stack[NT][256];
+    std::vector<float> dy_heap;
+    float* dy_ptr[NT];
+    if (nb <= 256) {
+        for (int t = 0; t < NT; ++t) dy_ptr[t] = dy_stack[t];
+    } else {
+        dy_heap.resize((size_t) NT * (size_t) nb);
+        for (int t = 0; t < NT; ++t) dy_ptr[t] = dy_heap.data() + (size_t) t * (size_t) nb;
+    }
+    for (int t = 0; t < NT; ++t)
+        for (int ib = 0; ib < nb; ++ib) dy_ptr[t][ib] = h2f(y[t][ib].d);
     for (int r = r0; r < r1; ++r) {
         const uint8_t* row = w + (size_t) r * row_bytes;
         __m256 accf[NT];
@@ -634,7 +646,7 @@ void iq4nl_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* con
                 const block_q8_0& b = y[t][ib];
                 const __m256i q8 = _mm256_loadu_si256((const __m256i*) b.qs);
                 const __m256i p = dot4u(aq, _mm256_sign_epi8(q8, q4));
-                accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * h2f(b.d)), _mm256_cvtepi32_ps(p), accf[t]);
+                accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * dy_ptr[t][ib]), _mm256_cvtepi32_ps(p), accf[t]);
             }
         }
         for (int t = 0; t < NT; ++t) out[t][r] = hsum8(accf[t]);
