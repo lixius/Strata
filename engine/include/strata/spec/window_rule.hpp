@@ -37,6 +37,11 @@ inline bool mtp_q_applies(bool use_mtp, bool df2_active, bool mtp_prob, bool fro
     return use_mtp && !df2_active && mtp_prob && !from_lookup && !first_window && mtp_rows > 1;
 }
 
+/// DFlash2's selector q lists (STRATA_DF2_PROB) are the proposal law for candidates DFlash2 drew.
+inline bool df2_q_applies(bool df2_active, bool df2_prob, bool from_lookup, bool first_window, int df2_rows) {
+    return df2_active && df2_prob && !from_lookup && !first_window && df2_rows > 1;
+}
+
 /// DFlash2 with a LONG suffix match: the lookup window is taken without a DFlash2 draft round.  The choice "lookup or DFlash2" needs the draft only to
 /// test that its first token agrees; when the match is long the lookup is the likelier winner and the draft (2.4 ms on Metal, 1.2 ms on the RTX PRO
 /// 5000) would be thrown away.  The round's draft is then DEFERRED to the start of the next iteration, where the policy decides (lookup: the committed
@@ -66,6 +71,13 @@ inline int choose_window(const WindowRuleIn& in) {
         T = 1;
         double chain = 1.0;
         while (T < in.cap && (chain *= (double) in.dprob[T - 1]) >= in.draft_conf) ++T;
+        // STRATA_DF2_MIN_T=N: minimum verify window width when DFlash2 drafts (on cards like MI50 where T=2 costs 0 ms over T=1,
+        // keeping T >= 2 never throws away the free first draft; independent of drawn token -> lossless).
+        static const int df2_min_t = [] {
+            const char* e = std::getenv("STRATA_DF2_MIN_T");
+            return e != nullptr && e[0] != '\0' ? std::atoi(e) : 1;
+        }();
+        if (df2_min_t > T) T = std::min(df2_min_t, in.cap);
     }
     return T;
 }

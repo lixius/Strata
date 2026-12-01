@@ -20,6 +20,8 @@ constexpr int kDf2MaxChunks = 17;      ///< ceil((2047 context keys + 8 block ke
 constexpr int kDf2PartChunks = 33;     ///< SYCL: the attention partials hold up to 33 chunks of 64 keys (part: kDf2PartChunks x 8 x 32 x 130 floats)
 constexpr int kDf2TopK = 16;
 constexpr int kDf2TopBlocks = 64;      ///< partial top-k blocks per row (a block holds at most 4096 logits)
+constexpr int kDf2MetaWords = 48;      ///< d_meta_ / h_meta_ words: [0..31] positions/tokens, [32..47] probabilistic sampling params
+constexpr int kDf2SampleMetaOff = 32;  ///< offset of probabilistic sampling metadata in d_meta_ ([0]=mode, [1..2]=seed, [3..4]=pos0, [5]=temp, [6]=top_p, [7]=min_p, [8]=top_k, [9]=min_keep)
 
 /// out[b][c] = sum_{o < 2, b - o >= 0} (base[o][c] + dyn[b * dyn_stride + o * groups + c / group]) * x[(b - o) * H + c]  (+ resid[b][c] when
 /// resid != null; out may equal resid).  x is [rows][H]; base is [2][H]; `dyn` points at this convolution's [2][groups] slice of row 0.
@@ -100,8 +102,13 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
 /// out_tok[i] and out_prob[i] (the softmax probability of the pick among the 16).  `prev0` is read from *anchor_tok on the device.
 /// `cb_q4`: the codebooks are ggml Q4_0 rows in block order (rank / 32 blocks of 18 bytes a row: fp16 d, 16 bytes, value i in the low nibble of byte i,
 /// value i + 16 in the high nibble; NOT tiled like the matrices), dequantized to fp32 ((q - 8) * d) before the same dot; default: bf16 rows.
+/// `sample_meta` (optional, kDf2MetaWords - kDf2SampleMetaOff ints on device) + `out_q` (optional, rows * kSpecQStride ints):
+/// when sample_meta != nullptr && sample_meta[0] == 1 (STRATA_DF2_PROB=1), applies top_k / top_p / min_p / temperature to the 16 selector
+/// scores, draws out_tok[i] from q_i via Philox (conditioning prev on the draw), writes unbiased out_prob[i] = max(q_i), and writes
+/// the sparse proposal distribution q_i to out_q + i * kSpecQStride for lossless speculative rejection sampling (sample_tokens_spec).
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
-                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4 = false);
+                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4 = false,
+                const int32_t* sample_meta = nullptr, int32_t* out_q = nullptr);
 
 /// The verify window's tap: out[r][d] = mean over the hc streams c of (R[r][c][d] + bo[r][d] * 2 * sigmoid(inject[r][c] / hc)) - the layer output with
 /// its pending FFN write (gr_write) applied, averaged over the streams.  R rows are `R_stride` floats apart, bo rows `bo_stride`, inject rows

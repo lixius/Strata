@@ -11,7 +11,8 @@
 #  常用环境变量覆盖:
 #    QUANT=iq3_s  CTX=262144  KV_RESIDENT=32768  PORT=8081  HOST=127.0.0.1
 #    DRAFTING=auto|dflash2|mtp (默认 auto: 优先 Strata 微调版 DFlash2 strata1 pack，其次原版 DFlash2，最后回退 MTP)
-#    SPEC=8 (strata1 默认 8 -> 95+ tok/s; 原版 DFlash2 默认 6; MTP 默认 4)  DRAFT_CONF=0.50  SPEC_MIN_P=0.7
+#    SPEC=8 (strata1 默认 8 -> 117 tok/s 贪婪 / 68-77 tok/s 采样)  DRAFT_CONF=0.50  SPEC_MIN_P=0.7
+#    DF2_PROB=1 (选择器无损拒绝采样)  DF2_PROB_CONF=0.60  DF2_PROB_DT=1.0  DF2_MIN_T=2  DF2_LOOKUP_SKIP=8  DF2_HEAD=native (248K 全词表 + 省 213 MiB 显存 -> +109 专家槽)
 #    POOL_WORKERS=18  AUX_CPUS=19,39  PLE_IO=ram  VRAM_RESERVE_MIB=640  CONV_CACHE_MIB=32768  CONV_CACHE_SLOTS=48  CONV_SPILL_MIB=204800  CONV_SPILL_PERSIST=1
 #    REASONING_CLOSE_RETRY=1 (#1053: 未闭合 </think> 吐 EOS 时自动补 </think> 续写答案)  DEFAULT_TEMP=0.6 (覆盖默认采样温度; 置空沿用模型卡 1.0)
 #    VISION=cpu|off (默认 cpu: 0 显存占用, 20C Xeon 原生 AVX2 编码)  VISION_THREADS=18  VISION_MAX_TOKENS=1024
@@ -114,6 +115,12 @@ FUSE_HITS="${FUSE_HITS:-1}"
 FUSE_WAIT="${FUSE_WAIT:-1}"
 DF2_FORK="${DF2_FORK:-0}"
 DF2_PRIO="${DF2_PRIO:-0}"
+DF2_PROB="${DF2_PROB:-1}"
+DF2_PROB_CONF="${DF2_PROB_CONF:-0.60}"
+DF2_PROB_DT="${DF2_PROB_DT:-1.0}"
+DF2_MIN_T="${DF2_MIN_T:-2}"
+DF2_LOOKUP_SKIP="${DF2_LOOKUP_SKIP:-8}"
+DF2_HEAD="${DF2_HEAD:-native}"
 MI50_OC_PROFILE="${MI50_OC_PROFILE:-ultra}"
 AMDGPU_IRQ_CPUS="${AMDGPU_IRQ_CPUS:-19,39}"
 DECODE_TIMING="${DECODE_TIMING:-0}"
@@ -218,8 +225,15 @@ cfg = {
     "STRATA_FUSE_WAIT": "${FUSE_WAIT}",
     "STRATA_DF2_FORK": "${DF2_FORK}",
     "STRATA_DF2_PRIO": "${DF2_PRIO}",
+    "STRATA_DF2_PROB": "${DF2_PROB}",
+    "STRATA_DF2_PROB_CONF": "${DF2_PROB_CONF}",
+    "STRATA_DF2_PROB_DT": "${DF2_PROB_DT}",
+    "STRATA_DF2_MIN_T": "${DF2_MIN_T}",
+    "STRATA_DF2_LOOKUP_SKIP": "${DF2_LOOKUP_SKIP}",
   }
 }
+if "${DF2_HEAD}":
+  cfg["env"]["STRATA_DF2_HEAD"] = "${DF2_HEAD}"
 if "${CONV_SPILL_PERSIST}" == "1":
   cfg["args"].append("--conversation-spill-persist")
 if "${REASONING_CLOSE_RETRY}" == "1":

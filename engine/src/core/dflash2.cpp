@@ -310,7 +310,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
         return true;
     };
     const size_t B = kRows;
-    bool ok = dev(&d_meta_, 32) && dev(&xq_, kernels::native_q8_1_bytes(N_, kRows) + 4096) && dev(&xil_, kernels::native_q8_1_il_bytes(N_, kRows) + 4096) && dev(&xqp_, (size_t) 5 * N_ * 8 + 4096) && dev(&xdp_, (size_t) 5 * N_ / 32 * 8 + 64) && dev(&xqc_, (size_t) 5 * N_ * 8 + 4096) && dev(&xdc_, (size_t) 5 * N_ / 32 * 8 + 64) && dev(&rt_ctx_, 2 * B * 128) && dev(&rope_inv_, 64) &&
+    bool ok = dev(&d_meta_, kernels::kDf2MetaWords) && dev(&xq_, kernels::native_q8_1_bytes(N_, kRows) + 4096) && dev(&xil_, kernels::native_q8_1_il_bytes(N_, kRows) + 4096) && dev(&xqp_, (size_t) 5 * N_ * 8 + 4096) && dev(&xdp_, (size_t) 5 * N_ / 32 * 8 + 64) && dev(&xqc_, (size_t) 5 * N_ * 8 + 4096) && dev(&xdc_, (size_t) 5 * N_ / 32 * 8 + 64) && dev(&rt_ctx_, 2 * B * 128) && dev(&rope_inv_, 64) &&
               dev(&fcy_, B * N_) && dev(&hctx_, B * N_) && dev(&kc_, B * NKV_ * HD_) && dev(&vc_, B * NKV_ * HD_) && dev(&h_, B * N_) && dev(&xn_, B * N_) &&
               dev(&xc_, B * N_) && dev(&dyn_, B * 640) && dev(&q_, B * NH_ * HD_) && dev(&qn_, B * NH_ * HD_) && dev(&k_, B * NKV_ * HD_) && dev(&v_, B * NKV_ * HD_) &&
               dev(&kblk_, B * NKV_ * HD_) && dev(&ao_, B * NH_ * HD_) && dev(&o_, B * N_) && dev(&gate_, B * I_) && dev(&up_, B * I_) && dev(&mlp_, B * N_) &&
@@ -321,13 +321,15 @@ bool Dflash2Drafter::alloc(std::string& err) {
     if (!ok) { err = "dflash2: the drafter's buffers do not fit in VRAM"; return false; }
     void* hd = nullptr;
     void* dd = nullptr;
-    if (!mapped(32 * 4, (void**) &hd, &dd)) { err = "dflash2: mapped staging"; return false; }
+    if (!mapped(kernels::kDf2MetaWords * 4, (void**) &hd, &dd)) { err = "dflash2: mapped staging"; return false; }
     h_meta_ = (int32_t*) hd;
     m_meta_ = (int32_t*) dd;
-    if (!mapped(64 * 4, &hd, &dd)) { err = "dflash2: mapped output"; return false; }
+    if (!mapped((64 + kDrafts * kSpecQStride) * 4, &hd, &dd)) { err = "dflash2: mapped output"; return false; }
     h_out_ = (int32_t*) hd;
     out_tok_ = (int32_t*) dd;            // the select kernel writes the 7 picks here (host-visible) ...
     out_prob_ = (float*) dd + 16;        // ... and their probabilities at +16 ints
+    h_q_ = h_out_ + 64;                  // ... and SpecQ rows at +64 ints (STRATA_DF2_PROB=1)
+    out_q_ = (int32_t*) dd + 64;
     rt_blk_ = rt_ctx_ + B * 128;
     cudaMemset(rt_ctx_, 0, 2 * B * 128 * 4);
     kernels::df2_rope_inv(theta_, rope_inv_, nullptr);
@@ -610,7 +612,8 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
         stamp("gemm:candidate_selector.hidden_projection");
         df2_select(hsel_, topval_, toptok_, reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.predecessor_codebook").off),
                    reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.successor_codebook").off), rank_, ndraft_, d_meta_ + 16, out_tok_,
-                   out_prob_, cs, find("candidate_selector.predecessor_codebook").dtype == "q4_0");
+                   out_prob_, cs, find("candidate_selector.predecessor_codebook").dtype == "q4_0",
+                   d_meta_ + kernels::kDf2SampleMetaOff, out_q_);
     } catch (const std::exception& e) {
         err = e.what();
         return false;
@@ -621,7 +624,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
 bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
     if (exec_[n]) return true;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "dflash2: begin capture"; return false; }
-    kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
+    kernels::copy_i32_from_mapped(d_meta_, m_meta_, kernels::kDf2MetaWords, cs_);
     kernels::df2_rope_table_inv(d_meta_, 16, rope_inv_, rt_ctx_, cs_);   // the context rows' and the block rows' tables in one launch, before the branches split
     // the context update (fc, the keys and values) and the block's front run side by side: they meet before each layer's attention
     // measured: -0.3 ms a round on an RTX 3060, +0.0..0.7 on a Strix Halo (gfx1151), so the HIP builds keep one stream (STRATA_DF2_FORK=1 / 0 overrides)
@@ -747,6 +750,44 @@ void Dflash2Drafter::set_max_drafts(int n) {
         if (e) { cudaGraphExecDestroy(e); e = nullptr; }
     graph_taps_ = nullptr;
     ndraft_ = n;
+}
+
+bool Dflash2Drafter::prob_env() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_DF2_PROB");
+        return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+
+float Dflash2Drafter::prob_temp_scale() {
+    static const float s = [] {
+        const char* e = std::getenv("STRATA_DF2_PROB_DT");
+        const float v = e != nullptr && e[0] != '\0' ? (float) std::atof(e) : 1.0f;
+        return v > 0.0f ? v : 1.0f;
+    }();
+    return s;
+}
+
+float Dflash2Drafter::prob_min_temp() {
+    static const float s = [] {
+        const char* e = std::getenv("STRATA_DF2_MIN_TEMP");
+        return e != nullptr && e[0] != '\0' ? (float) std::atof(e) : 0.0f;
+    }();
+    return s;
+}
+
+double Dflash2Drafter::prob_conf_override() {
+    static const double v = [] {
+        const char* e = std::getenv("STRATA_DF2_PROB_CONF");
+        return e != nullptr && e[0] != '\0' ? std::atof(e) : -1.0;
+    }();
+    return v;
+}
+
+void Dflash2Drafter::set_draft_sampling(const strata::kernels::SamplerParams& sp) {
+    draft_sp_ = sp;
+    prob_active_ = prob_env() && !sp.greedy && sp.temperature > 0.0f && sp.temperature >= prob_min_temp();
 }
 
 bool Dflash2Drafter::prepare(const float* taps, std::string& err) {
@@ -1191,6 +1232,21 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     h_meta_[17] = (int32_t) s;
     h_meta_[24] = anchor;
     for (int i = 1; i < 8; ++i) h_meta_[24 + i] = mask_token_;
+    if (prob_active_) {
+        auto f2i = [](float f) { int32_t i; std::memcpy(&i, &f, 4); return i; };
+        h_meta_[kernels::kDf2SampleMetaOff + 0] = 1;
+        h_meta_[kernels::kDf2SampleMetaOff + 1] = (int32_t) (uint32_t) draft_sp_.seed;
+        h_meta_[kernels::kDf2SampleMetaOff + 2] = (int32_t) (uint32_t) (draft_sp_.seed >> 32);
+        h_meta_[kernels::kDf2SampleMetaOff + 3] = (int32_t) (uint32_t) s;
+        h_meta_[kernels::kDf2SampleMetaOff + 4] = (int32_t) (uint32_t) ((uint64_t) s >> 32);
+        h_meta_[kernels::kDf2SampleMetaOff + 5] = f2i(draft_sp_.temperature * prob_temp_scale());
+        h_meta_[kernels::kDf2SampleMetaOff + 6] = f2i(draft_sp_.top_p);
+        h_meta_[kernels::kDf2SampleMetaOff + 7] = f2i(draft_sp_.min_p);
+        h_meta_[kernels::kDf2SampleMetaOff + 8] = draft_sp_.top_k;
+        h_meta_[kernels::kDf2SampleMetaOff + 9] = draft_sp_.min_keep;
+    } else {
+        h_meta_[kernels::kDf2SampleMetaOff + 0] = 0;
+    }
     for (int i = 0; i < kDrafts; ++i) { ((volatile int32_t*) h_out_)[i] = -1; }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     log_stage(pos0, n_new);
@@ -1200,7 +1256,7 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
         for (cudaEvent_t e : prof_->ev) cudaEventDestroy(e);   // the stamps of context() calls are not a round
         prof_->ev.clear();
         prof_->name.clear();
-        kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
+        kernels::copy_i32_from_mapped(d_meta_, m_meta_, kernels::kDf2MetaWords, cs_);
         stamp("start");
         if (!record_context(taps, n_new, cs_, err) || !record_block(cs_, err)) return false;
         prof_collect();

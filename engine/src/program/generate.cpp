@@ -13611,6 +13611,10 @@ int main(int argc, char** argv) {
                              o.draft_model.c_str(), df2.ms_capture, o.spec, df2_solo ? "no MTP layer is loaded (--draft-fallback none)" : "the MTP layer stays as the fallback",
                              df2_chain ? (std::string("; layer split: the drafter is on CUDA") + std::to_string(df2.device()) + " (" + (df2_on_last ? "last" : "first") +
                                           " stage), the other stages' taps are gathered onto it").c_str() : "");
+                if (strata::core::Dflash2Drafter::prob_env())
+                    std::fprintf(stderr, "strata serve: DFlash2 lossless selector rejection sampling ON (STRATA_DF2_PROB=1, dt=%.2f, min_temp=%.2f, conf=%.2f)\n",
+                                 strata::core::Dflash2Drafter::prob_temp_scale(), strata::core::Dflash2Drafter::prob_min_temp(),
+                                 strata::core::Dflash2Drafter::prob_conf_override() >= 0.0 ? strata::core::Dflash2Drafter::prob_conf_override() : o.draft_conf);
             }
         }
         // the taps of the window just run (rows 0..rows-1), where the drafter reads them: the verifier's own buffer on one card; on a layer split every
@@ -21425,6 +21429,9 @@ int main(int argc, char** argv) {
             ver.set_sampling(req_sp);
             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
             if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
+#if defined(STRATA_HAVE_DFLASH2)
+            if (use_df2) df2.set_draft_sampling(req_sp);   // STRATA_DF2_PROB=1: lossless selector rejection sampling (no-op otherwise)
+#endif
             const bool gated_proposal = use_mtp && mtp.prob() && strata::core::spec_gate_pick() &&
                 gated_proposal_usable(o.pipeline_windows < 2 && o.batch == 0 && n_stages == 1 && !multi_gpu && drive.d.remote_count == 0,
                                       o.lookup_chain, o.adapt_swaps, req_pcie_frac != 0.0 || o.pcie_frac_auto, spec_cost || req_df2, S,
@@ -22707,6 +22714,10 @@ int main(int argc, char** argv) {
                         wr.use_mtp = use_mtp; wr.draft_on = draft_on; wr.df2_active = req_df2; wr.spec_cost = spec_cost; wr.first_window = first_window;
                         wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = req_spec_min_p;
                         wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
+#if defined(STRATA_HAVE_DFLASH2)
+                        if (req_df2 && df2.prob() && strata::core::Dflash2Drafter::prob_conf_override() >= 0.0)
+                            wr.draft_conf = strata::core::Dflash2Drafter::prob_conf_override();
+#endif
                         T = strata::spec::choose_window(wr);
                     }
                     if (first_window) T = merge_T > 0 ? merge_T : 1;
@@ -22721,8 +22732,14 @@ int main(int argc, char** argv) {
                             for (int i = 0; i < tr_k; ++i) tr_s[(size_t) i] = sbuf[(size_t) i];
                         }
                         // a probabilistic window must not condition the source on the draw: the policy copy fixed at the request's start
-                        // chooses, and the lookup is taken without asking whether the MTP's first guess agrees
-                        const bool probabilistic = use_mtp && !req_df2 && mtp.prob();   // DFlash2's candidates are not draws from the MTP's q
+                        // chooses, and the lookup is taken without asking whether the drafter's first guess agrees
+                        const bool df2_prob_on =
+#if defined(STRATA_HAVE_DFLASH2)
+                            req_df2 && df2.prob();
+#else
+                            false;
+#endif
+                        const bool probabilistic = (use_mtp && !req_df2 && mtp.prob()) || df2_prob_on;
                         if (k > 0 && (probabilistic || !draft_on || sbuf[0] == drafts[0])) {
                             // a learning stretch may run a longer window than the proposal to time that size: the extra rows repeat the proposal's last
                             // token, which the verifier rejects (a deterministic proposal only: a probabilistic window keeps its own draws)
@@ -22984,9 +23001,18 @@ int main(int argc, char** argv) {
                 // STRATA_SPEC_PROB: the MTP drafts' distributions q, judged by rejection sampling (core/spec_prob.hpp);
                 // a suffix window and the lookup chain's tail are point masses and keep the exact-match rule
                 // (never on a first window: a merged one holds prompt tokens, not drafts)
+                const bool df2_prob_now =
+#if defined(STRATA_HAVE_DFLASH2)
+                    req_df2 && df2.prob();
+#else
+                    false;
+#endif
                 if (gated_proposal) ver.set_spec_proposal(proposal.n_q ? proposal.mu.data() : nullptr, proposal.n_q);
                 else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
-                const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
+#if defined(STRATA_HAVE_DFLASH2)
+                else if (strata::spec::df2_q_applies(req_df2, df2.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(df2.spec_q(), T_mtp - 1);   // STRATA_DF2_PROB: selector's q lists
+#endif
+                const auto decode_pool_fn = (use_mtp && mtp.prob()) || df2_prob_now ? invariant_win_pool_fn : win_pool_fn;
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
                 if (!ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
                     exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
@@ -24540,6 +24566,9 @@ int main(int argc, char** argv) {
         mem_mark("the verifier and the drafter's binding");
         ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here
         if (use_mtp) mtp.set_draft_sampling(sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
+#if defined(STRATA_HAVE_DFLASH2)
+        if (use_df2) df2.set_draft_sampling(sp);   // STRATA_DF2_PROB=1: lossless selector rejection sampling (no-op otherwise)
+#endif
         ver.set_split(o.spec_split);
         // auto: the copy kernel for every pack.  DMA (the native packs' default until 0.1.13) has the host call
         // cudaMemcpyAsync + cudaLaunchHostFunc inside a verify window while the GPU spins on the flag they raise;
@@ -25036,6 +25065,10 @@ int main(int argc, char** argv) {
                 wr.use_mtp = use_mtp; wr.draft_on = draft_on; wr.df2_active = spec_uses_df2; wr.spec_cost = spec_cost; wr.first_window = first_window;
                 wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = o.spec_min_p;
                 wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
+#if defined(STRATA_HAVE_DFLASH2)
+                if (spec_uses_df2 && df2.prob() && strata::core::Dflash2Drafter::prob_conf_override() >= 0.0)
+                    wr.draft_conf = strata::core::Dflash2Drafter::prob_conf_override();
+#endif
                 T = strata::spec::choose_window(wr);
             }
             if (first_window) T = 1;
@@ -25045,8 +25078,14 @@ int main(int argc, char** argv) {
                 const int k = sfx.propose(o.spec - 1, sbuf.data());
                 sfx_match = sfx.last_match();
                 // a probabilistic window must not condition the source on the draw: the policy copy fixed at the start chooses, and the
-                // lookup is taken without asking whether the MTP's first guess agrees
-                const bool probabilistic = use_mtp && !spec_uses_df2 && mtp.prob();   // DFlash2's candidates are not draws from the MTP's q
+                // lookup is taken without asking whether the drafter's first guess agrees
+                const bool df2_prob_on =
+#if defined(STRATA_HAVE_DFLASH2)
+                    spec_uses_df2 && df2.prob();
+#else
+                    false;
+#endif
+                const bool probabilistic = (use_mtp && !spec_uses_df2 && mtp.prob()) || df2_prob_on;
                 if (k > 0 && (probabilistic || !draft_on || sbuf[0] == drafts[0])) {
                     const strata::spec::DraftPolicy::Pick pk = probabilistic
                         ? source_policy.choose(S_mtp, k, sfx_match) : policy.choose(T, k, sfx_match);
@@ -25123,11 +25162,20 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata: fetch verify: %lld admitted slots read back, %lld differ\n",
                                  (long long) checked, (long long) bad);
             }
+            const bool df2_prob_cli =
+#if defined(STRATA_HAVE_DFLASH2)
+                spec_uses_df2 && df2.prob();
+#else
+                false;
+#endif
             if (gated_proposal) ver.set_spec_proposal(proposal.n_q ? proposal.mu.data() : nullptr, proposal.n_q);
-            // the MTP's q lists judge only candidates the MTP drew: DFlash2's are a deterministic pick (exact-match path)
             else if (strata::spec::mtp_q_applies(use_mtp, spec_uses_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp) && o.spec_corrupt <= 0)
                 ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
-            const auto decode_pool_fn = use_mtp && mtp.prob() ? &drive_pool_multi_invariant : &drive_pool_multi;
+#if defined(STRATA_HAVE_DFLASH2)
+            else if (strata::spec::df2_q_applies(spec_uses_df2, df2.prob(), from_sfx, first_window, T_mtp) && o.spec_corrupt <= 0)
+                ver.set_spec_q(df2.spec_q(), T_mtp - 1);
+#endif
+            const auto decode_pool_fn = (use_mtp && mtp.prob()) || df2_prob_cli ? &drive_pool_multi_invariant : &drive_pool_multi;
             if (!ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err)) {
                 // The graph of a window size is captured the first time it is used, and the draft source took VRAM: when the capture runs
                 // out of memory the window gets one row narrower (the widths below it are already captured) instead of the run failing.

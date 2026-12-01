@@ -18,6 +18,8 @@
 #include <cstdlib>
 
 #include "strata/core/session.hpp"
+#include "strata/core/spec_prob.hpp"
+#include "strata/kernels/sampler.hpp"
 
 #include <cuda_runtime.h>
 
@@ -150,6 +152,16 @@ public:
     /// draft() returns token 0 with probability 0 for the rest.  Before prepare() / the first draft(); a later change drops the captured graphs.
     void set_max_drafts(int n);
 
+    /// STRATA_DF2_PROB=1: selector-backed lossless probabilistic rejection sampling for non-greedy requests.
+    /// No-op when STRATA_DF2_PROB is off or the request is greedy (or temperature < STRATA_DF2_MIN_TEMP).
+    void set_draft_sampling(const strata::kernels::SamplerParams& sp);
+    bool prob() const { return prob_active_; }
+    const int32_t* spec_q() const { return h_q_; }
+    static bool prob_env();
+    static float prob_temp_scale();
+    static float prob_min_temp();
+    static double prob_conf_override();
+
     uint64_t vram_bytes() const { return vram_; }
     int64_t n_draft_vocab() const { return n_dvocab_; }
     int n_embd() const { return N_; }
@@ -210,10 +222,14 @@ private:
     bool bound_ = false;
 
     // device buffers
-    int32_t* d_meta_ = nullptr;     ///< [0..7] context positions, [8..15] block positions, [16] anchor token, [17] anchor position, [24..31] block tokens
+    int32_t* d_meta_ = nullptr;     ///< [0..7] context positions, [8..15] block positions, [16] anchor token, [17] anchor position, [24..31] block tokens, [32..47] sampling params
     int32_t* h_meta_ = nullptr;     ///< host staging of d_meta_ (mapped; m_meta_ is its device alias)
     int32_t* m_meta_ = nullptr;
-    int32_t* h_out_ = nullptr;      ///< pinned: 7 draft tokens then 7 probabilities
+    int32_t* h_out_ = nullptr;      ///< pinned/mapped: [0..15] draft tokens, [16..31] probabilities, [64..] kDrafts * kSpecQStride SpecQ table
+    int32_t* h_q_ = nullptr;        ///< host view of SpecQ rows (h_out_ + 64)
+    int32_t* out_q_ = nullptr;      ///< device view of SpecQ rows (mapped alias of h_q_)
+    strata::kernels::SamplerParams draft_sp_{};
+    bool prob_active_ = false;
     float* hp_out_ = nullptr;
     float *kring_[8] = {}, *vring_[8] = {};
     float *rt_ctx_ = nullptr, *rt_blk_ = nullptr;   ///< rope tables of the context rows and of the block rows: one allocation, rt_blk_ = rt_ctx_ + 8 * 128

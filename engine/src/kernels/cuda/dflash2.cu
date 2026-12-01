@@ -4,6 +4,7 @@
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/per_device_flag.hpp"
+#include "strata/core/spec_prob.hpp"
 #include "s26_tsum.cuh"
 
 #if !defined(__HIPCC__)
@@ -1831,17 +1832,49 @@ __device__ __forceinline__ float q4row_at(const uint8_t* row, int i) {
     return (float) ((j < 16 ? (byte & 15) : (byte >> 4)) - 8) * d;
 }
 
+// Philox 4x32-10 matching sampler.cu (uses disjoint kSpecCtrDraft counter space so drafter draws are independent of verifier draws).
+__device__ __forceinline__ float df2_philox_uniform(uint64_t seed, uint64_t counter) {
+    uint32_t c0 = (uint32_t) counter, c1 = (uint32_t) (counter >> 32);
+    uint32_t c2 = (uint32_t) seed, c3 = (uint32_t) (seed >> 32);
+    for (int r = 0; r < 10; ++r) {
+        const uint32_t hi0 = __umulhi(0x9E3779B9u, c0);
+        const uint32_t hi1 = __umulhi(0xBB67AE85u, c2);
+        const uint32_t lo0 = 0x9E3779B9u * c0;
+        const uint32_t lo1 = 0xBB67AE85u * c2;
+        const uint32_t n0 = hi1 ^ c1 ^ (uint32_t) r;
+        const uint32_t n1 = lo1;
+        const uint32_t n2 = hi0 ^ c3;
+        const uint32_t n3 = lo0;
+        c0 = n0; c1 = n1; c2 = n2; c3 = n3;
+    }
+    return (float) (c0 >> 8) * (1.0f / 16777216.0f);
+}
+
 // ---- the selector's walk: one block of 256 threads
 template <bool Q4>
 __global__ void select_kernel(const float* __restrict__ hp, const float* __restrict__ unary, const int32_t* __restrict__ tok,
                               const uint16_t* __restrict__ pred_cb, const uint16_t* __restrict__ succ_cb, int rank, int rows,
-                              const int32_t* __restrict__ anchor_tok, int32_t* __restrict__ out_tok, float* __restrict__ out_prob) {
+                              const int32_t* __restrict__ anchor_tok, int32_t* __restrict__ out_tok, float* __restrict__ out_prob,
+                              const int32_t* __restrict__ sample_meta, int32_t* __restrict__ out_q) {
     __shared__ float vp[256];
     __shared__ float sc[kDf2TopK];
     __shared__ int prev;
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
     if (tid == 0) prev = *anchor_tok;
     __syncthreads();
+    const bool prob_mode = (sample_meta != nullptr && sample_meta[0] == 1);
+    uint64_t seed = 0, pos0 = 0;
+    float temp_draft = 1.0f, top_p = 1.0f, min_p = 0.0f;
+    int top_k = kDf2TopK, min_keep = 1;
+    if (tid == 0 && prob_mode) {
+        seed = (uint64_t) (uint32_t) sample_meta[1] | ((uint64_t) (uint32_t) sample_meta[2] << 32);
+        pos0 = (uint64_t) (uint32_t) sample_meta[3] | ((uint64_t) (uint32_t) sample_meta[4] << 32);
+        temp_draft = __int_as_float(sample_meta[5]);
+        top_p = __int_as_float(sample_meta[6]);
+        min_p = __int_as_float(sample_meta[7]);
+        top_k = sample_meta[8];
+        min_keep = sample_meta[9] > 0 ? sample_meta[9] : 1;
+    }
     for (int i = 0; i < rows; ++i) {
         if (Q4) vp[tid] = q4row_at(reinterpret_cast<const uint8_t*>(pred_cb) + (size_t) prev * (rank / 32 * 18), tid) * hp[(size_t) i * rank + tid];
         else vp[tid] = bf16f(pred_cb[(size_t) prev * rank + tid]) * hp[(size_t) i * rank + tid];
@@ -1867,15 +1900,112 @@ __global__ void select_kernel(const float* __restrict__ hp, const float* __restr
         }
         __syncthreads();
         if (tid == 0) {
-            int bj = 0;
-            float bv = sc[0];
-            for (int j = 1; j < kDf2TopK; ++j)
-                if (sc[j] > bv) { bv = sc[j]; bj = j; }
-            float z = 0.0f;
-            for (int j = 0; j < kDf2TopK; ++j) z += __expf(sc[j] - bv);
-            out_tok[i] = tok[i * kDf2TopK + bj];
-            out_prob[i] = 1.0f / z;
-            prev = out_tok[i];
+            if (!prob_mode || !(temp_draft > 0.0f)) {
+                int bj = 0;
+                float bv = sc[0];
+                for (int j = 1; j < kDf2TopK; ++j)
+                    if (sc[j] > bv) { bv = sc[j]; bj = j; }
+                float z = 0.0f;
+                for (int j = 0; j < kDf2TopK; ++j) z += __expf(sc[j] - bv);
+                out_tok[i] = tok[i * kDf2TopK + bj];
+                out_prob[i] = 1.0f / z;
+                prev = out_tok[i];
+            } else {
+                // Sort the 16 (sc[j], tok) candidates descending by sc (tie-break: lower token id).
+                float sv[kDf2TopK];
+                int32_t si[kDf2TopK];
+                for (int j = 0; j < kDf2TopK; ++j) {
+                    sv[j] = sc[j];
+                    si[j] = tok[i * kDf2TopK + j];
+                }
+                for (int a = 1; a < kDf2TopK; ++a) {
+                    const float va = sv[a];
+                    const int32_t ia = si[a];
+                    int b = a - 1;
+                    while (b >= 0 && (va > sv[b] || (va == sv[b] && ia < si[b]))) {
+                        sv[b + 1] = sv[b];
+                        si[b + 1] = si[b];
+                        --b;
+                    }
+                    sv[b + 1] = va;
+                    si[b + 1] = ia;
+                }
+                const int k = (top_k > 0 && top_k < kDf2TopK) ? top_k : kDf2TopK;
+                int n_keep = k;
+                if (top_p < 1.0f) {
+                    const double mx0 = (double) sv[0];
+                    double sum0 = 0.0;
+                    for (int m = 0; m < k; ++m) sum0 += isfinite(sv[m]) ? exp((double) sv[m] - mx0) : 0.0;
+                    if (sum0 > 0.0) {
+                        double cum0 = 0.0;
+                        int cut = k;
+                        for (int m = 0; m < k; ++m) {
+                            cum0 += (isfinite(sv[m]) ? exp((double) sv[m] - mx0) : 0.0) / sum0;
+                            if (cum0 >= (double) top_p) { cut = m + 1; break; }
+                        }
+                        if (cut < min_keep) cut = min_keep < k ? min_keep : k;
+                        n_keep = cut;
+                    }
+                }
+                if (min_p > 0.0f) {
+                    const float thresh = sv[0] + logf(min_p);
+                    for (int m = 0; m < n_keep; ++m)
+                        if (!isfinite(sv[m]) || sv[m] < thresh) { n_keep = m; break; }
+                    if (n_keep < 1) n_keep = 1;
+                }
+                const float inv_t = 1.0f / temp_draft;
+                const double smx = (double) (sv[0] * inv_t);
+                double qp[kDf2TopK];
+                double qsum = 0.0;
+                for (int m = 0; m < n_keep; ++m) {
+                    qp[m] = isfinite(sv[m]) ? exp((double) (sv[m] * inv_t) - smx) : 0.0;
+                    qsum += qp[m];
+                }
+                if (!(qsum > 0.0)) { qp[0] = 1.0; qsum = 1.0; n_keep = 1; }
+                // Quantise to FP32 and renormalise so stored SpecQ floats match the exact CDF used to draw.
+                float qf[kDf2TopK];
+                double fsum = 0.0;
+                for (int m = 0; m < n_keep; ++m) {
+                    qf[m] = (float) (qp[m] / qsum);
+                    fsum += (double) qf[m];
+                }
+                if (!(fsum > 0.0)) { qf[0] = 1.0f; fsum = 1.0; n_keep = 1; }
+                const float u = df2_philox_uniform(seed, (pos0 + (uint64_t) i) | strata::core::kSpecCtrDraft);
+                double cum = 0.0;
+                int pi = 0;
+                for (int m = 0; m < n_keep; ++m)
+                    if (qf[m] > 0.0f) pi = m;
+                for (int m = 0; m < n_keep; ++m) {
+                    if (!(qf[m] > 0.0f)) continue;
+                    cum += (double) qf[m] / fsum;
+                    if ((double) u < cum) { pi = m; break; }
+                }
+                out_tok[i] = si[pi];
+                // Unbiased gate score: raw unscaled T=1.0 selector top-1 probability BEFORE the draw
+                // (independent of pi -> zero skew under --draft-conf, and invariant to temp/dt scaling).
+                {
+                    float z0 = 0.0f;
+                    for (int m = 0; m < kDf2TopK; ++m)
+                        if (isfinite(sv[m])) z0 += __expf(sv[m] - sv[0]);
+                    out_prob[i] = z0 > 0.0f ? (1.0f / z0) : 1.0f;
+                }
+                prev = si[pi];
+                if (out_q != nullptr) {
+                    int32_t* qrow = out_q + (size_t) i * strata::core::kSpecQStride;
+                    float* qpr = reinterpret_cast<float*>(qrow + strata::core::kSpecQEntries);
+                    int out_n = 0;
+                    for (int m = 0; m < n_keep; ++m) {
+                        if (!(qf[m] > 0.0f)) continue;
+                        qrow[out_n] = si[m];
+                        qpr[out_n] = (float) ((double) qf[m] / fsum);
+                        ++out_n;
+                    }
+                    for (int m = out_n; m <= kDf2TopK && m < strata::core::kSpecQEntries; ++m) {
+                        qrow[m] = -1;
+                        qpr[m] = 0.0f;
+                    }
+                }
+            }
         }
         __syncthreads();
     }
@@ -2238,10 +2368,11 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
 }
 
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
-                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4) {
+                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4,
+                const int32_t* sample_meta, int32_t* out_q) {
     if (rank != 256) throw std::invalid_argument("df2_select: the selector rank must be 256");
-    if (cb_q4) select_kernel<true><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob);
-    else select_kernel<false><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob);
+    if (cb_q4) select_kernel<true><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, sample_meta, out_q);
+    else select_kernel<false><<<1, 256, 0, (cudaStream_t) stream>>>(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, sample_meta, out_q);
     check("select");
 }
 
