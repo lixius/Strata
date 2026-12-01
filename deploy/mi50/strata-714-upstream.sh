@@ -6,11 +6,14 @@
 #    ./strata-714-upstream.sh               # 前台启动（默认 iq3_s, 256K, KV流式32K, 127.0.0.1:8081）
 #    ./strata-714-upstream.sh -d            # 后台启动并等待 /health 就绪
 #    ./strata-714-upstream.sh -H 0.0.0.0 -d # 局域网监听（推荐设置 API_KEY）
-#    ./strata-714-upstream.sh stop | status | logs [engine] | build | dpm-high
+#    ./strata-714-upstream.sh stop | status | logs [engine] | build | perf-max | dpm-high
 #
 #  常用环境变量覆盖:
 #    QUANT=iq3_s  CTX=262144  KV_RESIDENT=32768  PORT=8081  HOST=127.0.0.1
-#    POOL_WORKERS=18  PLE_IO=ram  SPEC=4  SPEC_MIN_P=0.7  CONV_CACHE_MIB=16384
+#    POOL_WORKERS=18  PLE_IO=ram  SPEC=4 (或 6 冲刺最高热代码解码)  SPEC_MIN_P=0.7
+#    VRAM_RESERVE_MIB=512  CONV_CACHE_MIB=16384
+#    DENSE_I8=1 (W8A8 INT8 sdot4 预填充; 设 0 回退 FP16)  GR_SPLIT=1  GR_DOWN_ROWS=1
+#    BIT_EXACT=1 (一键回退 100% 比特精确 FP16 预填充 + 非拆分 HC 解码)
 #    ATTN_DOT2=2 (0=FP32, 1=V_DOT2, 2=V_DOT2+推荐)  DECODE_TIMING=0  PREFILL_TIMING=0
 # =============================================================================
 set -euo pipefail
@@ -31,19 +34,35 @@ AUX_CPUS="${AUX_CPUS:-auto}"
 PLE_IO="${PLE_IO:-ram}"
 SPEC="${SPEC:-4}"
 SPEC_MIN_P="${SPEC_MIN_P:-0.7}"
-VRAM_RESERVE_MIB="${VRAM_RESERVE_MIB:-1024}"
+VRAM_RESERVE_MIB="${VRAM_RESERVE_MIB:-512}"
 CONV_CACHE_MIB="${CONV_CACHE_MIB:-16384}"
 MODEL_ID="${MODEL_ID:-qwen3.8-flash}"
 
+BIT_EXACT="${BIT_EXACT:-0}"
 ATTN_DOT2="${ATTN_DOT2:-2}"
 GDN_HEAD="${GDN_HEAD:-1}"
 GDN_PP="${GDN_PP:-2}"
 SELECT_SIMT="${SELECT_SIMT:-2}"
 HIP_SWIGLU_FUSED="${HIP_SWIGLU_FUSED:-1}"
 PROMPT_F16="${PROMPT_F16:-1}"
+DENSE_I8="${DENSE_I8:-1}"
+DENSE_I8_ROT_BLOCK="${DENSE_I8_ROT_BLOCK:-256}"
+DENSE_I8_MIN_N="${DENSE_I8_MIN_N:-512}"
+DENSE_I8_SLICE_MIB="${DENSE_I8_SLICE_MIB:-64}"
+DENSE_I8_SKIP_K="${DENSE_I8_SKIP_K:-}"
+GR_SPLIT="${GR_SPLIT:-1}"
+GR_DOWN_ROWS="${GR_DOWN_ROWS:-1}"
+IQ_MT_MIN="${IQ_MT_MIN:-1}"
+IQ256_GATHER="${IQ256_GATHER:-0}"
 DECODE_TIMING="${DECODE_TIMING:-0}"
 PREFILL_TIMING="${PREFILL_TIMING:-0}"
 ROCBLAS_TABLE="${ROCBLAS_TABLE:-/work/Strata/terminal/tools/hip/gfx906-rocblas-5.5.0.cd957402309.txt}"
+
+if [[ "$BIT_EXACT" == "1" ]]; then
+  DENSE_I8=0
+  GR_SPLIT=0
+  GR_DOWN_ROWS=0
+fi
 
 RUN_DIR="$WORK_ROOT/run"
 mkdir -p "$RUN_DIR"
@@ -123,8 +142,26 @@ cfg = {
     "STRATA_SELECT_SIMT": "${SELECT_SIMT}",
     "STRATA_ROCBLAS_TUNING": "${ROCBLAS_TABLE}",
     "STRATA_HIP_SWIGLU_FUSED": "${HIP_SWIGLU_FUSED}",
+    "STRATA_GR_SPLIT": "${GR_SPLIT}",
+    "STRATA_GR_DOWN_ROWS": "${GR_DOWN_ROWS}",
+    "STRATA_IQ_MT_MIN": "${IQ_MT_MIN}",
+    "STRATA_IQ256_GATHER": "${IQ256_GATHER}",
   }
 }
+if "${DENSE_I8}" == "1":
+  cfg["env"].update({
+    "STRATA_DENSE_I8": "1",
+    "STRATA_DENSE_I8_ROT": "1",
+    "STRATA_DENSE_I8_QV2": "1",
+    "STRATA_DENSE_I8_ROT64": "1",
+    "STRATA_DENSE_I8_ROT_BLOCK": "${DENSE_I8_ROT_BLOCK}",
+    "STRATA_DENSE_I8_F32O": "1",
+    "STRATA_DENSE_I8_UPMIX": "1",
+    "STRATA_DENSE_I8_MIN_N": "${DENSE_I8_MIN_N}",
+    "STRATA_DENSE_I8_SLICE_MIB": "${DENSE_I8_SLICE_MIB}",
+  })
+  if "${DENSE_I8_SKIP_K}":
+    cfg["env"]["STRATA_DENSE_I8_SKIP_K"] = "${DENSE_I8_SKIP_K}"
 if "${DECODE_TIMING}" == "1":
   cfg["env"]["STRATA_DECODE_TIMING"] = "1"
   cfg["env"]["STRATA_VERIFY_PROFILE"] = "1"
@@ -141,7 +178,7 @@ DETACH=0
 LOG_TARGET=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    start|stop|status|logs|build|dpm-high) CMD="$1"; shift ;;
+    start|stop|status|logs|build|dpm-high|perf-max) CMD="$1"; shift ;;
     -d) DETACH=1; shift ;;
     -H) HOST="$2"; shift 2 ;;
     -p) PORT="$2"; shift 2 ;;
@@ -158,6 +195,7 @@ case "$CMD" in
     ;;
   status)
     echo -n "GPU DPM: "; cat /sys/class/drm/card0/device/power_dpm_force_performance_level 2>/dev/null || echo "n/a"
+    echo -n "CPU Gov: "; cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo "n/a"
     if curl -fsS "http://127.0.0.1:$PORT/health" 2>/dev/null; then
       echo ""
       echo "Strata server UP on $HOST:$PORT"
@@ -176,6 +214,13 @@ case "$CMD" in
   dpm-high)
     echo high | sudo tee /sys/class/drm/card0/device/power_dpm_force_performance_level >/dev/null
     echo "MI50 DPM forced to high (1725 MHz sclk / 1000 MHz mclk)."
+    ;;
+  perf-max)
+    echo high | sudo tee /sys/class/drm/card0/device/power_dpm_force_performance_level >/dev/null
+    for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+      echo performance | sudo tee "$g" >/dev/null
+    done
+    echo "MI50 DPM=high + all $(nproc) CPU cores forced to performance governor."
     ;;
   build)
     ensure_container

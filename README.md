@@ -7,9 +7,12 @@
 
 > **Fork note — this is the [`mi50`](https://github.com/lixius/Strata/tree/mi50) branch of
 > [lixius/Strata](https://github.com/lixius/Strata), based on upstream [Niko1221/Strata](https://github.com/Niko1221/Strata)
-> v0.2.23 (`0.1.71` / engine `0.1.70`).** It adds AMD Instinct MI50 / `gfx906` ROCm 7.14 build fixes, calibrated rocBLAS tuning,
-> `V_DOT2+` QSA attention, high-occupancy `i8b64` `OWN-I8` MoE prefill, burst-load wave64 MMVQ, hybrid `EXP_MODE=8`,
-> and `deploy/mi50/` scripts (+64.6% 4K / +76.5% 16K prefill vs upstream defaults; +33.1% / +39.0% vs `mi50-v0.1.45`).
+> v0.2.23 (`0.1.71` / engine `0.1.70`).** It pushes a single **AMD Instinct MI50 32GB (`gfx906`) + Xeon E5-2673 v4** to
+> **902–913 tok/s (4K) / 1,092–1,098 tok/s (16K) / 1,128–1,136 tok/s (32K) prefill** and
+> **81.9 tok/s median (`--spec 4`) / 85.6 tok/s overall & 96.5 tok/s peak turn (`--spec 6`) `fib1024` decode**
+> (+89.8% 4K / +110.2% 16K prefill and +24.8%–30.5% decode vs upstream defaults) via `gfx906` W8A8 `sdot4` `BK=32` `dense_i8`
+> prefill, 1-cycle DPP/`ds_swizzle` shuffles, `V_DOT2+` QSA attention, `i8b64` `OWN-I8`, carry-free `IQ2_S`/`Q6_K`/`__mul24`
+> decode kernels, `fused_gr` K-slice rows, Broadwell AVX2 `A=2` + `iq4nl_rows` hoisting, and `deploy/mi50/` scripts.
 > Full report, tuning lessons & setup guide: **[docs/MI50.md](docs/MI50.md)**. `main` stays identical to upstream.
 
 <h3 align="center">Run powerful AI on your own computer.</h3>
