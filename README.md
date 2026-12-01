@@ -8,12 +8,13 @@
 > **Fork note — this is the [`mi50`](https://github.com/lixius/Strata/tree/mi50) branch of
 > [lixius/Strata](https://github.com/lixius/Strata), based on upstream [Niko1221/Strata](https://github.com/Niko1221/Strata)
 > v0.2.23 (`0.1.71` / engine `0.1.70`).** It pushes a single **AMD Instinct MI50 32GB (`gfx906`) + Xeon E5-2673 v4** to
-> **903–917 tok/s (4K) / 1,096–1,101 tok/s (16K) / 1,136–1,144 tok/s (32K) prefill** and
-> **91.4 tok/s median / 96.6 tok/s overall peak / `109.7 tok/s` answer-phase peak (`fib1024`, `--spec 8`) decode**
-> (+90% 4K / +111% 16K prefill and +39.3%–47.3% decode vs upstream defaults) via `gfx906` W8A8 `sdot4` `BK=32` `dense_i8`
-> prefill, DFlash2 `strata1.q4_0-selq4` with tuned `gfx906` `df2_q4_auto` (`v42`/`v20`) + `STRATA_SH_STREAM=0` HIP-graph fix,
+> **973–977 tok/s (4K) / 1,174–1,179 tok/s (16K) / `1,212.2 tok/s` (32K) prefill** and
+> **95.3–99.4 tok/s overall (`--spec 8`, answer-phase `119.8 tok/s`) `fib1024` & `72.3–76.7 tok/s` short/ZH decode**
+> (+105% 4K / +126% 16K prefill and +45%–52% decode vs upstream defaults) via `gfx906` W8A8 `sdot4` `BK=32` `dense_i8`
+> prefill, DFlash2 `strata1.q4_0-selq4` with tuned `gfx906` `df2_q4_auto` (`v42`/`v20`) + `STRATA_SH_STREAM=0` + `FUSE_HITS`/`FUSE_WAIT`,
 > 1-cycle DPP/`ds_swizzle` shuffles, `V_DOT2+` QSA attention, `i8b64` `OWN-I8`, carry-free `IQ2_S`/`Q6_K`/`__mul24`
-> decode kernels, `fused_gr` K-slice rows, Broadwell AVX2 `A=2` + `iq4nl_rows` hoisting, and `deploy/mi50/` scripts.
+> decode kernels, `fused_gr` K-slice rows, Broadwell AVX2 `A=2`, full-host PCIe ASPM-off / MRRS=4096 / IRQ+Core isolation /
+> `mitigations=off`, and safe runtime MI50 `pp_table` tuning (`SCLK 1850 / HBM2 1175 / FCLK 1278 MHz`, `1050 mV` undervolt, `877 GB/s` D2D, 0 ECC errors).
 > Full report, tuning lessons & setup guide: **[docs/MI50.md](docs/MI50.md)**. `main` stays identical to upstream.
 
 <h3 align="center">Run powerful AI on your own computer.</h3>

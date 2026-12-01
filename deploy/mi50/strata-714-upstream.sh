@@ -11,8 +11,9 @@
 #  常用环境变量覆盖:
 #    QUANT=iq3_s  CTX=262144  KV_RESIDENT=32768  PORT=8081  HOST=127.0.0.1
 #    DRAFTING=auto|dflash2|mtp (默认 auto: 优先 Strata 微调版 DFlash2 strata1 pack，其次原版 DFlash2，最后回退 MTP)
-#    SPEC=8 (strata1 默认 8 -> 91.4~96.6+ tok/s; 原版 DFlash2 默认 6; MTP 默认 4)  DRAFT_CONF=0.50  SPEC_MIN_P=0.7
-#    POOL_WORKERS=18  PLE_IO=ram  VRAM_RESERVE_MIB=512  CONV_CACHE_MIB=16384
+#    SPEC=8 (strata1 默认 8 -> 95+ tok/s; 原版 DFlash2 默认 6; MTP 默认 4)  DRAFT_CONF=0.50  SPEC_MIN_P=0.7
+#    POOL_WORKERS=18  AUX_CPUS=19,39  PLE_IO=ram  VRAM_RESERVE_MIB=512  CONV_CACHE_MIB=16384
+#    MI50_OC_PROFILE=ultra|balanced|stock (perf-max 时默认 ultra: 1850/1175MHz 275W 1050mV + FCLK=1278MHz)
 #    DENSE_I8=1 (W8A8 INT8 sdot4 预填充; 设 0 回退 FP16)  GR_SPLIT=1  GR_DOWN_ROWS=1
 #    BIT_EXACT=1 (一键回退 100% 比特精确 FP16 预填充 + 非拆分 HC 解码)
 #    ATTN_DOT2=2 (0=FP32, 1=V_DOT2, 2=V_DOT2+推荐)  DECODE_TIMING=0  PREFILL_TIMING=0
@@ -31,7 +32,7 @@ PORT="${PORT:-8081}"
 HOST="${HOST:-127.0.0.1}"
 API_KEY="${API_KEY:-}"
 POOL_WORKERS="${POOL_WORKERS:-18}"
-AUX_CPUS="${AUX_CPUS:-auto}"
+AUX_CPUS="${AUX_CPUS:-19,39}"
 PLE_IO="${PLE_IO:-ram}"
 DRAFTING="${DRAFTING:-auto}"
 DF2_TUNED_HOST="$WORK_ROOT/Strata-data/dflash2/qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack"
@@ -93,6 +94,12 @@ GR_SPLIT="${GR_SPLIT:-1}"
 GR_DOWN_ROWS="${GR_DOWN_ROWS:-1}"
 IQ_MT_MIN="${IQ_MT_MIN:-1}"
 IQ256_GATHER="${IQ256_GATHER:-0}"
+FUSE_HITS="${FUSE_HITS:-1}"
+FUSE_WAIT="${FUSE_WAIT:-1}"
+DF2_FORK="${DF2_FORK:-0}"
+DF2_PRIO="${DF2_PRIO:-0}"
+MI50_OC_PROFILE="${MI50_OC_PROFILE:-ultra}"
+AMDGPU_IRQ_CPUS="${AMDGPU_IRQ_CPUS:-19,39}"
 DECODE_TIMING="${DECODE_TIMING:-0}"
 PREFILL_TIMING="${PREFILL_TIMING:-0}"
 ROCBLAS_TABLE="${ROCBLAS_TABLE:-/work/Strata/terminal/tools/hip/gfx906-rocblas-5.5.0.cd957402309.txt}"
@@ -183,6 +190,10 @@ cfg = {
     "STRATA_GR_DOWN_ROWS": "${GR_DOWN_ROWS}",
     "STRATA_IQ_MT_MIN": "${IQ_MT_MIN}",
     "STRATA_IQ256_GATHER": "${IQ256_GATHER}",
+    "STRATA_FUSE_HITS": "${FUSE_HITS}",
+    "STRATA_FUSE_WAIT": "${FUSE_WAIT}",
+    "STRATA_DF2_FORK": "${DF2_FORK}",
+    "STRATA_DF2_PRIO": "${DF2_PRIO}",
   }
 }
 if "${DRAFTING}" == "dflash2":
@@ -243,7 +254,13 @@ case "$CMD" in
     ;;
   status)
     echo -n "GPU DPM: "; cat /sys/class/drm/card0/device/power_dpm_force_performance_level 2>/dev/null || echo "n/a"
+    echo -n "GPU Clocks: "
+    printf "sclk=%s mclk=%s fclk=%s\n" \
+      "$(tail -n 1 /sys/class/drm/card0/device/pp_dpm_sclk 2>/dev/null | awk '{print $2}')" \
+      "$(grep '\*' /sys/class/drm/card0/device/pp_dpm_mclk 2>/dev/null | awk '{print $2}')" \
+      "$(grep '\*' /sys/class/drm/card0/device/pp_dpm_fclk 2>/dev/null | awk '{print $2}')"
     echo -n "CPU Gov: "; cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo "n/a"
+    echo -n "RAS UMC ECC: "; tr '\n' ' ' < /sys/class/drm/card0/device/ras/umc_err_count 2>/dev/null || echo "n/a"; echo ""
     if curl -fsS "http://127.0.0.1:$PORT/health" 2>/dev/null; then
       echo ""
       echo "Strata server UP on $HOST:$PORT"
@@ -264,11 +281,52 @@ case "$CMD" in
     echo "MI50 DPM forced to high (1725 MHz sclk / 1000 MHz mclk)."
     ;;
   perf-max)
-    echo high | sudo tee /sys/class/drm/card0/device/power_dpm_force_performance_level >/dev/null
+    SUDO=""
+    [[ $EUID -ne 0 ]] && SUDO="sudo"
+    # 1. CPU performance governor on all logical CPUs
     for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
-      echo performance | sudo tee "$g" >/dev/null
+      echo performance | $SUDO tee "$g" >/dev/null
     done
-    echo "MI50 DPM=high + all $(nproc) CPU cores forced to performance governor."
+    # 2. Pin amdgpu IRQ off the CPU expert worker cores (0..18) onto dedicated Core 19
+    IRQ=$(awk '/amdgpu/{gsub(/:/,"",$1); print $1; exit}' /proc/interrupts 2>/dev/null || true)
+    if [[ -n "$IRQ" && -w "/proc/irq/$IRQ/smp_affinity_list" || -n "$SUDO" && -n "$IRQ" ]]; then
+      echo "$AMDGPU_IRQ_CPUS" | $SUDO tee "/proc/irq/$IRQ/smp_affinity_list" >/dev/null || true
+    fi
+    # 3. Disable PCIe ASPM L1 along MI50 bridge chain & raise MaxReadReq 512 -> 4096 B
+    GPU_BDF=$(basename "$(readlink -f /sys/class/drm/card0/device)" 2>/dev/null || true)
+    if [[ -n "$GPU_BDF" ]] && command -v setpci >/dev/null 2>&1; then
+      DEV_PATH=$(readlink -f /sys/class/drm/card0/device)
+      while [[ "$(basename "$DEV_PATH")" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]$ ]]; do
+        BDF=$(basename "$DEV_PATH")
+        OLD_LC=$($SUDO setpci -s "$BDF" CAP_EXP+10.b 2>/dev/null || true)
+        if [[ -n "$OLD_LC" ]]; then
+          NEW_LC=$(printf "%02x" $(( 0x$OLD_LC & 0xfc )))
+          $SUDO setpci -s "$BDF" CAP_EXP+10.b="$NEW_LC" 2>/dev/null || true
+        fi
+        DEV_PATH=$(dirname "$DEV_PATH")
+      done
+      OLD_DC=$($SUDO setpci -s "$GPU_BDF" CAP_EXP+08.w 2>/dev/null || true)
+      if [[ -n "$OLD_DC" ]]; then
+        NEW_DC=$(printf "%04x" $(( (0x$OLD_DC & 0x8fff) | 0x5000 )))
+        $SUDO setpci -s "$GPU_BDF" CAP_EXP+08.w="$NEW_DC" 2>/dev/null || true
+      fi
+    fi
+    # 4. Transparent HugePages: enabled=always, shmem=advise
+    echo always | $SUDO tee /sys/kernel/mm/transparent_hugepage/enabled >/dev/null 2>&1 || true
+    echo advise | $SUDO tee /sys/kernel/mm/transparent_hugepage/shmem_enabled >/dev/null 2>&1 || true
+    # 5. Apply MI50 runtime pp_table profile (ultra=1850/1175MHz 275W 1050mV; balanced=1800/1150MHz; stock=factory)
+    PPT_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/mi50-pptable.py"
+    [[ -f "$PPT_SCRIPT" ]] || PPT_SCRIPT="$WORK_ROOT/Strata/deploy/mi50/mi50-pptable.py"
+    if [[ -f "$PPT_SCRIPT" ]] && [[ "$(cat /sys/module/amdgpu/parameters/ppfeaturemask 2>/dev/null || true)" == "0xffffffff" ]]; then
+      $SUDO python3 "$PPT_SCRIPT" --profile "$MI50_OC_PROFILE" --backup "$WORK_ROOT/mi50_stock_pp_table.bin" || true
+    fi
+    # 6. Lock manual DPM: FCLK=1278MHz (+18.3%), SOCCLK=971MHz, MCLK=max, SCLK=max
+    echo manual | $SUDO tee /sys/class/drm/card0/device/power_dpm_force_performance_level >/dev/null
+    echo 2 | $SUDO tee /sys/class/drm/card0/device/pp_dpm_mclk >/dev/null
+    echo 7 | $SUDO tee /sys/class/drm/card0/device/pp_dpm_fclk >/dev/null
+    echo 7 | $SUDO tee /sys/class/drm/card0/device/pp_dpm_socclk >/dev/null
+    echo 8 | $SUDO tee /sys/class/drm/card0/device/pp_dpm_sclk >/dev/null
+    echo "MI50 perf-max applied: profile=$MI50_OC_PROFILE, sclk=$(tail -n 1 /sys/class/drm/card0/device/pp_dpm_sclk | awk '{print $2}'), mclk=$(grep '\*' /sys/class/drm/card0/device/pp_dpm_mclk | awk '{print $2}'), fclk=$(grep '\*' /sys/class/drm/card0/device/pp_dpm_fclk | awk '{print $2}'), IRQ=${IRQ:-n/a}->$AMDGPU_IRQ_CPUS, ASPM=off, MRRS=4096, CPU=performance."
     ;;
   build)
     ensure_container
