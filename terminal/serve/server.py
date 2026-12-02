@@ -323,7 +323,7 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
 from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_END, ChatTemplate, Event, OutputParser,  # noqa: E402
                             parser_for_template, anthropic_to_messages, anthropic_tools,
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
-                            tool_choice_of, unmark_think_literals)
+                            tool_arguments, tool_choice_of, unmark_think_literals)
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
 from serve import runconfig  # noqa: E402
@@ -4335,6 +4335,52 @@ INKLING_REWRAP_BUDGET = 512
 INKLING_ANSWER_OPENER = "<|message_model|><|content_text|>"     # what opens the model's text turn (finish_prompt's, the empty-reply retry's)
 
 
+def _canonical_tool_args(args) -> str:
+    parsed = tool_arguments(args) if isinstance(args, str) else args
+    if isinstance(parsed, (dict, list)):
+        return json.dumps(parsed, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return str(parsed or "")
+
+
+def _assistant_reply_sig_parts(reasoning: str, content: str, calls) -> tuple[str, str, tuple[tuple[str, str], ...]]:
+    return (
+        (reasoning or "").strip(),
+        (content or "").strip(),
+        tuple((str(getattr(c, "name", "") or ""), _canonical_tool_args(getattr(c, "arguments", None))) for c in calls),
+    )
+
+
+def _assistant_reply_sig(m: dict) -> tuple[str, str, tuple[tuple[str, str], ...]] | None:
+    """Canonical semantic signature (reasoning, content, tool_calls) of a client-returned assistant message."""
+    if not isinstance(m, dict) or m.get("role") != "assistant":
+        return None
+    content = m.get("content")
+    if content is None:
+        c_str = ""
+    elif isinstance(content, str):
+        c_str = content
+    elif isinstance(content, list):
+        texts = []
+        for p in content:
+            if not isinstance(p, dict) or p.get("type") != "text":
+                return None
+            texts.append(p.get("text") or "")
+        c_str = "".join(texts)
+    else:
+        return None
+    r_val = m.get("reasoning_content")
+    r_str = r_val if isinstance(r_val, str) else ""
+    calls = []
+    for tc in m.get("tool_calls") or ():
+        if not isinstance(tc, dict):
+            return None
+        fn = tc.get("function", tc)
+        if not isinstance(fn, dict):
+            return None
+        calls.append((str(fn.get("name") or ""), _canonical_tool_args(fn.get("arguments"))))
+    return (r_str.strip(), c_str.strip(), tuple(calls))
+
+
 class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
@@ -4481,6 +4527,20 @@ class Service:
             slots = conversation_slots(engine)
             self.prompts = PromptEncoder(tokenizer, keep=slots) if slots is not None and slots > 0 \
                 else PromptEncoder(tokenizer)
+        # Preserve exact generated token IDs across multi-turn agent loops on hybrid GDN+Attention models:
+        # chat_template.jinja normalizes whitespace (`reasoning_content|trim`, empty `<think>\n\n</think>`, `\n\n<tool_call>`)
+        # and BPE re-encoding can merge sampled token boundaries, any 1-token difference of which forces GDN to rewind to the
+        # turn checkpoint and re-read the entire generated reply.
+        self.exact_reply_cache = os.environ.get("STRATA_EXACT_REPLY_CACHE", "1").strip().lower() not in ("0", "off", "false", "no")
+        self._reply_cache_lock = threading.Lock()
+        self._reply_cache: collections.OrderedDict = collections.OrderedDict()
+        self._prepared_prompts: collections.OrderedDict = collections.OrderedDict()
+        self._reply_cache_keep = max(32, (conversation_slots(engine) or 8) * 4)
+        im_end_toks = tokenizer.encode(IM_END, parse_special=True) if hasattr(tokenizer, "encode") else ()
+        self._im_end_id = im_end_toks[0] if len(im_end_toks) == 1 else None
+        vs_toks = tokenizer.encode(VISION_START, parse_special=True) if hasattr(tokenizer, "encode") else ()
+        vp_toks = tokenizer.encode(IMAGE_PAD, parse_special=True) if hasattr(tokenizer, "encode") else ()
+        self._vision_pair = (vs_toks[0], vp_toks[0]) if len(vs_toks) == 1 and len(vp_toks) == 1 else None
 
     def set_family(self, family: str | None) -> None:
         """The model family (None: the Qwen form this server was written for)."""
@@ -5637,6 +5697,111 @@ class Service:
         tail = "" if off else EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
         return history + tail + full[len(mine):]
 
+    @staticmethod
+    def _ids_key(ids) -> tuple[int, int, int, int]:
+        n = len(ids)
+        if n == 0:
+            return (0, 0, 0, 0)
+        sample = tuple(ids[:8]) + tuple(ids[-16:])
+        return (n, int(ids[0]), int(ids[-1]), hash(sample))
+
+    def _note_prepared_prompt(self, run_ids: list[int], prompt: str, plain, encoded_ids: list[int]) -> None:
+        if not self.exact_reply_cache or not run_ids:
+            return
+        k = self._ids_key(run_ids)
+        with self._reply_cache_lock:
+            self._prepared_prompts[k] = (list(run_ids), prompt, tuple(plain), list(encoded_ids))
+            self._prepared_prompts.move_to_end(k)
+            while len(self._prepared_prompts) > self._reply_cache_keep:
+                self._prepared_prompts.popitem(last=False)
+
+    def _alias_prepared_prompt(self, expanded_ids: list[int], encoded_ids: list[int]) -> None:
+        if not self.exact_reply_cache or not expanded_ids or expanded_ids is encoded_ids:
+            return
+        src_k = self._ids_key(encoded_ids)
+        with self._reply_cache_lock:
+            rec = self._prepared_prompts.get(src_k)
+            if rec is None or rec[0] != encoded_ids:
+                return
+            _, prompt, plain, orig_enc = rec
+        self._note_prepared_prompt(expanded_ids, prompt, plain, orig_enc)
+
+    def _remember_exact_reply(self, run_ids: list[int], raw_ids: list[int], ev_r: list[str], ev_c: list[str], ev_calls: list) -> None:
+        if not self.exact_reply_cache or self._im_end_id is None or not raw_ids or raw_ids[-1] != self._im_end_id:
+            return
+        vp = self._vision_pair
+        if vp is not None:
+            s_id, p_id = vp
+            for j in range(1, len(raw_ids)):
+                if raw_ids[j] == p_id and raw_ids[j - 1] == s_id:
+                    return
+        k = self._ids_key(run_ids)
+        with self._reply_cache_lock:
+            rec = self._prepared_prompts.get(k)
+            if rec is None or rec[0] != run_ids:
+                return
+            _, prompt, plain, encoded_ids = rec
+            sig = _assistant_reply_sig_parts("".join(ev_r), "".join(ev_c), ev_calls)
+            ck = (prompt, plain, sig)
+            self._reply_cache[ck] = encoded_ids + list(raw_ids)
+            self._reply_cache.move_to_end(ck)
+            while len(self._reply_cache) > self._reply_cache_keep:
+                self._reply_cache.popitem(last=False)
+
+    def _encode_with_exact_reply(self, messages, tools, kwargs, prompt: str, plain, store: bool) -> list[int] | None:
+        if (not self.exact_reply_cache or self.hy4 or self.inkling or self.family is not None
+                or self._im_end_id is None or not messages or len(messages) < 2 or not self._reply_cache):
+            return None
+        with self._reply_cache_lock:
+            if not self._reply_cache:
+                return None
+            known_sigs = {ck[2] for ck in self._reply_cache}
+        checked = 0
+        for m_idx in range(len(messages) - 1, 0, -1):
+            m = messages[m_idx]
+            if not isinstance(m, dict) or m.get("role") != "assistant":
+                continue
+            checked += 1
+            if checked > 4:
+                break
+            sig = _assistant_reply_sig(m)
+            if sig is None or sig not in known_sigs:
+                continue
+            p_marked, p_tools, p_changed = mark_think_literals(messages[:m_idx], tools, self.literals)
+            prev_prompt = self.render_prompt(p_marked, p_tools, kwargs)
+            prev_plain = ()
+            if p_changed:
+                prev_prompt, prev_plain = unmark_think_literals(prev_prompt, self.literals)
+            ck = (prev_prompt, tuple(prev_plain), sig)
+            with self._reply_cache_lock:
+                exact_prefix = self._reply_cache.get(ck)
+                if exact_prefix is not None and store:
+                    self._reply_cache.move_to_end(ck)
+            if exact_prefix is None:
+                continue
+            a_marked, a_tools, a_changed = mark_think_literals(messages[:m_idx + 1], tools, self.literals)
+            effort = kwargs.get("reasoning_effort")
+            off = kwargs.get("enable_thinking") is False
+            kw_sub = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
+                      if self.effort_end and (off or effort not in (None, "", "xhigh", "high")) else dict(kwargs))
+            kw_sub["add_generation_prompt"] = False
+            through_asst = self.template.render(a_marked, tools=a_tools, **kw_sub)
+            if a_changed:
+                through_asst, _ = unmark_think_literals(through_asst, self.literals)
+            if not through_asst.endswith(IM_END + "\n") or not prompt.startswith(through_asst):
+                continue
+            cut_pos = len(through_asst) - 1
+            if any(a < cut_pos < b for a, b in plain):
+                continue
+            tail_text = prompt[cut_pos:]
+            tail_plain = [(a - cut_pos, b - cut_pos) for a, b in plain if a >= cut_pos]
+            tail_ids = (self.tok.encode(tail_text, parse_special=True, plain=tail_plain)
+                        if tail_plain else self.tok.encode(tail_text, parse_special=True))
+            if self.prompts is not None and store:
+                self.prompts.last_reused = cut_pos
+            return exact_prefix + tail_ids
+        return None
+
     def encode_prompt(self, messages, tools, kwargs, store: bool = True) -> list[int]:
         """The request's prompt: the template rendered and tokenized.  #537: a <think> / </think> written inside a
         message's text is encoded as the text it is, not as the model's reasoning markers (the template's own are).
@@ -5648,10 +5813,16 @@ class Service:
         plain = ()
         if changed:
             prompt, plain = unmark_think_literals(prompt, self.literals)
-        if self.prompts is not None:            # #567: only what follows the last special shared with a recent prompt
-            return self.prompts.encode(prompt, plain, store)
-        return self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
-            self.tok.encode(prompt, parse_special=True)
+        res = self._encode_with_exact_reply(messages, tools, kwargs, prompt, plain, store)
+        if res is None:
+            if self.prompts is not None:            # #567: only what follows the last special shared with a recent prompt
+                res = self.prompts.encode(prompt, plain, store)
+            else:
+                res = self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
+                    self.tok.encode(prompt, parse_special=True)
+        if store and self.exact_reply_cache:
+            self._note_prepared_prompt(res, prompt, plain, res)
+        return res
 
     @contextlib.contextmanager
     def _turn(self, cancel=None):
@@ -5838,6 +6009,8 @@ class Service:
                 if k != len(encoded):
                     raise ValueError("the prompt and its images do not match")
                 ids = out
+                if not (force and (kwargs.get("enable_thinking", True) is False or self.inkling)):
+                    self._alias_prepared_prompt(ids, encoded_ids)
             ctx = self.engine.max_context
             if ctx <= 0:
                 if getattr(self.engine, "starting", False):   # #344: (re)starting, not a prompt that is too long
@@ -6052,7 +6225,9 @@ class Service:
         if s.get("first_token") is None:
             pr = getattr(self.engine, "progress", None)   # (position reached, prompt tokens): a reused prefix counts
             done = f"{pr[0]:,} of {pr[1]:,}" if pr and pr[1] else f"{s.get('prompt_tokens', 0):,}"   # as read (#29)
-            print(f"[strata] reading the prompt: {done} tokens, {el:.0f} s so far", flush=True)
+            reused = int(getattr(self.engine, "reused", 0) or 0) if not getattr(self.engine, "batch", 0) else 0
+            cached_note = f" ({reused:,} cached)" if reused > 0 else ""
+            print(f"[strata] reading the prompt: {done} tokens{cached_note}, {el:.0f} s so far", flush=True)
         else:
             rate = s["generated"] / max(RATE_MIN_SPAN_S, now - s["first_token"])
             # #984: while a thinking budget applies, the thinking line shows it, not the request's max_tokens
@@ -6079,7 +6254,19 @@ class Service:
                 gate.acquire(getattr(cancel, "_strata_key", None), cancel=cancel,
                              deadline=None if self.queue_timeout_s is None else time.monotonic() + self.queue_timeout_s)
                 counted = True
-            yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred)
+            ev_r, ev_c, ev_calls, raw_box = [], [], [], []
+            for kind, x in self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
+                                     _raw_box=raw_box):
+                if kind == "event":
+                    if x.kind == "reasoning" and x.text:
+                        ev_r.append(x.text)
+                    elif x.kind == "content" and x.text:
+                        ev_c.append(x.text)
+                    elif x.kind == "tool_call":
+                        ev_calls.append(x.call)
+                elif kind == "done" and raw_box:
+                    self._remember_exact_reply(raw_box[0][0], raw_box[0][1], ev_r, ev_c, ev_calls)
+                yield kind, x
         finally:
             if counted:
                 gate.release(getattr(cancel, "_strata_key", None))
@@ -6087,7 +6274,7 @@ class Service:
                 ka.release()
 
     def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
-             declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
+             declared_only=False, deferred=False, _raw_box=None) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).
         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
         # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
@@ -6860,6 +7047,10 @@ class Service:
                 # hears that the call was cut (chars 0: it is not in the text); the server's own retry (finish "stop", no call started)
                 # never ran for it, and a cut by max tokens would only meet the same cap again.
                 done["unread_tool_markup"] = {"reason": "cut_off", "chars": 0}
+        if (self.exact_reply_cache and _raw_box is not None and not self.hy4 and not self.inkling and self.family is None
+                and finish == "stop" and not cancel.is_set() and not repeated and not looped
+                and markup_retried is None and recovery_count == 0 and (stops is None or stops.hit is None) and raw_ids):
+            _raw_box.append((ids, list(raw_ids)))
         yield "done", done
 
 

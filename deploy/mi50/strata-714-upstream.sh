@@ -9,19 +9,20 @@
 #    ./strata-714-upstream.sh stop | status | logs [engine] | build | perf-max | dpm-high
 #
 #  常用环境变量覆盖:
-#    QUANT=iq3_s  CTX=262144  KV_RESIDENT=32768  PORT=8081  HOST=127.0.0.1
+#    QUANT=iq3_s  CTX=262144  KV_TYPE=fp16|int8 (默认 fp16 零损 KV)  KV_RESIDENT=32768  PORT=8081  HOST=127.0.0.1
 #    DRAFTING=auto|dflash2|mtp (默认 auto: 优先 Strata 微调版 DFlash2 strata1 pack，其次原版 DFlash2，最后回退 MTP)
-#    SPEC=8 (strata1 默认 8 -> 124+ tok/s 贪婪 / 77-79 tok/s 采样)  DRAFT_CONF=0.50  SPEC_MIN_P=0.7
+#    SPEC=8 (strata1 默认 8 -> 124+ tok/s 贪婪 / 85-97 tok/s 采样)  DRAFT_CONF=0.50  SPEC_MIN_P=0.7
 #    DF2_PROB=1 (选择器无损拒绝采样)  DF2_PROB_CONF=0.60  DF2_PROB_DT=1.0  DF2_MIN_T=2  DF2_LOOKUP_SKIP=8  DF2_HEAD=native (248K 全词表 + 省 213 MiB 显存 -> +109 专家槽)
 #    EXPERT_PROFILE_SAVE=1 (#477: 周期/退出保存自适应热点专家画像到 /work/run/learned-expert-profile.bin，下次重启直接热启动)
 #    POOL_WORKERS=18  AUX_CPUS=19,39  PLE_IO=ram  VRAM_RESERVE_MIB=656  CONV_CACHE_MIB=32768  CONV_CACHE_SLOTS=48  CONV_SPILL_MIB=204800  CONV_SPILL_PERSIST=1
-#    REASONING_CLOSE_RETRY=1 (#1053: 未闭合 </think> 吐 EOS 时自动补 </think> 续写答案)  DEFAULT_TEMP=0.6 (合并 qwen4exp 官方 precise-coding 采样 0.6/0.95/20; 设 none 用创意对话 1.0)
+#    REASONING_CLOSE_RETRY=1 (#1053: 未闭合 </think> 吐 EOS 时自动补 </think> 续写答案)  EXACT_REPLY_CACHE=1 (多轮 Agent 精确复用生成 token IDs 防 GDN 重读)  DEFAULT_TEMP=0.6 (合并 qwen4exp 0.6/0.95/20; 设 none 用 1.0)
 #    VISION=cpu|off (默认 cpu: 0 显存占用, 20C Xeon 原生 AVX2 编码)  VISION_THREADS=18  VISION_MAX_TOKENS=1024  NR_HUGEPAGES=24200 (47.3 GiB 2MB 静态大页承载 CPU 专家池)
 #    MI50_OC_PROFILE=ultra|balanced|stock (perf-max 时默认 ultra: 1850/1175MHz 275W 1050mV + FCLK=1278MHz)
-#    DENSE_I8=1 DENSE_I8_BLK=128 DENSE_I8_MIN_N=512 (单遍 H128 MXINT8 分块缩放预填充, HC 保持 FP16; 设 BLK=1 仅 K>=4096 分块)  HC_Q8=0 GR_GFX906_BF16=1 (原生 BF16 HC 权重 fdot2+FP32 up + QFUSE=1)  MMVQ_FAST=1  PA_FAST=0 (SPLIT=true 精确 Flash QSA)
-#    NORM_ROPE=1 (融合 Q/K Norm+RoPE)  DF_PLE=1 (批量 PLE 后处理)  IQ256_GATHER=1 (混合门控 AVX2 Gather)  Q2_BITPLANE=1 (2.4x 位平面 Q2_0)
-#    BIT_EXACT=1 (一键回退 100% 比特精确模式：关闭 dense_i8、HC_Q8、MMVQ_FAST、PA_FAST、GDN_CHUNKED、GR_SPLIT、GR_GFX906_BF16、Q2_BITPLANE 与 ATTN_DOT2)
-#    ATTN_DOT2=2 (0=FP32, 1=V_DOT2, 2=V_DOT2+推荐)  DECODE_TIMING=0  PREFILL_TIMING=0
+#    默认满血无损智商档 (100% 等同 BIT_EXACT=1 纯 FP32 预填充 + 零损解码 + 256K FP16-KV + 多轮精确缓存):
+#      KV_TYPE=fp16 PROMPT_F16=0 GFX906_PROMPT_ATTN=0 DENSE_I8=0 GDN_CHUNKED=0 HC_Q8=0
+#      GR_SPLIT=0 GR_GFX906_BF16=0 MMVQ_FAST=0 Q2_BITPLANE=0 ATTN_DOT2=0 I8_TM=4 HIP_SWIGLU_FUSED=0
+#    快速预填充可选: PROMPT_F16=1 GFX906_PROMPT_ATTN=1 (FP16 预填充 2.0x 提速) 或 DENSE_I8=1 (1100+ tok/s)
+#    DECODE_TIMING=0  PREFILL_TIMING=0
 # =============================================================================
 set -euo pipefail
 
@@ -32,6 +33,8 @@ MODELS_HOST="${MODELS_HOST:-$WORK_ROOT/models}"
 
 QUANT="${QUANT:-iq3_s}"
 CTX="${CTX:-262144}"
+KV_TYPE_SET=0; [[ -n "${KV_TYPE:-}" ]] && KV_TYPE_SET=1
+KV_TYPE="${KV_TYPE:-fp16}"
 KV_RESIDENT="${KV_RESIDENT:-32768}"
 PORT="${PORT:-8081}"
 HOST="${HOST:-127.0.0.1}"
@@ -85,6 +88,7 @@ CONV_CACHE_SLOTS="${CONV_CACHE_SLOTS:-48}"
 CONV_SPILL_MIB="${CONV_SPILL_MIB:-204800}"
 CONV_SPILL_PERSIST="${CONV_SPILL_PERSIST:-1}"
 REASONING_CLOSE_RETRY="${REASONING_CLOSE_RETRY:-1}"
+EXACT_REPLY_CACHE="${EXACT_REPLY_CACHE:-1}"
 DEFAULT_TEMP="${DEFAULT_TEMP:-0.6}"
 MODEL_ARCH="${MODEL_ARCH:-qwen4exp}"
 VISION="${VISION:-cpu}"
@@ -96,13 +100,15 @@ VISION_MAX_TOKENS="${VISION_MAX_TOKENS:-1024}"
 MODEL_ID="${MODEL_ID:-qwen3.8-flash}"
 
 BIT_EXACT="${BIT_EXACT:-0}"
-ATTN_DOT2="${ATTN_DOT2:-2}"
+ATTN_DOT2="${ATTN_DOT2:-0}"
 GDN_HEAD="${GDN_HEAD:-1}"
 GDN_PP="${GDN_PP:-2}"
 SELECT_SIMT="${SELECT_SIMT:-2}"
-HIP_SWIGLU_FUSED="${HIP_SWIGLU_FUSED:-1}"
-PROMPT_F16="${PROMPT_F16:-1}"
-DENSE_I8="${DENSE_I8:-1}"
+HIP_SWIGLU_FUSED="${HIP_SWIGLU_FUSED:-0}"
+PROMPT_F16="${PROMPT_F16:-0}"
+GFX906_PROMPT_ATTN="${GFX906_PROMPT_ATTN:-0}"
+I8_TM="${I8_TM:-4}"
+DENSE_I8="${DENSE_I8:-0}"
 DENSE_I8_BLK="${DENSE_I8_BLK:-128}"
 DENSE_I8_ROT_BLOCK="${DENSE_I8_ROT_BLOCK:-256}"
 DENSE_I8_ROT64="${DENSE_I8_ROT64:-0}"
@@ -112,15 +118,15 @@ DENSE_I8_SLICE_MIB="${DENSE_I8_SLICE_MIB:-64}"
 DENSE_I8_SKIP_K="${DENSE_I8_SKIP_K:-}"
 HC_Q8="${HC_Q8:-0}"
 HC_Q8_GFX906="${HC_Q8_GFX906:-1}"
-GR_GFX906_BF16="${GR_GFX906_BF16:-1}"
+GR_GFX906_BF16="${GR_GFX906_BF16:-0}"
 QFUSE="${QFUSE:-1}"
 NORM_ROPE="${NORM_ROPE:-1}"
 DF_PLE="${DF_PLE:-1}"
-MMVQ_FAST="${MMVQ_FAST:-1}"
+MMVQ_FAST="${MMVQ_FAST:-0}"
 PA_FAST="${PA_FAST:-0}"
-GDN_CHUNKED="${GDN_CHUNKED:-1}"
-GR_SPLIT="${GR_SPLIT:-1}"
-GR_DOWN_ROWS="${GR_DOWN_ROWS:-1}"
+GDN_CHUNKED="${GDN_CHUNKED:-0}"
+GR_SPLIT="${GR_SPLIT:-0}"
+GR_DOWN_ROWS="${GR_DOWN_ROWS:-0}"
 LFUSE="${LFUSE:-1}"
 VERIFY_QDEDUP="${VERIFY_QDEDUP:-1}"
 HEAD_MIX_MULTI="${HEAD_MIX_MULTI:-1}"
@@ -136,7 +142,7 @@ ATTN_MERGE_V2="${ATTN_MERGE_V2:-1}"
 EXPERT_PROFILE_SAVE="${EXPERT_PROFILE_SAVE:-1}"
 IQ_MT_MIN="${IQ_MT_MIN:-1}"
 IQ256_GATHER="${IQ256_GATHER:-1}"
-Q2_BITPLANE="${Q2_BITPLANE:-1}"
+Q2_BITPLANE="${Q2_BITPLANE:-0}"
 ARENA_RAM_WAIT_S="${ARENA_RAM_WAIT_S:-0}"
 NR_HUGEPAGES="${NR_HUGEPAGES:-24200}"
 FUSE_HITS="${FUSE_HITS:-1}"
@@ -156,6 +162,11 @@ PREFILL_TIMING="${PREFILL_TIMING:-0}"
 ROCBLAS_TABLE="${ROCBLAS_TABLE:-/work/Strata/terminal/tools/hip/gfx906-rocblas-5.5.0.cd957402309.txt}"
 
 if [[ "$BIT_EXACT" == "1" ]]; then
+  [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="fp16"
+  PROMPT_F16=0
+  GFX906_PROMPT_ATTN=0
+  I8_TM=4
+  HIP_SWIGLU_FUSED=0
   DENSE_I8=0
   HC_Q8=0
   MMVQ_FAST=0
@@ -219,7 +230,7 @@ cfg = {
     "--expert-cache", "auto",
     "--prefill", "auto",
     "--max-context", "${CTX}",
-    "--kv", "int8",
+    "--kv", "${KV_TYPE}",
     "--kv-resident", "${KV_RESIDENT}",
     "--pool-workers", "${POOL_WORKERS}",
     "--aux-cpus", "${AUX_CPUS}",
@@ -246,6 +257,7 @@ cfg = {
     "STRATA_ARENA_RAM_WAIT_S": "${ARENA_RAM_WAIT_S}",
     "STRATA_SH_STREAM": "${SH_STREAM}",
     "STRATA_HIP_PROMPT_F16": "${PROMPT_F16}",
+    "STRATA_GFX906_PROMPT_ATTN": "${GFX906_PROMPT_ATTN}",
     "STRATA_GFX906_ATTN_QUERY_SWIZZLE": "1",
     "STRATA_GFX906_ATTN_REDUCE12": "1",
     "STRATA_GFX906_ATTN_DOT2": "${ATTN_DOT2}",
@@ -324,6 +336,8 @@ if "${DRAFTING}" == "dflash2":
 else:
   cfg["drafting"] = "mtp"
   cfg["args"].extend(["--mtp", "/work/Strata-data/mtp/rt", "--spec", "${SPEC}", "--spec-min-p", "${SPEC_MIN_P}"])
+if "${I8_TM}" != "0":
+  cfg["env"]["STRATA_I8_TM"] = "${I8_TM}"
 if "${DENSE_I8}" == "1":
   cfg["env"].update({
     "STRATA_DENSE_I8": "1",
@@ -463,7 +477,7 @@ case "$CMD" in
     stop_srv
     write_cfg
     UID_GID="$(id -u):$(id -g)"
-    DOCKER_CMD=(docker exec -u "$UID_GID" -e HOME=/tmp -e PYTHONPATH=/work/Strata/terminal -w /work/Strata "$CTR_NAME"
+    DOCKER_CMD=(docker exec -u "$UID_GID" -e HOME=/tmp -e PYTHONPATH=/work/Strata/terminal -e STRATA_EXACT_REPLY_CACHE="$EXACT_REPLY_CACHE" -w /work/Strata "$CTR_NAME"
       /work/Strata/.venv-714/bin/python -m serve.server --engine strata --config "$CFG_CTR" --host "$HOST" --port "$PORT")
     if [[ "$DETACH" == "1" ]]; then
       nohup "${DOCKER_CMD[@]}" >"$SRV_LOG" 2>&1 </dev/null &

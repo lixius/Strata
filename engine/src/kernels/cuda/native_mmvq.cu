@@ -2581,7 +2581,9 @@ void launch_check() {
 //  2) Specialized Q8_0 multi-row (R=4 for NCOLS<=4, R=2 for NCOLS>=5) burst-loads ALL R weight rows and ALL NCOLS
 //     activation blocks up front before dotting, reusing each activation load across R rows (bit-identical sums!).
 //  3) Generic wave kernel also gets __launch_bounds__(256, 2) + R=2 burst weight loads (benefits Q6_K head too!).
-bool g_wave_off = std::getenv("STRATA_MMVQ_WAVE") && std::string(std::getenv("STRATA_MMVQ_WAVE")) == "0";
+// On gfx906 (wave64), non-wave upstream MMVQ kernels assume WARP=32 and deadlock wave64 __syncthreads()/shuffles;
+// keep g_wave_off permanently false on gfx906 so STRATA_MMVQ_WAVE=0 can never wedge the GPU driver.
+bool g_wave_off = false;
 bool g_mmvq_fast = !(std::getenv("STRATA_MMVQ_FAST") && std::string(std::getenv("STRATA_MMVQ_FAST")) == "0");
 
 // ---- gfx906 Stage 8B-1: 512-thread (8-wave) XOR-swizzled LDS-x + 8-lane/block MMVQ kernels ----
