@@ -495,6 +495,19 @@ int iq256_variant() noexcept {
     return ((s >= 0 ? s == 1 : cpu_gather_fast_here()) ? kIq256Gather : 0) | (vnni_on() ? kIq256Vnni : 0);
 }
 
+inline int iq256_variant_for(int type, int nt) noexcept {
+    int v = iq256_variant();
+    if ((v & kIq256Gather) != 0) {
+        // On 16-YMM AVX2 (no AVX-512), nt >= 5 holds 2*nt >= 10 accumulators and spills YMMs in vpgather.
+        // At nt <= 4: 8-lane vpgatherdd (IQ3_S=21) wins at nt=1..4; 4-lane vpgatherqq wins at nt=3..4 (IQ3_XXS=18) and nt=4 (IQ2_S=22).
+#if !defined(__AVX512F__)
+        if (nt > 4) v &= ~kIq256Gather;
+#endif
+        if ((type == 18 && nt < 3) || (type == 22 && nt < 4)) v &= ~kIq256Gather;
+    }
+    return v;
+}
+
 int iq256_variants() noexcept { return kIq256Gather | (vnni_on() ? kIq256Vnni : 0); }
 
 void iq256_gu_rows_v(int variant, int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
@@ -527,19 +540,19 @@ void iq256_rows_v(int variant, int type, const uint8_t* w, size_t row_bytes, int
 
 void iq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                    float* const* ff, int r0, int r1) {
-    iq256_gu_rows_v(iq256_variant(), type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);
+    iq256_gu_rows_v(iq256_variant_for(type, nt), type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);
 }
 
 void iq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1) {
-    iq256_rows_v(iq256_variant(), type, w, row_bytes, n, act, nt, out, r0, r1);
+    iq256_rows_v(iq256_variant_for(type, nt), type, w, row_bytes, n, act, nt, out, r0, r1);
 }
 
 bool iq256x_supported(int type) noexcept { return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 29; }
 
 void iq256x_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                  int r0, int r1) {
-    const int variant = iq256_variant();
+    const int variant = iq256_variant_for(type, nt);
     const bool g = (variant & kIq256Gather) != 0;
 #if STRATA_AVXVNNI
     if (variant & kIq256Vnni) {

@@ -862,10 +862,11 @@ void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* i
     check("row_top_prob");
 }
 
-#if !defined(STRATA_HIP_GFX906)   // wave32 kernels (CUDA and RDNA HIP; wave64 gfx906 keeps the one-block kernels)
 namespace {
 
-#if defined(__HIPCC__)
+#if defined(STRATA_HIP_GFX906)
+constexpr int kArgMaxBlocks = 128, kArgThreads = 256, kTopBlocks = 16;   // Wave64 gfx906: 1024/16 = 64 threads (1 wave64/block, no barrier)
+#elif defined(__HIPCC__)
 constexpr int kArgMaxBlocks = 128, kArgThreads = 256, kTopBlocks = 32;   // RDNA HIP (#3264): single-warp blocks, no block barrier
 #else
 constexpr int kArgMaxBlocks = 128, kArgThreads = 256, kTopBlocks = 8;
@@ -876,8 +877,40 @@ __device__ __forceinline__ void arg_take(float ov, int oi, float& bv, int& bi) {
     if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
 }
 
+#if defined(STRATA_HIP_GFX906)
+template <int DPP>
+__device__ __forceinline__ void arg_dpp_step(float& bv, int& bi) {
+    const float ov = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, bv), DPP, 0xf, 0xf, false));
+    const int oi = __builtin_amdgcn_mov_dpp(bi, DPP, 0xf, 0xf, false);
+    arg_take(ov, oi, bv, bi);
+}
+#endif
+
 // a block's (value, index) pick, in thread 0; `none` is the index of no candidate
 __device__ __forceinline__ void arg_block(float& bv, int& bi, int none) {
+#if defined(STRATA_HIP_GFX906)
+    (void) none;
+    __shared__ float sv[16];
+    __shared__ int si[16];
+    arg_dpp_step<0xb1>(bv, bi);
+    arg_dpp_step<0x4e>(bv, bi);
+    arg_dpp_step<0x141>(bv, bi);
+    arg_dpp_step<0x140>(bv, bi);
+    const int bvb = __builtin_bit_cast(int, bv);
+    float rv = __builtin_bit_cast(float, __builtin_amdgcn_readlane(bvb, 0));
+    int ri = __builtin_amdgcn_readlane(bi, 0);
+    arg_take(__builtin_bit_cast(float, __builtin_amdgcn_readlane(bvb, 16)), __builtin_amdgcn_readlane(bi, 16), rv, ri);
+    arg_take(__builtin_bit_cast(float, __builtin_amdgcn_readlane(bvb, 32)), __builtin_amdgcn_readlane(bi, 32), rv, ri);
+    arg_take(__builtin_bit_cast(float, __builtin_amdgcn_readlane(bvb, 48)), __builtin_amdgcn_readlane(bi, 48), rv, ri);
+    if ((threadIdx.x & 63) == 0) { sv[threadIdx.x >> 6] = rv; si[threadIdx.x >> 6] = ri; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const int nw = (int) (blockDim.x >> 6);
+        bv = sv[0];
+        bi = si[0];
+        for (int w = 1; w < nw; ++w) arg_take(sv[w], si[w], bv, bi);
+    }
+#else
     __shared__ float sv[32];
     __shared__ int si[32];
     for (int off = 16; off > 0; off >>= 1) {
@@ -898,6 +931,7 @@ __device__ __forceinline__ void arg_block(float& bv, int& bi, int none) {
             arg_take(ov, oi, bv, bi);
         }
     }
+#endif
 }
 
 // A row's scratch, whatever the launch's row count (one scratch serves windows of every size): its counter, then
@@ -983,7 +1017,11 @@ __global__ void row_top_prob_split_kernel(const float* __restrict__ logits, int 
     for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
     if ((threadIdx.x & 31) == 0) parts[vt >> 5] = s;
     __threadfence();
+#if defined(STRATA_HIP_GFX906)
+    if (blockDim.x > 64) __syncthreads();
+#else
     if (blockDim.x > 32) __syncthreads();
+#endif
     if (threadIdx.x != 0) return;
     if (atomicAdd(&rows[row].counter, 1u) != (unsigned) (gridDim.x - 1)) return;
     __threadfence();
@@ -1034,26 +1072,6 @@ void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int3
         logits, n_vocab, ids, probs, (TopRow*) scratch);
     check("row_top_prob_split");
 }
-#else
-uint64_t argmax_rows_scratch_bytes(int) { return 0; }
-void argmax_rows(const float*, int, int, void*, int32_t*, void*) {
-    std::fprintf(stderr, "argmax_rows: not built for this backend\n");
-    std::exit(1);
-}
-void argmax_rows_val_idx(const float*, int, int, int, void*, float*, int32_t*, void*) {
-    std::fprintf(stderr, "argmax_rows_val_idx: not built for this backend\n");
-    std::exit(1);
-}
-void argmax_merge_halves(const float*, const int32_t*, const float*, const int32_t*, int, int32_t*, void*) {
-    std::fprintf(stderr, "argmax_merge_halves: not built for this backend\n");
-    std::exit(1);
-}
-uint64_t row_top_prob_scratch_bytes(int) { return 0; }
-void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void*,
-                        void* stream) {
-    row_top_prob(logits, n_rows, n_vocab, ids, probs, stream);
-}
-#endif
 
 namespace {
 // grid (kNonfiniteBlocks, rows): block b of row t scans [b * per_block, +per_block) and writes its own word.  The
@@ -1093,15 +1111,14 @@ void or_u32_rows(uint32_t* dst, const uint32_t* src, int n, void* stream) {
 }
 
 bool multi_block_head_ops() {
-#if defined(STRATA_HIP_GFX906)
-    return false;
-#else
     static const int env = [] {
         const char* v = std::getenv("STRATA_MULTI_BLOCK_ARGMAX");
         return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
     if (env == 0) return false;
-#if defined(__HIPCC__)
+#if defined(STRATA_HIP_GFX906)
+    return true;
+#elif defined(__HIPCC__)
     static int arch[64] = {};   // 0 unknown, 1 gfx12 (RDNA4: the only HIP target #3264 was run on), 2 other
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
@@ -1113,19 +1130,17 @@ bool multi_block_head_ops() {
 #else
     return true;
 #endif
-#endif
 }
 
 bool argmax_rows_wanted() {
-#if defined(STRATA_HIP_GFX906)
-    return false;
-#else
     static const int env = [] {
         const char* v = std::getenv("STRATA_ARGMAX_ROWS");
         return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
     if (env >= 0) return env != 0 && multi_block_head_ops();
-#if defined(__HIPCC__)
+#if defined(STRATA_HIP_GFX906)
+    return multi_block_head_ops();
+#elif defined(__HIPCC__)
     static int arch[64] = {};   // 0 unknown, 1 gfx12 (RDNA4), 2 other
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
@@ -1147,7 +1162,6 @@ bool argmax_rows_wanted() {
         return major == 8;
     }();
     return want && multi_block_head_ops();
-#endif
 #endif
 }
 

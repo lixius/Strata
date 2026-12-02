@@ -181,7 +181,10 @@ bool native_norm_rope_usable(int head_dim, int n_rot) {
     static const bool on = [] {
         const char* off = std::getenv("STRATA_NO_NORM_ROPE");
         if (off != nullptr && off[0] != '\0' && off[0] != '0') return false;
-#if defined(__HIPCC__)
+#if defined(STRATA_HIP_GFX906)
+        const char* v = std::getenv("STRATA_NORM_ROPE");   // gfx906: verified bit-identical on rope_parity (147,456 elems)
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+#elif defined(__HIPCC__)
         const char* v = std::getenv("STRATA_NORM_ROPE");   // AMD: opt in until rope_parity check 6 passes there
         return v != nullptr && v[0] != '\0' && v[0] != '0';
 #else

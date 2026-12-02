@@ -21,6 +21,14 @@ __device__ __forceinline__ float xmov(float v) {
     if constexpr (O == 16) return xmov16(v);
     else return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x160 + O, 0xf, 0xf, false));
 }
+#elif defined(STRATA_HIP_GFX906)
+template <int O>
+__device__ __forceinline__ float xmov(float v) {
+    if constexpr (O == 1) return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0xb1, 0xf, 0xf, false));
+    else if constexpr (O == 2) return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x4e, 0xf, 0xf, false));
+    else if constexpr (O == 8) return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x128, 0xf, 0xf, false));
+    else return __shfl_xor_sync(0xffffffffu, v, O);
+}
 #else
 template <int O>
 __device__ __forceinline__ float xmov(float v) { return __shfl_xor_sync(0xffffffffu, v, O); }
@@ -31,6 +39,15 @@ __host__ __device__ constexpr int log2c(int p) { return p <= 1 ? 0 : p == 2 ? 1 
 
 template <int O>
 __device__ __forceinline__ float tplain(float x) {
+#if defined(STRATA_HIP_GFX906)
+    if constexpr (O == 8) {
+        x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x128, 0xf, 0xf, false));
+        x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x124, 0xf, 0xf, false));
+        x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x4e, 0xf, 0xf, false));
+        x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0xb1, 0xf, 0xf, false));
+        return x;
+    }
+#endif
     if constexpr (O >= 1) { x += xmov<O>(x); return tplain<O / 2>(x); }
     else return x;
 }

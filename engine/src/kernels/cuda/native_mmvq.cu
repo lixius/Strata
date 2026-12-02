@@ -2598,6 +2598,38 @@ typedef uint32_t gfx906_u32x4 __attribute__((ext_vector_type(4), aligned(16)));
 typedef uint32_t gfx906_u32x4_a4 __attribute__((ext_vector_type(4), aligned(4)));
 typedef uint32_t gfx906_u32x2_a4 __attribute__((ext_vector_type(2), aligned(4)));
 
+template <int DPP>
+__device__ __forceinline__ float mmvq906_dpp_f32(float x) {
+    return __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, x), DPP, 0xf, 0xf, false));
+}
+
+// 16-lane intra-row reduction (lanes 0..15, 16..31, 32..47, 48..63): 4 register DPPs, 0 ds_bpermute,
+// exact same butterfly tree as strata_shfl_xor(8, 4, 2, 1)!
+__device__ __forceinline__ float mmvq906_dpp_sum16(float x) {
+    x += mmvq906_dpp_f32<0x128>(x);   // row_ror:8 == xor 8
+    x += mmvq906_dpp_f32<0x124>(x);   // row_ror:4 == xor 4
+    x += mmvq906_dpp_f32<0x4e>(x);    // quad_perm:[2,3,0,1] == xor 2
+    x += mmvq906_dpp_f32<0xb1>(x);    // quad_perm:[1,0,3,2] == xor 1
+    return x;
+}
+
+// 64-lane wave reduction via 4 register DPPs + 4 SGPR readlanes (0 ds_bpermute; result broadcast to ALL 64 lanes!)
+__device__ __forceinline__ float mmvq906_dpp_sum64(float x) {
+    x = mmvq906_dpp_sum16(x);
+    const int b = __builtin_bit_cast(int, x);
+    return (__builtin_bit_cast(float, __builtin_amdgcn_readlane(b, 0)) +
+            __builtin_bit_cast(float, __builtin_amdgcn_readlane(b, 16))) +
+           (__builtin_bit_cast(float, __builtin_amdgcn_readlane(b, 32)) +
+            __builtin_bit_cast(float, __builtin_amdgcn_readlane(b, 48)));
+}
+
+// Bit-exact 64-lane reduction matching strata_shfl_xor(32, 16, 8, 4, 2, 1) order (2 shfl_xors + 4 register DPPs)
+__device__ __forceinline__ float mmvq906_shfl_dpp_sum64_exact(float x) {
+    x += strata_shfl_xor(x, 32, 64);
+    x += strata_shfl_xor(x, 16, 64);
+    return mmvq906_dpp_sum16(x);
+}
+
 __device__ __forceinline__ int2 iq4_lut_gfx906(int q4) {
     constexpr uint32_t t0 = 0xbfad9881u;   // -127, -104, -83, -65
     constexpr uint32_t t1 = 0xf6eaddcfu;   //  -49,  -35, -22, -10
@@ -2695,6 +2727,15 @@ __device__ __forceinline__ void gfx906_load_kquant_blk(const void* __restrict__ 
         const float2 dm = __half22float2(wb->dm);
         d_scale = dm.x * float(sc);
         m_scale = dm.y * float(mn);
+    } else if constexpr (KIND == 8) {
+        const Q80Block* wb = static_cast<const Q80Block*>(w_raw) + blk * 8 + l8;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            v0[q] = load_int_b2(wb->qs, q);
+            v1[q] = load_int_b2(wb->qs, q + 4);
+        }
+        d_scale = __half2float(wb->d);
+        m_scale = 0.0f;
     } else {   // IQ4_XS (KIND == 23)
         const IQ4XSBlock* wb = static_cast<const IQ4XSBlock*>(w_raw) + blk;
         const gfx906_u32x2_a4 q01 = reinterpret_cast<const gfx906_u32x2_a4*>(wb->qs + l8 * 16)[0];
@@ -2712,15 +2753,34 @@ __device__ __forceinline__ void gfx906_load_kquant_blk(const void* __restrict__ 
     }
 }
 
+template <int NCOLS>
+union Gfx906TpSmem {
+    struct {
+        alignas(16) gfx906_u32x4 u0[NCOLS][10][8];
+        alignas(16) gfx906_u32x4 u1[NCOLS][10][8];
+        float2 d[NCOLS][10][4];
+    } q6k;
+    struct {
+        alignas(16) gfx906_u32x4 u0[NCOLS][10][8];
+        alignas(16) gfx906_u32x4 u1[NCOLS][10][8];
+        float2 ds2[NCOLS][10][8];
+    } kq;
+    struct {
+        alignas(16) gfx906_u32x4 u0[NCOLS][10][8];
+        alignas(16) gfx906_u32x4 u1[NCOLS][10][8];
+        float ds1[NCOLS][10][8];
+    } iq;
+};
+
 template<int NCOLS, int NTHREADS, bool R2>
-__launch_bounds__(NTHREADS, 2)
-__global__ void gfx906_q6k_2560_tp_kernel(const Q6KBlock* __restrict__ w_raw,
-                                          const Q81Block* __restrict__ x,
-                                          float* __restrict__ y, int n_out) {
+__device__ __forceinline__ void gfx906_q6k_2560_tp_dev(const Q6KBlock* __restrict__ w_raw,
+                                                       const Q81Block* __restrict__ x,
+                                                       float* __restrict__ y, int n_out, int blk_x,
+                                                       Gfx906TpSmem<NCOLS>& sm) {
     constexpr int NWAVES = NTHREADS / 64;
-    __shared__ alignas(16) gfx906_u32x4 s_u0[NCOLS][10][8];
-    __shared__ alignas(16) gfx906_u32x4 s_u1[NCOLS][10][8];
-    __shared__ float2 s_d[NCOLS][10][4];
+    auto& s_u0 = sm.q6k.u0;
+    auto& s_u1 = sm.q6k.u1;
+    auto& s_d  = sm.q6k.d;
 
     const int tid = int(threadIdx.x);
     for (int idx = tid; idx < NCOLS * 80; idx += NTHREADS) {
@@ -2751,7 +2811,7 @@ __global__ void gfx906_q6k_2560_tp_kernel(const Q6KBlock* __restrict__ w_raw,
     const int d_idx = l8 >> 1;
     const int sw_main = l8 ^ blk_in_wave;
     const int sw_tail = l8 ^ (tail_kbx & 7);
-    const int row0 = (int(blockIdx.x) * NWAVES + wave) * 4;
+    const int row0 = (blk_x * NWAVES + wave) * 4;
     if (row0 >= n_out) return;
 
     float tail_acc[NCOLS];
@@ -2771,12 +2831,8 @@ __global__ void gfx906_q6k_2560_tp_kernel(const Q6KBlock* __restrict__ w_raw,
             s1 = STRATA_DP4A(vi1[1], int(u1[1]), s1);
             s1 = STRATA_DP4A(vi1[2], int(u1[2]), s1);
             s1 = STRATA_DP4A(vi1[3], int(u1[3]), s1);
-            float v = fmaf(ds1 * d8.y, float(s1), (ds0 * d8.x) * float(s0));
-            v += strata_shfl_xor(v, 8, 64);
-            v += strata_shfl_xor(v, 4, 64);
-            v += strata_shfl_xor(v, 2, 64);
-            v += strata_shfl_xor(v, 1, 64);
-            tail_acc[j] = v;
+            const float v = fmaf(ds1 * d8.y, float(s1), (ds0 * d8.x) * float(s0));
+            tail_acc[j] = mmvq906_dpp_sum16(v);
         }
     }
 
@@ -2813,8 +2869,8 @@ __global__ void gfx906_q6k_2560_tp_kernel(const Q6KBlock* __restrict__ w_raw,
                 s1b = STRATA_DP4A(vi1b[3], int(u1[3]), s1b);
                 float vb = fmaf(ds1b * d8.y, float(s1b), (ds0b * d8.x) * float(s0b));
 
-#pragma unroll
-                for (int m = 32; m > 0; m >>= 1) { va += strata_shfl_xor(va, m, 64); vb += strata_shfl_xor(vb, m, 64); }
+                va = mmvq906_dpp_sum64(va);
+                vb = mmvq906_dpp_sum64(vb);
                 if (lane == r0 * 16) y[std::size_t(j) * n_out + row0 + r0] = va + tail_acc[j];
                 if (lane == (r0 + 1) * 16 && row0 + r0 + 1 < n_out) y[std::size_t(j) * n_out + row0 + r0 + 1] = vb + tail_acc[j];
             }
@@ -2839,12 +2895,20 @@ __global__ void gfx906_q6k_2560_tp_kernel(const Q6KBlock* __restrict__ w_raw,
                 s1 = STRATA_DP4A(vi1[2], int(u1[2]), s1);
                 s1 = STRATA_DP4A(vi1[3], int(u1[3]), s1);
                 float v = fmaf(ds1 * d8.y, float(s1), (ds0 * d8.x) * float(s0));
-#pragma unroll
-                for (int m = 32; m > 0; m >>= 1) v += strata_shfl_xor(v, m, 64);
+                v = mmvq906_dpp_sum64(v);
                 if (lane == r * 16) y[std::size_t(j) * n_out + row0 + r] = v + tail_acc[j];
             }
         }
     }
+}
+
+template<int NCOLS, int NTHREADS, bool R2>
+__launch_bounds__(NTHREADS, (NTHREADS == 128 && NCOLS <= 4) ? 4 : 2)
+__global__ void gfx906_q6k_2560_tp_kernel(const Q6KBlock* __restrict__ w_raw,
+                                          const Q81Block* __restrict__ x,
+                                          float* __restrict__ y, int n_out) {
+    __shared__ Gfx906TpSmem<NCOLS> sm;
+    gfx906_q6k_2560_tp_dev<NCOLS, NTHREADS, R2>(w_raw, x, y, n_out, int(blockIdx.x), sm);
 }
 
 template<int NCOLS, bool R2>
@@ -2932,14 +2996,9 @@ __global__ void gfx906_q6k_k8_kernel(const Q6KBlock* __restrict__ w_raw,
     if (row0 < n_out) {
 #pragma unroll
         for (int j = 0; j < NCOLS; ++j) {
-            float va = acca[j];
+            const float va = mmvq906_dpp_sum64(acca[j]);
             float vb = 0.0f;
-            if constexpr (R2) vb = accb[j];
-#pragma unroll
-            for (int m = 32; m > 0; m >>= 1) {
-                va += strata_shfl_xor(va, m, 64);
-                if constexpr (R2) vb += strata_shfl_xor(vb, m, 64);
-            }
+            if constexpr (R2) vb = mmvq906_dpp_sum64(accb[j]);
             if (lane == 0) {
                 y[std::size_t(j) * n_out + row0] = va;
                 if constexpr (R2) {
@@ -2951,15 +3010,14 @@ __global__ void gfx906_q6k_k8_kernel(const Q6KBlock* __restrict__ w_raw,
 }
 
 template<int KIND, int NCOLS, int NTHREADS, bool R2>
-__launch_bounds__(NTHREADS, 2)
-__global__ void gfx906_kquant_2560_tp_kernel(const void* __restrict__ w_raw,
-                                             const Q81Block* __restrict__ x,
-                                             float* __restrict__ y, int n_out) {
+__device__ __forceinline__ void gfx906_kquant_2560_tp_dev(const void* __restrict__ w_raw,
+                                                          const Q81Block* __restrict__ x,
+                                                          float* __restrict__ y, int n_out, int blk_x,
+                                                          Gfx906TpSmem<NCOLS>& sm) {
     constexpr int NWAVES = NTHREADS / 64;
-    __shared__ alignas(16) gfx906_u32x4 s_u0[NCOLS][10][8];
-    __shared__ alignas(16) gfx906_u32x4 s_u1[NCOLS][10][8];
-    using DS_T = std::conditional_t<KIND == 23, float, float2>;
-    __shared__ DS_T s_ds[NCOLS][10][8];
+    constexpr bool NO_MIN = (KIND == 23 || KIND == 8);
+    auto& s_u0 = NO_MIN ? sm.iq.u0 : sm.kq.u0;
+    auto& s_u1 = NO_MIN ? sm.iq.u1 : sm.kq.u1;
 
     const int tid = int(threadIdx.x);
     for (int idx = tid; idx < NCOLS * 80; idx += NTHREADS) {
@@ -2974,8 +3032,8 @@ __global__ void gfx906_kquant_2560_tp_kernel(const void* __restrict__ w_raw,
         s_u0[j][kbx][sw] = u0;
         s_u1[j][kbx][sw] = u1;
         const float d8 = __low2float(xb->ds);
-        if constexpr (KIND == 23) {
-            s_ds[j][kbx][sw] = d8;
+        if constexpr (NO_MIN) {
+            sm.iq.ds1[j][kbx][sw] = d8;
         } else {
             int sumu = STRATA_DP4A(0x01010101, int(u0[0]), 0);
             sumu = STRATA_DP4A(0x01010101, int(u0[1]), sumu);
@@ -2985,7 +3043,7 @@ __global__ void gfx906_kquant_2560_tp_kernel(const void* __restrict__ w_raw,
             sumu = STRATA_DP4A(0x01010101, int(u1[1]), sumu);
             sumu = STRATA_DP4A(0x01010101, int(u1[2]), sumu);
             sumu = STRATA_DP4A(0x01010101, int(u1[3]), sumu);
-            s_ds[j][kbx][sw] = make_float2(d8, d8 * float(sumu));
+            sm.kq.ds2[j][kbx][sw] = make_float2(d8, d8 * float(sumu));
         }
     }
     __syncthreads();
@@ -2998,7 +3056,7 @@ __global__ void gfx906_kquant_2560_tp_kernel(const void* __restrict__ w_raw,
     const int tail_kbx = 8 + ((lane >> 3) & 1);
     const int sw_main = l8 ^ blk_in_wave;
     const int sw_tail = l8 ^ (tail_kbx & 7);
-    const int row0 = (int(blockIdx.x) * NWAVES + wave) * 4;
+    const int row0 = (blk_x * NWAVES + wave) * 4;
     if (row0 >= n_out) return;
 
     float tail_acc[NCOLS];
@@ -3009,7 +3067,6 @@ __global__ void gfx906_kquant_2560_tp_kernel(const void* __restrict__ w_raw,
         for (int j = 0; j < NCOLS; ++j) {
             const gfx906_u32x4 u0 = s_u0[j][tail_kbx][sw_tail];
             const gfx906_u32x4 u1 = s_u1[j][tail_kbx][sw_tail];
-            const DS_T xds = s_ds[j][tail_kbx][sw_tail];
             int s = STRATA_DP4A(v0[0], int(u0[0]), 0);
             s = STRATA_DP4A(v0[1], int(u0[1]), s);
             s = STRATA_DP4A(v0[2], int(u0[2]), s);
@@ -3019,13 +3076,12 @@ __global__ void gfx906_kquant_2560_tp_kernel(const void* __restrict__ w_raw,
             s = STRATA_DP4A(v1[2], int(u1[2]), s);
             s = STRATA_DP4A(v1[3], int(u1[3]), s);
             float v;
-            if constexpr (KIND == 23) v = (ds * xds) * float(s);
-            else v = fmaf(ds * xds.x, float(s), -ms * xds.y);
-            v += strata_shfl_xor(v, 8, 64);
-            v += strata_shfl_xor(v, 4, 64);
-            v += strata_shfl_xor(v, 2, 64);
-            v += strata_shfl_xor(v, 1, 64);
-            tail_acc[j] = v;
+            if constexpr (NO_MIN) v = (ds * sm.iq.ds1[j][tail_kbx][sw_tail]) * float(s);
+            else {
+                const float2 xds = sm.kq.ds2[j][tail_kbx][sw_tail];
+                v = fmaf(ds * xds.x, float(s), -ms * xds.y);
+            }
+            tail_acc[j] = mmvq906_dpp_sum16(v);
         }
     }
 
@@ -3041,7 +3097,6 @@ __global__ void gfx906_kquant_2560_tp_kernel(const void* __restrict__ w_raw,
             for (int j = 0; j < NCOLS; ++j) {
                 const gfx906_u32x4 u0 = s_u0[j][blk_in_wave][sw_main];
                 const gfx906_u32x4 u1 = s_u1[j][blk_in_wave][sw_main];
-                const DS_T xds = s_ds[j][blk_in_wave][sw_main];
                 int sa = STRATA_DP4A(v0a[0], int(u0[0]), 0);
                 sa = STRATA_DP4A(v0a[1], int(u0[1]), sa);
                 sa = STRATA_DP4A(v0a[2], int(u0[2]), sa);
@@ -3050,9 +3105,6 @@ __global__ void gfx906_kquant_2560_tp_kernel(const void* __restrict__ w_raw,
                 sa = STRATA_DP4A(v1a[1], int(u1[1]), sa);
                 sa = STRATA_DP4A(v1a[2], int(u1[2]), sa);
                 sa = STRATA_DP4A(v1a[3], int(u1[3]), sa);
-                float va;
-                if constexpr (KIND == 23) va = (dsa * xds) * float(sa);
-                else va = fmaf(dsa * xds.x, float(sa), -msa * xds.y);
 
                 int sb = STRATA_DP4A(v0b[0], int(u0[0]), 0);
                 sb = STRATA_DP4A(v0b[1], int(u0[1]), sb);
@@ -3062,12 +3114,20 @@ __global__ void gfx906_kquant_2560_tp_kernel(const void* __restrict__ w_raw,
                 sb = STRATA_DP4A(v1b[1], int(u1[1]), sb);
                 sb = STRATA_DP4A(v1b[2], int(u1[2]), sb);
                 sb = STRATA_DP4A(v1b[3], int(u1[3]), sb);
-                float vb;
-                if constexpr (KIND == 23) vb = (dsb * xds) * float(sb);
-                else vb = fmaf(dsb * xds.x, float(sb), -msb * xds.y);
 
-#pragma unroll
-                for (int m = 32; m > 0; m >>= 1) { va += strata_shfl_xor(va, m, 64); vb += strata_shfl_xor(vb, m, 64); }
+                float va, vb;
+                if constexpr (NO_MIN) {
+                    const float xds = sm.iq.ds1[j][blk_in_wave][sw_main];
+                    va = (dsa * xds) * float(sa);
+                    vb = (dsb * xds) * float(sb);
+                } else {
+                    const float2 xds = sm.kq.ds2[j][blk_in_wave][sw_main];
+                    va = fmaf(dsa * xds.x, float(sa), -msa * xds.y);
+                    vb = fmaf(dsb * xds.x, float(sb), -msb * xds.y);
+                }
+
+                va = mmvq906_dpp_sum64(va);
+                vb = mmvq906_dpp_sum64(vb);
                 if (lane == r0 * 16) y[std::size_t(j) * n_out + row0 + r0] = va + tail_acc[j];
                 if (lane == (r0 + 1) * 16 && row0 + r0 + 1 < n_out) y[std::size_t(j) * n_out + row0 + r0 + 1] = vb + tail_acc[j];
             }
@@ -3082,7 +3142,6 @@ __global__ void gfx906_kquant_2560_tp_kernel(const void* __restrict__ w_raw,
             for (int j = 0; j < NCOLS; ++j) {
                 const gfx906_u32x4 u0 = s_u0[j][blk_in_wave][sw_main];
                 const gfx906_u32x4 u1 = s_u1[j][blk_in_wave][sw_main];
-                const DS_T xds = s_ds[j][blk_in_wave][sw_main];
                 int s = STRATA_DP4A(v0[0], int(u0[0]), 0);
                 s = STRATA_DP4A(v0[1], int(u0[1]), s);
                 s = STRATA_DP4A(v0[2], int(u0[2]), s);
@@ -3092,13 +3151,52 @@ __global__ void gfx906_kquant_2560_tp_kernel(const void* __restrict__ w_raw,
                 s = STRATA_DP4A(v1[2], int(u1[2]), s);
                 s = STRATA_DP4A(v1[3], int(u1[3]), s);
                 float v;
-                if constexpr (KIND == 23) v = (ds * xds) * float(s);
-                else v = fmaf(ds * xds.x, float(s), -ms * xds.y);
-#pragma unroll
-                for (int m = 32; m > 0; m >>= 1) v += strata_shfl_xor(v, m, 64);
+                if constexpr (NO_MIN) v = (ds * sm.iq.ds1[j][blk_in_wave][sw_main]) * float(s);
+                else {
+                    const float2 xds = sm.kq.ds2[j][blk_in_wave][sw_main];
+                    v = fmaf(ds * xds.x, float(s), -ms * xds.y);
+                }
+                v = mmvq906_dpp_sum64(v);
                 if (lane == r * 16) y[std::size_t(j) * n_out + row0 + r] = v + tail_acc[j];
             }
         }
+    }
+}
+
+template<int KIND, int NCOLS, int NTHREADS, bool R2>
+__launch_bounds__(NTHREADS, (NTHREADS == 128 && NCOLS <= 4) ? 4 : 2)
+__global__ void gfx906_kquant_2560_tp_kernel(const void* __restrict__ w_raw,
+                                             const Q81Block* __restrict__ x,
+                                             float* __restrict__ y, int n_out) {
+    __shared__ Gfx906TpSmem<NCOLS> sm;
+    gfx906_kquant_2560_tp_dev<KIND, NCOLS, NTHREADS, R2>(w_raw, x, y, n_out, int(blockIdx.x), sm);
+}
+
+// Heterogeneous fused pair launch for n_in == 2560, 512 <= n_out < 1024 (all 48 shared expert gate+up layers & 12 QSA K+V layers!)
+template<int NCOLS>
+__launch_bounds__(128, (NCOLS <= 4) ? 4 : 2)
+__global__ void gfx906_hetero_pair_2560_tp_kernel(int type1, const void* __restrict__ w1,
+                                                  int type2, const void* __restrict__ w2,
+                                                  const Q81Block* __restrict__ x,
+                                                  float* __restrict__ y1, float* __restrict__ y2,
+                                                  int n_out, int half_blocks) {
+    __shared__ Gfx906TpSmem<NCOLS> sm;
+    const bool second = (int(blockIdx.x) >= half_blocks);
+    const int blk_x = second ? (int(blockIdx.x) - half_blocks) : int(blockIdx.x);
+    const int my_type = second ? type2 : type1;
+    const void* w_raw = second ? w2 : w1;
+    float* y = second ? y2 : y1;
+
+    if (my_type == 14) {
+        gfx906_q6k_2560_tp_dev<NCOLS, 128, true>(static_cast<const Q6KBlock*>(w_raw), x, y, n_out, blk_x, sm);
+    } else if (my_type == 12) {
+        gfx906_kquant_2560_tp_dev<4, NCOLS, 128, true>(w_raw, x, y, n_out, blk_x, sm);
+    } else if (my_type == 13) {
+        gfx906_kquant_2560_tp_dev<5, NCOLS, 128, false>(w_raw, x, y, n_out, blk_x, sm);
+    } else if (my_type == 8) {
+        gfx906_kquant_2560_tp_dev<8, NCOLS, 128, true>(w_raw, x, y, n_out, blk_x, sm);
+    } else {
+        gfx906_kquant_2560_tp_dev<23, NCOLS, 128, (NCOLS <= 4)>(w_raw, x, y, n_out, blk_x, sm);
     }
 }
 
@@ -3198,20 +3296,108 @@ __global__ void gfx906_kquant_k8_kernel(const void* __restrict__ w_raw,
     if (row0 < n_out) {
 #pragma unroll
         for (int j = 0; j < NCOLS; ++j) {
-            float va = acca[j];
+            const float va = mmvq906_dpp_sum64(acca[j]);
             float vb = 0.0f;
-            if constexpr (R2) vb = accb[j];
-#pragma unroll
-            for (int m = 32; m > 0; m >>= 1) {
-                va += strata_shfl_xor(va, m, 64);
-                if constexpr (R2) vb += strata_shfl_xor(vb, m, 64);
-            }
+            if constexpr (R2) vb = mmvq906_dpp_sum64(accb[j]);
             if (lane == 0) {
                 y[std::size_t(j) * n_out + row0] = va;
                 if constexpr (R2) {
                     if (row0 + 1 < n_out) y[std::size_t(j) * n_out + row0 + 1] = vb;
                 }
             }
+        }
+    }
+}
+
+template<bool IS_IQ4NL>
+__device__ __forceinline__ void gfx906_load_small32_blk(const void* __restrict__ w_raw, int blocks_per_row,
+                                                        int row, int n_out, int kbx, int l4,
+                                                        int& w0, int& w1, float& wd) {
+    if (row < n_out) {
+        const std::size_t blk = std::size_t(row) * blocks_per_row + kbx;
+        if constexpr (IS_IQ4NL) {
+            const IQ4NLBlock* wb = static_cast<const IQ4NLBlock*>(w_raw) + blk;
+            const int2 v = iq4_lut_gfx906(load_int_b2(wb->qs, l4));
+            w0 = v.x;
+            w1 = v.y;
+            wd = __half2float(wb->d);
+        } else {
+            const Q80Block* wb = static_cast<const Q80Block*>(w_raw) + blk;
+            w0 = load_int_b2(wb->qs, 2 * l4);
+            w1 = load_int_b2(wb->qs, 2 * l4 + 1);
+            wd = __half2float(wb->d);
+        }
+    } else {
+        w0 = 0; w1 = 0; wd = 0.0f;
+    }
+}
+
+// Stage 9 zero-dead-lane tail-packed 640->N_OUT kernel for shared expert ffn_down_shexp (IQ4_NL & Q8_0 across all 48 layers!)
+// - 256 threads (4 waves/CTA) x 4 CTAs/CU = 16 waves/CU (100% occupancy, < 6 KiB LDS even at NCOLS=8!).
+// - 4 rows/wave x 20 blocks = 80 blocks = 5 x 16 full-wave passes (Pass 0: kbx=16..19 across 4x16 lanes; Passes 1..2: R2 kbx=0..15).
+// - Pre-paired int2 s_xq[NCOLS][20][4] gives 1 ds_read_b64 per column with ZERO LDS bank conflicts!
+template<bool IS_IQ4NL, int NCOLS>
+__launch_bounds__(256, 4)
+__global__ void gfx906_small_640_tp_kernel(const void* __restrict__ w_raw,
+                                           const Q81Block* __restrict__ x,
+                                           float* __restrict__ y, int n_out) {
+    __shared__ int2 s_xq[NCOLS][20][4];
+    __shared__ float s_xd[NCOLS][20];
+
+    const int tid = int(threadIdx.x);
+    if (tid < NCOLS * 20) {
+        const int j = tid / 20, b = tid - j * 20;
+        const Q81Block* xb = x + std::size_t(j) * 20 + b;
+        const int* xq = reinterpret_cast<const int*>(xb->qs);
+#pragma unroll
+        for (int l4 = 0; l4 < 4; ++l4) {
+            if constexpr (IS_IQ4NL) s_xq[j][b][l4] = make_int2(xq[l4], xq[l4 + 4]);
+            else s_xq[j][b][l4] = make_int2(xq[2 * l4], xq[2 * l4 + 1]);
+        }
+        s_xd[j][b] = __low2float(xb->ds);
+    }
+    __syncthreads();
+
+    const int lane = tid & 63;
+    const int wave = tid >> 6;
+    const int l4 = lane & 3;
+    const int b16 = lane >> 2;
+    const int tail_r = lane >> 4;
+    const int tail_kbx = 16 + ((lane >> 2) & 3);
+    const int row0 = (int(blockIdx.x) * 4 + wave) * 4;
+    if (row0 >= n_out) return;
+
+    float tail_acc[NCOLS];
+    {
+        int w0, w1; float wd;
+        gfx906_load_small32_blk<IS_IQ4NL>(w_raw, 20, row0 + tail_r, n_out, tail_kbx, l4, w0, w1, wd);
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const int2 xu = s_xq[j][tail_kbx][l4];
+            int s = STRATA_DP4A(w0, xu.x, 0);
+            s = STRATA_DP4A(w1, xu.y, s);
+            tail_acc[j] = mmvq906_dpp_sum16((wd * s_xd[j][tail_kbx]) * float(s));
+        }
+    }
+
+#pragma nounroll
+    for (int r0 = 0; r0 < 4; r0 += 2) {
+        if (row0 + r0 >= n_out) break;
+        int w0a, w1a, w0b, w1b; float wda, wdb;
+        gfx906_load_small32_blk<IS_IQ4NL>(w_raw, 20, row0 + r0, n_out, b16, l4, w0a, w1a, wda);
+        gfx906_load_small32_blk<IS_IQ4NL>(w_raw, 20, row0 + r0 + 1, n_out, b16, l4, w0b, w1b, wdb);
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const int2 xu = s_xq[j][b16][l4];
+            const float xd = s_xd[j][b16];
+            int sa = STRATA_DP4A(w0a, xu.x, 0);
+            sa = STRATA_DP4A(w1a, xu.y, sa);
+            int sb = STRATA_DP4A(w0b, xu.x, 0);
+            sb = STRATA_DP4A(w1b, xu.y, sb);
+            const float va = mmvq906_dpp_sum64((wda * xd) * float(sa));
+            const float vb = mmvq906_dpp_sum64((wdb * xd) * float(sb));
+            if (lane == r0 * 16) y[std::size_t(j) * n_out + row0 + r0] = va + tail_acc[j];
+            if (lane == (r0 + 1) * 16 && row0 + r0 + 1 < n_out) y[std::size_t(j) * n_out + row0 + r0 + 1] = vb + tail_acc[j];
         }
     }
 }
@@ -3276,9 +3462,7 @@ __global__ void native_mmvq_wave_q80_kernel(const Q80Block* __restrict__ w, cons
     for (int j = 0; j < NCOLS; ++j)
 #pragma unroll
         for (int i = 0; i < R; ++i) {
-            float v = tmp[j][i];
-#pragma unroll
-            for (int off = 32; off > 0; off >>= 1) v += strata_shfl_xor(v, off, 64);
+            const float v = mmvq906_shfl_dpp_sum64_exact(tmp[j][i]);
             if (lane == 0 && (full_r || row0 + i < n_out)) y[std::size_t(j) * n_out + row0 + i] = v;
         }
 }
@@ -3366,9 +3550,7 @@ __global__ void native_mmvq_wave_b6x_kernel(const typename F::Block* __restrict_
     for (int j = 0; j < NCOLS; ++j)
 #pragma unroll
         for (int i = 0; i < R; ++i) {
-            float v = tmp[j][i];
-#pragma unroll
-            for (int off = 32; off > 0; off >>= 1) v += strata_shfl_xor(v, off, 64);
+            const float v = mmvq906_shfl_dpp_sum64_exact(tmp[j][i]);
             if (lane == 0 && (full_r || row0 + i < n_out)) y[std::size_t(j) * n_out + row0 + i] = v;
         }
 }
@@ -3405,9 +3587,7 @@ __global__ void native_mmvq_wave_kernel(const typename F::Block* __restrict__ w,
     for (int j = 0; j < NCOLS; ++j)
 #pragma unroll
         for (int i = 0; i < R; ++i) {
-            float v = tmp[j][i];
-#pragma unroll
-            for (int off = 32; off > 0; off >>= 1) v += strata_shfl_xor(v, off, 64);
+            const float v = mmvq906_shfl_dpp_sum64_exact(tmp[j][i]);
             if (lane == 0 && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = v;
         }
 }
@@ -3455,6 +3635,20 @@ void wave_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in, 
                     const unsigned blocks = unsigned((std::size_t(n_out) + RB - 1) / RB);
                     gfx906_kquant_k8_kernel<KIND, NCOLS, R2><<<blocks, 512, 0, s>>>(w, x, y, n_in, n_out);
                     return;
+                }
+            } else if constexpr (std::is_same_v<F, SmallTraits<IQ4NLBlock, 4>> || std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
+                constexpr bool IS_IQ4NL = std::is_same_v<F, SmallTraits<IQ4NLBlock, 4>>;
+                if (n_in == 640 && n_out >= 1024) {
+                    const unsigned blocks = unsigned((std::size_t(n_out) + 15) / 16);
+                    gfx906_small_640_tp_kernel<IS_IQ4NL, NCOLS><<<blocks, 256, 0, s>>>(w, x, y, n_out);
+                    return;
+                }
+                if constexpr (!IS_IQ4NL) {
+                    if (n_in == 2560 && n_out >= 512 && n_out < 1024) {
+                        const unsigned blocks = unsigned((std::size_t(n_out) + 7) / 8);
+                        gfx906_kquant_2560_tp_kernel<8, NCOLS, 128, true><<<blocks, 128, 0, s>>>(w, x, y, n_out);
+                        return;
+                    }
                 }
             }
         }
@@ -4613,8 +4807,56 @@ void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x,
         native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, true><<<unsigned(2 * n_out), threads, 0, s>>>(w1, x, y1, n_in, n_out, w2, y2);
 }
 
+bool native_mmvq_pair2(int type1, const void* w1, int type2, const void* w2, const void* x_q8_1, float* y1, float* y2,
+                       int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_HIP_GFX906)
+    auto ok_type = [](int t) { return t == 8 || t == 12 || t == 13 || t == 14 || t == 23; };
+    if (!g_wave_off && g_mmvq_fast && ok_type(type1) && ok_type(type2) && n_in == 2560 && n_out >= 512 && n_out < 1024 &&
+        ncols >= 1 && ncols <= 8 && w1 && w2 && x_q8_1 && y1 && y2 && stream) {
+        if ((type1 == 8 || type2 == 8) && !q8_packed_registry().empty() &&
+            (q8_packed_registry().count(w1) || q8_packed_registry().count(w2)))
+            return false;
+        if ((type1 == 14 || type2 == 14) && !q6_packed_registry().empty() &&
+            (q6_packed_registry().count(w1) || q6_packed_registry().count(w2)))
+            return false;
+        validate_pointer(w1);
+        validate_pointer(w2);
+        validate_pointer(x_q8_1);
+        validate_pointer(y1);
+        validate_pointer(y2);
+        validate_stream(stream);
+        const auto* x = static_cast<const Q81Block*>(x_q8_1);
+        const auto s = static_cast<cudaStream_t>(stream);
+        const int half_blocks = (n_out + 7) / 8;
+        const unsigned grid = unsigned(2 * half_blocks);
+        strata::dispatch::kernel(strata::dispatch::kDense, 0, type1, n_in, 2 * n_out, ncols);
+        switch (ncols) {
+            case 1: gfx906_hetero_pair_2560_tp_kernel<1><<<grid, 128, 0, s>>>(type1, w1, type2, w2, x, y1, y2, n_out, half_blocks); break;
+            case 2: gfx906_hetero_pair_2560_tp_kernel<2><<<grid, 128, 0, s>>>(type1, w1, type2, w2, x, y1, y2, n_out, half_blocks); break;
+            case 3: gfx906_hetero_pair_2560_tp_kernel<3><<<grid, 128, 0, s>>>(type1, w1, type2, w2, x, y1, y2, n_out, half_blocks); break;
+            case 4: gfx906_hetero_pair_2560_tp_kernel<4><<<grid, 128, 0, s>>>(type1, w1, type2, w2, x, y1, y2, n_out, half_blocks); break;
+            case 5: gfx906_hetero_pair_2560_tp_kernel<5><<<grid, 128, 0, s>>>(type1, w1, type2, w2, x, y1, y2, n_out, half_blocks); break;
+            case 6: gfx906_hetero_pair_2560_tp_kernel<6><<<grid, 128, 0, s>>>(type1, w1, type2, w2, x, y1, y2, n_out, half_blocks); break;
+            case 7: gfx906_hetero_pair_2560_tp_kernel<7><<<grid, 128, 0, s>>>(type1, w1, type2, w2, x, y1, y2, n_out, half_blocks); break;
+            default: gfx906_hetero_pair_2560_tp_kernel<8><<<grid, 128, 0, s>>>(type1, w1, type2, w2, x, y1, y2, n_out, half_blocks); break;
+        }
+        launch_check();
+        return true;
+    }
+#endif
+    if (type1 == type2) return native_mmvq_pair(type1, w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream);
+    return false;
+}
+
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_HIP_GFX906)
+    if (!g_wave_off && g_mmvq_fast && (ggml_type == 8 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 23) &&
+        n_in == 2560 && n_out >= 512 && n_out < 1024 && ncols >= 1 && ncols <= 8) {
+        return native_mmvq_pair2(ggml_type, w1, ggml_type, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream);
+    }
+    if (!g_wave_off) return false;
+#endif
     using F = SmallTraits<Q80Block, 8>;
     // only where both calls would run native_mmvq_multi_kernel<F, ncols, WARPS, 1> (exact layout, not packed)
     if (ggml_type != 8 || !g_multi_exact || ncols < 2 || ncols > 8 || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||

@@ -562,12 +562,14 @@ void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* 
         case 2: dot_rows<TY, 2, EX>(w, row_bytes, n, act, out, r0, r1); break;
         case 3: dot_rows<TY, 3, EX>(w, row_bytes, n, act, out, r0, r1); break;
         case 4: dot_rows<TY, 4, EX>(w, row_bytes, n, act, out, r0, r1); break;
-        case 5: if constexpr (EX) { dot_rows<TY, 5, EX>(w, row_bytes, n, act, out, r0, r1); break; }   // (the DeepSeek lane's verify
-        [[fallthrough]];                                                                              //  rounds: one decode of 5 or 6)
-        case 6: if constexpr (EX) { dot_rows<TY, 6, EX>(w, row_bytes, n, act, out, r0, r1); break; }
+        case 5: dot_rows<TY, 5, EX>(w, row_bytes, n, act, out, r0, r1); break;
+        case 6: dot_rows<TY, 6, EX>(w, row_bytes, n, act, out, r0, r1); break;
+        case 7: if constexpr (!EX) { dot_rows<TY, 7, EX>(w, row_bytes, n, act, out, r0, r1); break; }
         [[fallthrough]];
-        default: for (int t0 = 0; t0 < nt; t0 += 4) {
-            const int k = nt - t0 < 4 ? nt - t0 : 4;
+        case 8: if constexpr (!EX) { dot_rows<TY, 8, EX>(w, row_bytes, n, act, out, r0, r1); break; }
+        [[fallthrough]];
+        default: for (int t0 = 0; t0 < nt; t0 += 8) {
+            const int k = nt - t0 < 8 ? nt - t0 : 8;
             dot_rows_nt<TY, EX>(k, w, row_bytes, n, act + t0, out + t0, r0, r1);
         }
     }
@@ -660,8 +662,12 @@ STRATA_ROWS_FN void iq4nl_nt(const uint8_t* w, size_t row_bytes, int n, const bl
         case 2: iq4nl_rows<2>(w, row_bytes, n, y, out, r0, r1); break;
         case 3: iq4nl_rows<3>(w, row_bytes, n, y, out, r0, r1); break;
         case 4: iq4nl_rows<4>(w, row_bytes, n, y, out, r0, r1); break;
-        default: for (int t0 = 0; t0 < nt; t0 += 4) {
-            const int k = nt - t0 < 4 ? nt - t0 : 4;
+        case 5: iq4nl_rows<5>(w, row_bytes, n, y, out, r0, r1); break;
+        case 6: iq4nl_rows<6>(w, row_bytes, n, y, out, r0, r1); break;
+        case 7: iq4nl_rows<7>(w, row_bytes, n, y, out, r0, r1); break;
+        case 8: iq4nl_rows<8>(w, row_bytes, n, y, out, r0, r1); break;
+        default: for (int t0 = 0; t0 < nt; t0 += 8) {
+            const int k = nt - t0 < 8 ? nt - t0 : 8;
             iq4nl_nt(w, row_bytes, n, y + t0, k, out + t0, r0, r1);
         }
     }

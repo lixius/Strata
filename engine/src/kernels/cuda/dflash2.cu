@@ -44,7 +44,11 @@ __device__ __forceinline__ float df2_wave_sum(float v) { return s26ts::tplain<16
 __device__ __forceinline__ float df2_wave_max(float v) {
     v = fmaxf(v, s26ts::xmov<16>(v));
     v = fmaxf(v, s26ts::xmov<8>(v));
+#if defined(STRATA_HIP_GFX906)
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x124, 0xf, 0xf, false)));
+#else
     v = fmaxf(v, s26ts::xmov<4>(v));
+#endif
     v = fmaxf(v, s26ts::xmov<2>(v));
     v = fmaxf(v, s26ts::xmov<1>(v));
     return v;
@@ -55,6 +59,11 @@ __device__ __forceinline__ int df2_xmov_i32(int v) {
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
     if constexpr (O == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
     else return __builtin_amdgcn_update_dpp(0, v, 0x160 + O, 0xf, 0xf, false);
+#elif defined(STRATA_HIP_GFX906)
+    if constexpr (O == 1) return __builtin_amdgcn_mov_dpp(v, 0xb1, 0xf, 0xf, false);
+    else if constexpr (O == 2) return __builtin_amdgcn_mov_dpp(v, 0x4e, 0xf, 0xf, false);
+    else if constexpr (O == 8) return __builtin_amdgcn_mov_dpp(v, 0x128, 0xf, 0xf, false);
+    else return __shfl_xor_sync(0xffffffffu, v, O);
 #else
     return __shfl_xor_sync(0xffffffffu, v, O);
 #endif

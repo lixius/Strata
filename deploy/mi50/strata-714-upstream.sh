@@ -14,12 +14,13 @@
 #    SPEC=8 (strata1 默认 8 -> 124+ tok/s 贪婪 / 77-79 tok/s 采样)  DRAFT_CONF=0.50  SPEC_MIN_P=0.7
 #    DF2_PROB=1 (选择器无损拒绝采样)  DF2_PROB_CONF=0.60  DF2_PROB_DT=1.0  DF2_MIN_T=2  DF2_LOOKUP_SKIP=8  DF2_HEAD=native (248K 全词表 + 省 213 MiB 显存 -> +109 专家槽)
 #    EXPERT_PROFILE_SAVE=1 (#477: 周期/退出保存自适应热点专家画像到 /work/run/learned-expert-profile.bin，下次重启直接热启动)
-#    POOL_WORKERS=18  AUX_CPUS=19,39  PLE_IO=ram  VRAM_RESERVE_MIB=640  CONV_CACHE_MIB=32768  CONV_CACHE_SLOTS=48  CONV_SPILL_MIB=204800  CONV_SPILL_PERSIST=1
-#    REASONING_CLOSE_RETRY=1 (#1053: 未闭合 </think> 吐 EOS 时自动补 </think> 续写答案)  DEFAULT_TEMP=0.6 (覆盖默认采样温度; 置空沿用模型卡 1.0)
-#    VISION=cpu|off (默认 cpu: 0 显存占用, 20C Xeon 原生 AVX2 编码)  VISION_THREADS=18  VISION_MAX_TOKENS=1024
+#    POOL_WORKERS=18  AUX_CPUS=19,39  PLE_IO=ram  VRAM_RESERVE_MIB=656  CONV_CACHE_MIB=32768  CONV_CACHE_SLOTS=48  CONV_SPILL_MIB=204800  CONV_SPILL_PERSIST=1
+#    REASONING_CLOSE_RETRY=1 (#1053: 未闭合 </think> 吐 EOS 时自动补 </think> 续写答案)  DEFAULT_TEMP=0.6 (合并 qwen4exp 官方 precise-coding 采样 0.6/0.95/20; 设 none 用创意对话 1.0)
+#    VISION=cpu|off (默认 cpu: 0 显存占用, 20C Xeon 原生 AVX2 编码)  VISION_THREADS=18  VISION_MAX_TOKENS=1024  NR_HUGEPAGES=24200 (47.3 GiB 2MB 静态大页承载 CPU 专家池)
 #    MI50_OC_PROFILE=ultra|balanced|stock (perf-max 时默认 ultra: 1850/1175MHz 275W 1050mV + FCLK=1278MHz)
-#    DENSE_I8=1 (W8A8 INT8 sdot4 BK=64 预填充; 设 0 回退 FP16)  HC_Q8=1 (Wave64 sdot4 Q8_0 HC, T<=2 2-kernel / T>=3 KS=8)  MMVQ_FAST=1 (512T LDS-x + 8-lane/block gfx906 MMVQ)  PA_FAST=1 (Flash QSA)
-#    BIT_EXACT=1 (一键回退 100% 比特精确模式：关闭 dense_i8、HC_Q8、MMVQ_FAST、PA_FAST、GDN_CHUNKED 与 GR_SPLIT)
+#    DENSE_I8=1 DENSE_I8_BLK=128 DENSE_I8_MIN_N=512 (单遍 H128 MXINT8 分块缩放预填充, HC 保持 FP16; 设 BLK=1 仅 K>=4096 分块)  HC_Q8=0 GR_GFX906_BF16=1 (原生 BF16 HC 权重 fdot2+FP32 up + QFUSE=1)  MMVQ_FAST=1  PA_FAST=0 (SPLIT=true 精确 Flash QSA)
+#    NORM_ROPE=1 (融合 Q/K Norm+RoPE)  DF_PLE=1 (批量 PLE 后处理)  IQ256_GATHER=1 (混合门控 AVX2 Gather)  Q2_BITPLANE=1 (2.4x 位平面 Q2_0)
+#    BIT_EXACT=1 (一键回退 100% 比特精确模式：关闭 dense_i8、HC_Q8、MMVQ_FAST、PA_FAST、GDN_CHUNKED、GR_SPLIT、GR_GFX906_BF16、Q2_BITPLANE 与 ATTN_DOT2)
 #    ATTN_DOT2=2 (0=FP32, 1=V_DOT2, 2=V_DOT2+推荐)  DECODE_TIMING=0  PREFILL_TIMING=0
 # =============================================================================
 set -euo pipefail
@@ -78,13 +79,14 @@ else
   SH_STREAM="${SH_STREAM:-1}"
 fi
 SPEC_MIN_P="${SPEC_MIN_P:-0.7}"
-VRAM_RESERVE_MIB="${VRAM_RESERVE_MIB:-640}"
+VRAM_RESERVE_MIB="${VRAM_RESERVE_MIB:-656}"
 CONV_CACHE_MIB="${CONV_CACHE_MIB:-32768}"
 CONV_CACHE_SLOTS="${CONV_CACHE_SLOTS:-48}"
 CONV_SPILL_MIB="${CONV_SPILL_MIB:-204800}"
 CONV_SPILL_PERSIST="${CONV_SPILL_PERSIST:-1}"
 REASONING_CLOSE_RETRY="${REASONING_CLOSE_RETRY:-1}"
 DEFAULT_TEMP="${DEFAULT_TEMP:-0.6}"
+MODEL_ARCH="${MODEL_ARCH:-qwen4exp}"
 VISION="${VISION:-cpu}"
 VISION_EXE_CTR="${VISION_EXE_CTR:-/work/Strata/build-vision/bin/strata-vision}"
 VISION_MMPROJ_HOST="${VISION_MMPROJ_HOST:-$MODELS_HOST/mmproj-Qwen3.8-Flash-Next-BF16.gguf}"
@@ -101,13 +103,21 @@ SELECT_SIMT="${SELECT_SIMT:-2}"
 HIP_SWIGLU_FUSED="${HIP_SWIGLU_FUSED:-1}"
 PROMPT_F16="${PROMPT_F16:-1}"
 DENSE_I8="${DENSE_I8:-1}"
+DENSE_I8_BLK="${DENSE_I8_BLK:-128}"
 DENSE_I8_ROT_BLOCK="${DENSE_I8_ROT_BLOCK:-256}"
-DENSE_I8_MIN_N="${DENSE_I8_MIN_N:-256}"
+DENSE_I8_ROT64="${DENSE_I8_ROT64:-0}"
+DENSE_I8_UPMIX="${DENSE_I8_UPMIX:-0}"
+DENSE_I8_MIN_N="${DENSE_I8_MIN_N:-512}"
 DENSE_I8_SLICE_MIB="${DENSE_I8_SLICE_MIB:-64}"
 DENSE_I8_SKIP_K="${DENSE_I8_SKIP_K:-}"
-HC_Q8="${HC_Q8:-1}"
+HC_Q8="${HC_Q8:-0}"
+HC_Q8_GFX906="${HC_Q8_GFX906:-1}"
+GR_GFX906_BF16="${GR_GFX906_BF16:-1}"
+QFUSE="${QFUSE:-1}"
+NORM_ROPE="${NORM_ROPE:-1}"
+DF_PLE="${DF_PLE:-1}"
 MMVQ_FAST="${MMVQ_FAST:-1}"
-PA_FAST="${PA_FAST:-1}"
+PA_FAST="${PA_FAST:-0}"
 GDN_CHUNKED="${GDN_CHUNKED:-1}"
 GR_SPLIT="${GR_SPLIT:-1}"
 GR_DOWN_ROWS="${GR_DOWN_ROWS:-1}"
@@ -125,7 +135,10 @@ PLE_BATCH="${PLE_BATCH:-1}"
 ATTN_MERGE_V2="${ATTN_MERGE_V2:-1}"
 EXPERT_PROFILE_SAVE="${EXPERT_PROFILE_SAVE:-1}"
 IQ_MT_MIN="${IQ_MT_MIN:-1}"
-IQ256_GATHER="${IQ256_GATHER:-0}"
+IQ256_GATHER="${IQ256_GATHER:-1}"
+Q2_BITPLANE="${Q2_BITPLANE:-1}"
+ARENA_RAM_WAIT_S="${ARENA_RAM_WAIT_S:-0}"
+NR_HUGEPAGES="${NR_HUGEPAGES:-24200}"
 FUSE_HITS="${FUSE_HITS:-1}"
 FUSE_WAIT="${FUSE_WAIT:-1}"
 DF2_FORK="${DF2_FORK:-0}"
@@ -149,7 +162,10 @@ if [[ "$BIT_EXACT" == "1" ]]; then
   PA_FAST=0
   GDN_CHUNKED=0
   GR_SPLIT=0
+  GR_GFX906_BF16=0
   GR_DOWN_ROWS=0
+  Q2_BITPLANE=0
+  ATTN_DOT2=0
 fi
 
 RUN_DIR="$WORK_ROOT/run"
@@ -217,6 +233,7 @@ cfg = {
   "cwd": "/work/Strata",
   "tokenizer": "/work/Strata-data/packs/${QUANT}/tokenizer",
   "model_name": "${MODEL_ID}",
+  "arch": "${MODEL_ARCH}",
   "log": "${ENG_LOG_CTR}",
   "host": "${HOST}",
   "port": int("${PORT}"),
@@ -226,6 +243,7 @@ cfg = {
     "STRATA_ROUTE_TAIL_SKIP": "0",
     "STRATA_ADAPT_OVERLAP": "0",
     "STRATA_NAN_GUARD": "1",
+    "STRATA_ARENA_RAM_WAIT_S": "${ARENA_RAM_WAIT_S}",
     "STRATA_SH_STREAM": "${SH_STREAM}",
     "STRATA_HIP_PROMPT_F16": "${PROMPT_F16}",
     "STRATA_GFX906_ATTN_QUERY_SWIZZLE": "1",
@@ -237,6 +255,11 @@ cfg = {
     "STRATA_ROCBLAS_TUNING": "${ROCBLAS_TABLE}",
     "STRATA_HIP_SWIGLU_FUSED": "${HIP_SWIGLU_FUSED}",
     "STRATA_HC_Q8": "${HC_Q8}",
+    "STRATA_HC_Q8_GFX906": "${HC_Q8_GFX906}",
+    "STRATA_GR_GFX906_BF16": "${GR_GFX906_BF16}",
+    "STRATA_QFUSE": "${QFUSE}",
+    "STRATA_NORM_ROPE": "${NORM_ROPE}",
+    "STRATA_DF_PLE": "${DF_PLE}",
     "STRATA_MMVQ_FAST": "${MMVQ_FAST}",
     "STRATA_PA_FAST": "${PA_FAST}",
     "STRATA_GDN_CHUNKED": "${GDN_CHUNKED}",
@@ -256,6 +279,7 @@ cfg = {
     "STRATA_ATTN_MERGE_V2": "${ATTN_MERGE_V2}",
     "STRATA_IQ_MT_MIN": "${IQ_MT_MIN}",
     "STRATA_IQ256_GATHER": "${IQ256_GATHER}",
+    "STRATA_Q2_BITPLANE": "${Q2_BITPLANE}",
     "STRATA_FUSE_HITS": "${FUSE_HITS}",
     "STRATA_FUSE_WAIT": "${FUSE_WAIT}",
     "STRATA_DF2_FORK": "${DF2_FORK}",
@@ -275,7 +299,7 @@ if "${CONV_SPILL_PERSIST}" == "1":
   cfg["args"].append("--conversation-spill-persist")
 if "${REASONING_CLOSE_RETRY}" == "1":
   cfg["reasoning_close_retry"] = True
-if "${DEFAULT_TEMP}":
+if "${DEFAULT_TEMP}" and "${DEFAULT_TEMP}" != "none":
   cfg["sampling"] = {"temperature": float("${DEFAULT_TEMP}")}
 if "${VISION}" == "cpu" and "${VISION_MMPROJ_HOST}":
   import os
@@ -303,12 +327,13 @@ else:
 if "${DENSE_I8}" == "1":
   cfg["env"].update({
     "STRATA_DENSE_I8": "1",
+    "STRATA_DENSE_I8_BLK": "${DENSE_I8_BLK}",
     "STRATA_DENSE_I8_ROT": "1",
     "STRATA_DENSE_I8_QV2": "1",
-    "STRATA_DENSE_I8_ROT64": "1",
+    "STRATA_DENSE_I8_ROT64": "${DENSE_I8_ROT64}",
     "STRATA_DENSE_I8_ROT_BLOCK": "${DENSE_I8_ROT_BLOCK}",
     "STRATA_DENSE_I8_F32O": "1",
-    "STRATA_DENSE_I8_UPMIX": "1",
+    "STRATA_DENSE_I8_UPMIX": "${DENSE_I8_UPMIX}",
     "STRATA_DENSE_I8_MIN_N": "${DENSE_I8_MIN_N}",
     "STRATA_DENSE_I8_SLICE_MIB": "${DENSE_I8_SLICE_MIB}",
   })
@@ -330,7 +355,7 @@ DETACH=0
 LOG_TARGET=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    start|stop|status|logs|build|dpm-high|perf-max) CMD="$1"; shift ;;
+    start|stop|status|logs|build|dpm-high|perf-max|write-cfg) CMD="$1"; shift ;;
     -d) DETACH=1; shift ;;
     -H) HOST="$2"; shift 2 ;;
     -p) PORT="$2"; shift 2 ;;
@@ -342,6 +367,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$CMD" in
+  write-cfg)
+    write_cfg
+    echo "Wrote $CFG_HOST"
+    ;;
   stop)
     stop_srv
     ;;
@@ -353,6 +382,7 @@ case "$CMD" in
       "$(grep '\*' /sys/class/drm/card0/device/pp_dpm_mclk 2>/dev/null | awk '{print $2}')" \
       "$(grep '\*' /sys/class/drm/card0/device/pp_dpm_fclk 2>/dev/null | awk '{print $2}')"
     echo -n "CPU Gov: "; cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo "n/a"
+    echo -n "HugePages (2MB): "; awk '/HugePages_Total|HugePages_Free/{printf "%s %s  ", $1, $2}' /proc/meminfo 2>/dev/null; echo ""
     echo -n "RAS UMC ECC: "; tr '\n' ' ' < /sys/class/drm/card0/device/ras/umc_err_count 2>/dev/null || echo "n/a"; echo ""
     if curl -fsS "http://127.0.0.1:$PORT/health" 2>/dev/null; then
       echo ""
@@ -404,7 +434,10 @@ case "$CMD" in
         $SUDO setpci -s "$GPU_BDF" CAP_EXP+08.w="$NEW_DC" 2>/dev/null || true
       fi
     fi
-    # 4. Transparent HugePages: enabled=always, shmem=advise
+    # 4. Static 2 MiB HugePages (47.3 GiB for CPU expert arena) + Transparent HugePages
+    if [[ "${NR_HUGEPAGES:-0}" -gt 0 ]]; then
+      $SUDO sysctl -w vm.nr_hugepages="$NR_HUGEPAGES" >/dev/null 2>&1 || true
+    fi
     echo always | $SUDO tee /sys/kernel/mm/transparent_hugepage/enabled >/dev/null 2>&1 || true
     echo advise | $SUDO tee /sys/kernel/mm/transparent_hugepage/shmem_enabled >/dev/null 2>&1 || true
     # 5. Apply MI50 runtime pp_table profile (ultra=1850/1175MHz 275W 1050mV; balanced=1800/1150MHz; stock=factory)
@@ -419,7 +452,7 @@ case "$CMD" in
     echo 7 | $SUDO tee /sys/class/drm/card0/device/pp_dpm_fclk >/dev/null
     echo 7 | $SUDO tee /sys/class/drm/card0/device/pp_dpm_socclk >/dev/null
     echo 8 | $SUDO tee /sys/class/drm/card0/device/pp_dpm_sclk >/dev/null
-    echo "MI50 perf-max applied: profile=$MI50_OC_PROFILE, sclk=$(tail -n 1 /sys/class/drm/card0/device/pp_dpm_sclk | awk '{print $2}'), mclk=$(grep '\*' /sys/class/drm/card0/device/pp_dpm_mclk | awk '{print $2}'), fclk=$(grep '\*' /sys/class/drm/card0/device/pp_dpm_fclk | awk '{print $2}'), IRQ=${IRQ:-n/a}->$AMDGPU_IRQ_CPUS, ASPM=off, MRRS=4096, CPU=performance."
+    echo "MI50 perf-max applied: profile=$MI50_OC_PROFILE, sclk=$(tail -n 1 /sys/class/drm/card0/device/pp_dpm_sclk | awk '{print $2}'), mclk=$(grep '\*' /sys/class/drm/card0/device/pp_dpm_mclk | awk '{print $2}'), fclk=$(grep '\*' /sys/class/drm/card0/device/pp_dpm_fclk | awk '{print $2}'), hugepages=$(awk '/HugePages_Total/{print $2}' /proc/meminfo), IRQ=${IRQ:-n/a}->$AMDGPU_IRQ_CPUS, ASPM=off, MRRS=4096, CPU=performance."
     ;;
   build)
     ensure_container

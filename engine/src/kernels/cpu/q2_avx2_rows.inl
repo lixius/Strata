@@ -55,9 +55,13 @@ STRATA_ROWS_FN void rows_nt(const uint8_t* w, size_t row_bytes, int nblocks, con
         case 2: rows<2>(w, row_bytes, nblocks, a, out, r0, r1); break;
         case 3: rows<3>(w, row_bytes, nblocks, a, out, r0, r1); break;
         case 4: rows<4>(w, row_bytes, nblocks, a, out, r0, r1); break;
+        case 5: rows<5>(w, row_bytes, nblocks, a, out, r0, r1); break;
+        case 6: rows<6>(w, row_bytes, nblocks, a, out, r0, r1); break;
+        case 7: rows<7>(w, row_bytes, nblocks, a, out, r0, r1); break;
+        case 8: rows<8>(w, row_bytes, nblocks, a, out, r0, r1); break;
         default:
-            for (int t0 = 0; t0 < nt; t0 += 4) {
-                const int k = nt - t0 < 4 ? nt - t0 : 4;
+            for (int t0 = 0; t0 < nt; t0 += 8) {
+                const int k = nt - t0 < 8 ? nt - t0 : 8;
                 rows_nt(w, row_bytes, nblocks, a + t0, k, out + t0, r0, r1);
             }
     }

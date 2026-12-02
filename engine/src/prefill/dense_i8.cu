@@ -677,6 +677,240 @@ __global__ __launch_bounds__(256) void quant_rows_v2_k320(const __half* src, int
     }
 }
 
+// Single-pass per-block Hadamard MXINT8 quantization (HB = 64 or 128):
+// Reads HBM ONCE and runs rot_block<HB> ONCE per block (50% less HBM traffic & Hadamard compute than 2-pass per-row),
+// giving each 64- or 128-element block its own scale[b * scale_stride + r] so multi-head projections (e.g. ssm_out K=6144)
+// never crush quieter heads under one loud head's row-wide max.
+template <int HB>
+__global__ __launch_bounds__(256) void quant_rows_v2_blk(const __half* __restrict__ src, int64_t lds,
+                                                         int8_t* __restrict__ dst, int64_t ldd,
+                                                         float* __restrict__ scale, int64_t scale_stride,
+                                                         int K, int rows) {
+    static_assert(HB == 64 || HB == 128, "MXINT8 block size is 64 or 128");
+    constexpr int E = HB / 32;
+    const int lane = threadIdx.x & 31;
+    const int64_t r = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (r >= rows) return;
+    const __half* s = src + r * lds;
+    int8_t* d = dst + r * ldd;
+    const int nb = K / HB;
+    for (int b = 0; b < nb; ++b) {
+        float v[E];
+        rot_block<HB>(s, b, lane, v);
+        float m = 0.0f;
+#pragma unroll
+        for (int j = 0; j < E; ++j) m = fmaxf(m, fabsf(v[j]));
+        m = qv2_wave_max(m);
+        const float inv = m > 0.0f ? (127.0f / m) : 0.0f;
+        if (lane == 0) scale[(int64_t) b * scale_stride + r] = m * (1.0f / 127.0f);
+        int8_t* o = d + (int64_t) b * HB + lane * E;
+        if constexpr (E == 2) {
+            auto q1 = [inv](float x) -> uint32_t {
+                int qi = __float2int_rn(x * inv);
+                qi = qi > 127 ? 127 : (qi < -127 ? -127 : qi);
+                return (uint32_t) (qi & 0xff);
+            };
+            *reinterpret_cast<uint16_t*>(o) = (uint16_t) (q1(v[0]) | (q1(v[1]) << 8));
+        } else {
+            *reinterpret_cast<int32_t*>(o) = pack4(v[0], v[1], v[2], v[3], inv);
+        }
+    }
+}
+
+// Block-scaled 128 x 64 x 64 W8A8 GEMM for MXINT8 (HB_BLK = 64 or 128, MODE 0 = FP16 out, MODE 1 = F32O).
+// Uses 24,576 B XOR-swizzled LDS (2 blocks/CU on gfx906) and 32 FP32 + 32 int32 accumulator VGPRs (~100 total VGPRs ->
+// GUARANTEED 0 VGPR spills, 0 extra LDS reads, and for HB_BLK=128 flushes int32->FP32 only once every 128 columns!).
+template <int HB_BLK, int MODE = 0>
+#if defined(__gfx906__)
+__launch_bounds__(256, 2) __global__
+#else
+__launch_bounds__(256) __global__
+#endif
+void i8_gemm_blk_f16o(const int8_t* __restrict__ A, int64_t lda16, const int8_t* __restrict__ B, int64_t ldb16,
+                      void* __restrict__ Cv, int64_t ldc, const float* __restrict__ scale_a, int64_t scale_a_stride,
+                      const float* __restrict__ scale_b, int64_t scale_b_stride, int M, int N, int K) {
+    constexpr int BM = 128, BN = 64, BK = 64, BK4 = 16, K_CHUNKS = 4;
+#if defined(__gfx906__)
+    constexpr int STRIDE_A = BM, STRIDE_B = BN;
+#else
+    constexpr int STRIDE_A = BM + kLdsPad, STRIDE_B = BN + kLdsPad;
+#endif
+    constexpr int GROUP_M = 8;
+    const int num_m = (M + BM - 1) / BM;
+    const int num_n = (N + BN - 1) / BN;
+    const int pid = blockIdx.x;
+    const int num_in_group = GROUP_M * num_n;
+    const int group_id = pid / num_in_group;
+    const int first_m = group_id * GROUP_M;
+    const int group_size_m = min(num_m - first_m, GROUP_M);
+    const int in_group = pid % num_in_group;
+    const int bm = first_m + (in_group % group_size_m);
+    const int bn = in_group / group_size_m;
+    const int block_m = bm * BM, block_n = bn * BN;
+    const int tid = threadIdx.x, ty = tid >> 4, tx = tid & 15;
+    const int K16 = K >> 4;
+    const int4* A4 = reinterpret_cast<const int4*>(A);
+    const int4* B4 = reinterpret_cast<const int4*>(B);
+
+    __shared__ alignas(16) int32_t As[2][BK4][STRIDE_A];
+    __shared__ alignas(16) int32_t Bs[2][BK4][STRIDE_B];
+    float acc_f[8][4];
+    int32_t sub[8][4];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            acc_f[i][j] = 0.0f;
+            sub[i][j] = 0;
+        }
+
+    constexpr int LOADS_A = (BM * K_CHUNKS) / 256;
+    const int load_row_base = tid / K_CHUNKS;
+    const int load_kc = tid % K_CHUNKS;
+    const int load_k4 = load_kc * 4;
+    constexpr int ROW_STRIDE_LOAD = 256 / K_CHUNKS;
+    const bool b_load_ok = load_row_base < BN;
+    int4 pa[LOADS_A], pb0;
+
+    auto load_gmem = [&](int ks) {
+        const int k16 = ks * K_CHUNKS + load_kc;
+#pragma unroll
+        for (int l = 0; l < LOADS_A; ++l) {
+            const int r = load_row_base + l * ROW_STRIDE_LOAD;
+            const int ga = block_m + r;
+            pa[l] = (ga < M && k16 < K16) ? A4[(int64_t) ga * lda16 + k16] : make_int4(0, 0, 0, 0);
+        }
+        if (b_load_ok) {
+            const int gb = block_n + load_row_base;
+            pb0 = (gb < N && k16 < K16) ? B4[(int64_t) gb * ldb16 + k16] : make_int4(0, 0, 0, 0);
+        }
+    };
+    auto store_lds = [&](int buf) {
+#if defined(__gfx906__)
+        const int swz = (load_k4 & 12) << 1;
+#endif
+#pragma unroll
+        for (int l = 0; l < LOADS_A; ++l) {
+            const int r = load_row_base + l * ROW_STRIDE_LOAD;
+#if defined(__gfx906__)
+            const int rs = r ^ swz;
+#else
+            const int rs = r;
+#endif
+            As[buf][load_k4 + 0][rs] = pa[l].x;
+            As[buf][load_k4 + 1][rs] = pa[l].y;
+            As[buf][load_k4 + 2][rs] = pa[l].z;
+            As[buf][load_k4 + 3][rs] = pa[l].w;
+        }
+        if (b_load_ok) {
+#if defined(__gfx906__)
+            const int rs = load_row_base ^ swz;
+#else
+            const int rs = load_row_base;
+#endif
+            Bs[buf][load_k4 + 0][rs] = pb0.x;
+            Bs[buf][load_k4 + 1][rs] = pb0.y;
+            Bs[buf][load_k4 + 2][rs] = pb0.z;
+            Bs[buf][load_k4 + 3][rs] = pb0.w;
+        }
+    };
+
+    const int num_k = K / BK;
+    if (num_k == 0) return;
+    load_gmem(0);
+    store_lds(0);
+    __syncthreads();
+    const int a_off0 = ty * 4, a_off1 = ty * 4 + 64, b_off = tx * 4;
+    const bool m_full = (block_m + BM <= M);
+    const bool n_full = (block_n + BN <= N);
+    int buf = 0;
+    for (int ks = 0; ks < num_k; ++ks) {
+        const int next_buf = buf ^ 1;
+        if (ks + 1 < num_k) load_gmem(ks + 1);
+        __builtin_amdgcn_sched_barrier(0);
+#pragma unroll 1
+        for (int kk = 0; kk < BK4; ++kk) {
+#if defined(__gfx906__)
+            const int swz = (kk & 12) << 1;
+            const int4 av0 = *reinterpret_cast<const int4*>(&As[buf][kk][a_off0 ^ swz]);
+            const int4 av1 = *reinterpret_cast<const int4*>(&As[buf][kk][a_off1 ^ swz]);
+            const int4 bv0 = *reinterpret_cast<const int4*>(&Bs[buf][kk][b_off ^ swz]);
+#else
+            const int4 av0 = *reinterpret_cast<const int4*>(&As[buf][kk][a_off0]);
+            const int4 av1 = *reinterpret_cast<const int4*>(&As[buf][kk][a_off1]);
+            const int4 bv0 = *reinterpret_cast<const int4*>(&Bs[buf][kk][b_off]);
+#endif
+            const int32_t a[8] = {av0.x, av0.y, av0.z, av0.w, av1.x, av1.y, av1.z, av1.w};
+            const int32_t b[4] = {bv0.x, bv0.y, bv0.z, bv0.w};
+            __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) sub[i][j] = sdot4(a[i], b[j], sub[i][j]);
+            __builtin_amdgcn_sched_barrier(0);
+        }
+
+        if (HB_BLK == 64 || (ks & 1) == 1 || ks + 1 == num_k) {
+            const int blk = (HB_BLK == 128) ? (ks >> 1) : ks;
+            const float* sa_ptr = scale_a + (int64_t) blk * scale_a_stride;
+            const float* sb_ptr = scale_b + (int64_t) blk * scale_b_stride;
+            float sa_v[8], sb_v[4];
+            if (m_full) {
+                const float4 sa0 = *reinterpret_cast<const float4*>(sa_ptr + block_m + a_off0);
+                const float4 sa1 = *reinterpret_cast<const float4*>(sa_ptr + block_m + a_off1);
+                sa_v[0] = sa0.x; sa_v[1] = sa0.y; sa_v[2] = sa0.z; sa_v[3] = sa0.w;
+                sa_v[4] = sa1.x; sa_v[5] = sa1.y; sa_v[6] = sa1.z; sa_v[7] = sa1.w;
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int r = block_m + (i < 4 ? a_off0 + i : a_off1 + (i - 4));
+                    sa_v[i] = (r < M) ? sa_ptr[r] : 0.0f;
+                }
+            }
+            if (n_full) {
+                const float4 sb0 = *reinterpret_cast<const float4*>(sb_ptr + block_n + b_off);
+                sb_v[0] = sb0.x; sb_v[1] = sb0.y; sb_v[2] = sb0.z; sb_v[3] = sb0.w;
+            } else {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int c = block_n + b_off + j;
+                    sb_v[j] = (c < N) ? sb_ptr[c] : 0.0f;
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    acc_f[i][j] = fmaf((float) sub[i][j], sa_v[i] * sb_v[j], acc_f[i][j]);
+                    sub[i][j] = 0;
+                }
+        }
+
+        if (ks + 1 < num_k) {
+            store_lds(next_buf);
+            __syncthreads();
+            buf = next_buf;
+        }
+    }
+
+    const int rows[8] = {block_m + a_off0 + 0, block_m + a_off0 + 1, block_m + a_off0 + 2, block_m + a_off0 + 3,
+                         block_m + a_off1 + 0, block_m + a_off1 + 1, block_m + a_off1 + 2, block_m + a_off1 + 3};
+    const int c0 = block_n + b_off;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int r = rows[i];
+        if (r >= M) continue;
+#pragma unroll
+        for (int jj = 0; jj < 4; ++jj) {
+            const int c = c0 + jj;
+            if (c >= N) continue;
+            const __half h = __float2half(acc_f[i][jj]);
+            if constexpr (MODE == 1) static_cast<float*>(Cv)[(int64_t) r * ldc + c] = __half2float(h);
+            else static_cast<__half*>(Cv)[(int64_t) r * ldc + c] = h;
+        }
+    }
+}
+
 
 std::atomic<int64_t> g_check_left{-1}, g_check_idx{0};
 
@@ -732,6 +966,24 @@ static int64_t dense_i8_slice_mib() {   // STRATA_DENSE_I8_SLICE_MIB (default 64
 static bool dense_i8_rot() {
     static const bool r = [] { const char* v = std::getenv("STRATA_DENSE_I8_ROT"); return v && v[0] == '1'; }();
     return r;
+}
+static int dense_i8_blk() {   // STRATA_DENSE_I8_BLK=0|1|64|128 (default 128 on gfx906: all K use MXINT8-128; 1 = K>=4096 only)
+    static const int b = [] {
+        const char* v = std::getenv("STRATA_DENSE_I8_BLK");
+        if (v && v[0] != '\0') {
+            const int x = std::atoi(v);
+            if (x == 0) return 0;
+            if (x == 1) return 1;
+            if (x == 64) return 64;
+            return 128;
+        }
+#if defined(STRATA_HIP_GFX906)
+        return 128;
+#else
+        return 0;
+#endif
+    }();
+    return b;
 }
 
 int strata_dense_i8_mode() {
@@ -803,9 +1055,16 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
     // activation slices of at most slice_mib MiB of int8 (64 MiB default on gfx906 -> avoids re-reading W across 16K prompts)
     int64_t R = std::max<int64_t>(128, ((dense_i8_slice_mib() << 20) / K) / 128 * 128);
     if (R > T) R = T;
+    const int blk_raw = (rot && !upmix && (K % 64 == 0)) ? dense_i8_blk() : 0;
+    const int blk_cfg = (blk_raw == 1) ? (K >= 4096 ? 128 : 0) : blk_raw;
+    const int blk_hb = (blk_cfg == 128 && (K % 128 != 0)) ? 64 : blk_cfg;
+    const int64_t nb_blk = blk_hb > 0 ? (K / blk_hb) : 1;
+    const int64_t sw_stride = blk_hb > 0 ? ((N + 3) & ~int64_t(3)) : N;
+    const int64_t sx_cap_stride = blk_hb > 0 ? ((R + 3) & ~int64_t(3)) : R;
     int64_t sw_bytes = buf.sw_n * 4, sx_bytes = buf.sx_n * 4;
-    if (!grow((void**) &buf.xq, buf.xq_bytes, R * K, st) || !grow((void**) &buf.sw, sw_bytes, N * 4, st) ||
-        !grow((void**) &buf.sx, sx_bytes, R * 4, st)) {
+    if (!grow((void**) &buf.xq, buf.xq_bytes, R * K, st) ||
+        !grow((void**) &buf.sw, sw_bytes, nb_blk * sw_stride * 4, st) ||
+        !grow((void**) &buf.sx, sx_bytes, nb_blk * sx_cap_stride * 4, st)) {
         buf.sw_n = sw_bytes / 4;
         buf.sx_n = sx_bytes / 4;
         static std::atomic<bool> said_mem{false};
@@ -815,6 +1074,40 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
     }
     buf.sw_n = sw_bytes / 4;
     buf.sx_n = sx_bytes / 4;
+    if (blk_hb > 0) {
+        static std::atomic<bool> said_blk{false};
+        if (!said_blk.exchange(true))
+            std::fprintf(stderr, "prefill gemm: the dense projections run as MXINT8 block-scaled W8A8 (STRATA_DENSE_I8_BLK=%d: "
+                                 "single-pass H%d Hadamard + per-%d scales, 128x128x64 sdot4; slices of %lld rows)\n",
+                         blk_hb, blk_hb, blk_hb, (long long) R);
+        const dim3 gw((unsigned) ((N + 7) / 8));
+        if (blk_hb == 64)
+            hipLaunchKernelGGL((quant_rows_v2_blk<64>), gw, dim3(256), 0, st, (const __half*) W, K, (int8_t*) W, 2 * K,
+                               buf.sw, sw_stride, (int) K, (int) N);
+        else
+            hipLaunchKernelGGL((quant_rows_v2_blk<128>), gw, dim3(256), 0, st, (const __half*) W, K, (int8_t*) W, 2 * K,
+                               buf.sw, sw_stride, (int) K, (int) N);
+        for (int64_t t0 = 0; t0 < T; t0 += R) {
+            const int64_t m = std::min(R, T - t0);
+            const int64_t sx_stride = (m + 3) & ~int64_t(3);
+            const dim3 gx((unsigned) ((m + 7) / 8));
+            if (blk_hb == 64)
+                hipLaunchKernelGGL((quant_rows_v2_blk<64>), gx, dim3(256), 0, st, (const __half*) (X + t0 * K), K,
+                                   buf.xq, K, buf.sx, sx_stride, (int) K, (int) m);
+            else
+                hipLaunchKernelGGL((quant_rows_v2_blk<128>), gx, dim3(256), 0, st, (const __half*) (X + t0 * K), K,
+                                   buf.xq, K, buf.sx, sx_stride, (int) K, (int) m);
+            void* C = f32o ? (void*) (Y + t0 * ldy) : (void*) (reinterpret_cast<__half*>(Y) + t0 * 2 * ldy);
+            const int64_t ldc = f32o ? ldy : 2 * ldy;
+            const int grid = (int) (((m + 127) / 128) * ((N + 63) / 64));
+            const auto kern = (blk_hb == 64)
+                                  ? (f32o ? i8_gemm_blk_f16o<64, 1> : i8_gemm_blk_f16o<64, 0>)
+                                  : (f32o ? i8_gemm_blk_f16o<128, 1> : i8_gemm_blk_f16o<128, 0>);
+            hipLaunchKernelGGL(kern, dim3(grid), dim3(256), 0, st, buf.xq, K / 16, (const int8_t*) W, 2 * K / 16,
+                               C, ldc, buf.sx, sx_stride, buf.sw, sw_stride, (int) m, (int) N, (int) K);
+        }
+        return true;
+    }
     if (!said.exchange(true))
         std::fprintf(stderr, "prefill gemm: the dense projections run as W8A8 int8 (STRATA_DENSE_I8=1: per-row weight and "
                              "per-token activation scales, sdot4 128x128 kernel; activation slices of %lld rows%s)\n",

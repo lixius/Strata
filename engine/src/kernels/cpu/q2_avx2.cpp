@@ -131,10 +131,12 @@ inline __m128 reduce4(__m256 a0, __m256 a1, __m256 a2, __m256 a3) {
 template <int NT>
 void rows_bp(const uint8_t* w, size_t row_bytes, int npairs, const ActQ* const* a, float* const* out, int r0, int r1) {
     int r = r0;
-    for (; r + 4 <= r1; r += 4) {
-        __m256 acc[4][NT];
-        for (int k = 0; k < 4; ++k) row_bp_acc<NT>(w + (size_t) (r + k) * row_bytes, a, npairs, acc[k]);
-        for (int t = 0; t < NT; ++t) _mm_storeu_ps(out[t] + r, reduce4(acc[0][t], acc[1][t], acc[2][t], acc[3][t]));
+    if constexpr (NT <= 2) {
+        for (; r + 4 <= r1; r += 4) {
+            __m256 acc[4][NT];
+            for (int k = 0; k < 4; ++k) row_bp_acc<NT>(w + (size_t) (r + k) * row_bytes, a, npairs, acc[k]);
+            for (int t = 0; t < NT; ++t) _mm_storeu_ps(out[t] + r, reduce4(acc[0][t], acc[1][t], acc[2][t], acc[3][t]));
+        }
     }
     for (; r < r1; ++r) {
         __m256 acc[NT];
@@ -183,9 +185,13 @@ void q2_0_gguf_rows_multi_avx2(const uint8_t* w, size_t row_bytes, int nblocks, 
         case 2: rows_bp<2>(w, row_bytes, np, a, out, r0, r1); break;
         case 3: rows_bp<3>(w, row_bytes, np, a, out, r0, r1); break;
         case 4: rows_bp<4>(w, row_bytes, np, a, out, r0, r1); break;
+        case 5: rows_bp<5>(w, row_bytes, np, a, out, r0, r1); break;
+        case 6: rows_bp<6>(w, row_bytes, np, a, out, r0, r1); break;
+        case 7: rows_bp<7>(w, row_bytes, np, a, out, r0, r1); break;
+        case 8: rows_bp<8>(w, row_bytes, np, a, out, r0, r1); break;
         default:
-            for (int t0 = 0; t0 < nt; t0 += 4) {
-                const int k = nt - t0 < 4 ? nt - t0 : 4;
+            for (int t0 = 0; t0 < nt; t0 += 8) {
+                const int k = nt - t0 < 8 ? nt - t0 : 8;
                 q2_0_gguf_rows_multi_avx2(w, row_bytes, nblocks, a + t0, k, out + t0, r0, r1);
             }
     }
