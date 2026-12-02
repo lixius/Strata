@@ -669,6 +669,146 @@ __global__ void __launch_bounds__(THREADS, 2) attn_chunk_kernel_gfx906_opt(
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h] * inv;
 }
 
+// Zero-loss (100% bit-for-bit identical to attn_chunk_kernel<0>) gfx906 Wave64 FP16-KV decode attention:
+// - XOR-swizzled sq[G][HD] eliminates 2-way LDS bank conflicts across all 96 Q loads/CTA;
+// - 2-stage software-pipelined uint4 global K loads + 16-exchange DPP/swizzle reduce12_gfx906 (replaces 60 shuffles);
+// - Transposed cell-major spt[CHUNK][G] (3x uniform ds_read_b128 broadcasts/cell) + 4-way software-pipelined V loads.
+__global__ void __launch_bounds__(THREADS, 4) attn_chunk_f16_gfx906_kernel(
+    const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
+    int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc, float* __restrict__ part_m,
+    float* __restrict__ part_l, int n_chunks, int cap = 0, long long scratch_stride = 0) {
+    q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
+    ids += (size_t) blockIdx.z * (size_t) cap;
+    step += (size_t) blockIdx.z * kStepCount;
+    part_acc += (size_t) blockIdx.z * (size_t) scratch_stride;
+    part_m += (size_t) blockIdx.z * (size_t) scratch_stride;
+    part_l += (size_t) blockIdx.z * (size_t) scratch_stride;
+
+    __shared__ __align__(16) float sq[G][HD];
+    __shared__ __align__(16) float spt[CHUNK][G];
+    __shared__ long long srow[CHUNK];
+
+    const int n_ids = __ldg(step + kStepWidth);
+    const int chunk = blockIdx.x, kvh = blockIdx.y;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int c0 = chunk * CHUNK;
+    const int n_here = min(CHUNK, n_ids - c0);
+    const int slot = kvh * n_chunks + chunk;
+    if (n_here <= 0) {
+        if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
+        return;
+    }
+    for (int i = t; i < G * HD; i += THREADS) {
+        const int d = i % HD;
+        sq[i / HD][d ^ ((d >> 3) & 4)] = q[(size_t) (kvh * G) * HD + i];
+    }
+    if (t < CHUNK) {
+        long long r = -1;
+        if (t < n_here) {
+            const int cell = ids[c0 + t];
+            const long long page = (long long) p.page_table[cell / page_size];
+            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+        }
+        srow[t] = r;
+    }
+    __syncthreads();
+
+    auto load_k4 = [&](int c) -> uint4 {
+        const long long r = (c < n_here) ? srow[c] : -1LL;
+        return r >= 0 ? __ldg(reinterpret_cast<const uint4*>(p.k_pool + r * HD + lane * 8))
+                      : make_uint4(0u, 0u, 0u, 0u);
+    };
+    uint4 nk = load_k4(warp);
+    const int qflip = lane & 4;
+    for (int ic = 0; ic < CHUNK / WARPS; ++ic) {
+        const int c = warp + ic * WARPS;
+        const uint4 raw = nk;
+        if (ic + 1 < CHUNK / WARPS) nk = load_k4(c + WARPS);
+        if (c >= n_here || srow[c] < 0) {
+            if (lane < G) spt[c][lane] = -FLT_MAX;
+            continue;
+        }
+        const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
+        float k8[8];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 f = __half22float2(h2[j]);
+            k8[2 * j] = f.x;
+            k8[2 * j + 1] = f.y;
+        }
+        float part[16];
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + qflip]);
+            const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + (qflip ^ 4)]);
+            part[h] = k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
+                      k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
+        }
+#pragma unroll
+        for (int h = G; h < 16; ++h) part[h] = 0.0f;
+        const float score = reduce12_gfx906(part, lane);
+        const int head = reduce12_head_of_lane(lane);
+        if ((lane & 1) == 0 && head < G) spt[c][head] = score * scale;
+    }
+    __syncthreads();
+
+    for (int h = warp; h < G; h += WARPS) {
+        const float a = spt[lane][h], b = spt[lane + 32][h];
+        const float m = warp_max(fmaxf(a, b));
+        const float ea = (lane < n_here && srow[lane] >= 0) ? __expf(a - m) : 0.0f;
+        const float eb = (lane + 32 < n_here && srow[lane + 32] >= 0) ? __expf(b - m) : 0.0f;
+        spt[lane][h] = ea;
+        spt[lane + 32][h] = eb;
+        const float l = warp_sum(ea + eb);
+        if (lane == 0) { part_m[slot * G + h] = m; part_l[slot * G + h] = l; }
+    }
+    __syncthreads();
+
+    float acc[G];
+#pragma unroll
+    for (int h = 0; h < G; ++h) acc[h] = 0.0f;
+    auto load_v16 = [&](int c) -> uint16_t {
+        const long long r = (c < n_here) ? srow[c] : -1LL;
+        return r >= 0 ? __ldg(p.v_pool + r * HD + t) : 0u;
+    };
+    auto accum_cell = [&](int c, uint16_t vbits) {
+        if (srow[c] >= 0) {
+            const float v = __half2float(__ushort_as_half(vbits));
+            fold_cell<G>(acc, &spt[c][0], v);
+        }
+    };
+    uint16_t v0 = 0, v1 = 0, v2 = 0, v3 = 0;
+    if (n_here > 0) v0 = load_v16(0);
+    if (n_here > 1) v1 = load_v16(1);
+    if (n_here > 2) v2 = load_v16(2);
+    if (n_here > 3) v3 = load_v16(3);
+    int c = 0;
+    for (; c + 3 < n_here; c += 4) {
+        const uint16_t c0v = v0, c1v = v1, c2v = v2, c3v = v3;
+        if (c + 4 < n_here) v0 = load_v16(c + 4);
+        if (c + 5 < n_here) v1 = load_v16(c + 5);
+        if (c + 6 < n_here) v2 = load_v16(c + 6);
+        if (c + 7 < n_here) v3 = load_v16(c + 7);
+        accum_cell(c + 0, c0v);
+        accum_cell(c + 1, c1v);
+        accum_cell(c + 2, c2v);
+        accum_cell(c + 3, c3v);
+    }
+    if (c < n_here)     accum_cell(c, v0);
+    if (c + 1 < n_here) accum_cell(c + 1, v1);
+    if (c + 2 < n_here) accum_cell(c + 2, v2);
+#pragma unroll
+    for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
+}
+
+bool gfx906_f16_attn_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_GFX906_ATTN_F16");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    return on;
+}
+
 int gfx906_dot2_attn_mode() {
     static const int mode = [] {
         const char* v = std::getenv("STRATA_GFX906_ATTN_DOT2");
@@ -1413,6 +1553,9 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
         else
             attn_chunk_kernel_gfx906<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
                 (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+    } else if (kernel < 0 && kv_mode == 0 && gfx906_f16_attn_on() && query_swizzle_gfx906_device()) {
+        attn_chunk_f16_gfx906_kernel<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
+            (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
     } else
 #endif
 #if defined(STRATA_HIP_GFX906)
@@ -1696,6 +1839,12 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
     else if (kv_mode == 1)
         STRATA_ATTN_CHUNK(1)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks, 0, 0);
+#if defined(STRATA_HIP_GFX906)
+    else if (kv_mode == 0 && gfx906_f16_attn_on() && query_swizzle_gfx906_device())
+        attn_chunk_f16_gfx906_kernel<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv,
+                                                               (int) s.page_size, scale, part_acc, part_m, part_l,
+                                                               n_chunks, 0, 0);
+#endif
     else
         STRATA_ATTN_CHUNK(0)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks, 0, 0);

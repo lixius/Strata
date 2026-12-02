@@ -2542,16 +2542,16 @@ __device__ __forceinline__ int pa906_head_of_lane(int lane) {
     return ((lane >> 4) & 1) * 8 + ((lane >> 3) & 1) * 4 + ((lane >> 2) & 1) * 2 + ((lane >> 1) & 1);
 }
 
-template <bool SPLIT, bool GATE>
+template <bool SPLIT, bool GATE, bool KV_FP16 = false>
 __global__ void __launch_bounds__(PA906_TH, 3) prompt_attn_gfx906_kernel(
     const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids, const int32_t* __restrict__ steps,
     int n_kv_heads, int page_size, float scale_log2, float* __restrict__ attn, int cap,
     const float* __restrict__ qf = nullptr, uint16_t* __restrict__ o16 = nullptr, int64_t ld16 = 0) {
-    constexpr int NG = HD / KV_Q8_GROUP;   // 4
+    constexpr int NG = KV_FP16 ? 1 : (HD / KV_Q8_GROUP);   // 1 for FP16-KV, 4 for INT8-KV
     __shared__ __align__(16) _Float16 sqh[G][HD];
     __shared__ __align__(16) _Float16 sql[SPLIT ? G : 1][SPLIT ? HD : 1];
     __shared__ float sp[G][PA906_CH + 1];
-    __shared__ float vs[NG][PA906_CH];
+    __shared__ float vs[KV_FP16 ? 1 : NG][KV_FP16 ? 1 : PA906_CH];
     __shared__ __align__(16) uint32_t sph_hi[PA906_CH / 2][NG][G];
     __shared__ __align__(16) uint32_t sph_lo[SPLIT ? (PA906_CH / 2) : 1][SPLIT ? NG : 1][SPLIT ? G : 1];
     __shared__ long long srow[PA906_CH];
@@ -2598,7 +2598,7 @@ __global__ void __launch_bounds__(PA906_TH, 3) prompt_attn_gfx906_kernel(
     float acc[G];
 #pragma unroll
     for (int h = 0; h < G; ++h) acc[h] = 0.0f;
-    const int vg_t = t / KV_Q8_GROUP;
+    const int vg_t = KV_FP16 ? 0 : (t / KV_Q8_GROUP);
     const int n_chunks = (n + PA906_CH - 1) / PA906_CH;
 
     for (int ci = 0; ci < n_chunks; ++ci) {
@@ -2612,81 +2612,125 @@ __global__ void __launch_bounds__(PA906_TH, 3) prompt_attn_gfx906_kernel(
                 if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
             }
             srow[t] = r;
-            if (r >= 0) {
-                const uint2 vsc4 = __ldg(reinterpret_cast<const uint2*>(p.v_scale + r * NG));
-                vs[0][t] = __half2float(__ushort_as_half((uint16_t) (vsc4.x & 0xffffu)));
-                vs[1][t] = __half2float(__ushort_as_half((uint16_t) (vsc4.x >> 16)));
-                vs[2][t] = __half2float(__ushort_as_half((uint16_t) (vsc4.y & 0xffffu)));
-                vs[3][t] = __half2float(__ushort_as_half((uint16_t) (vsc4.y >> 16)));
-            } else {
-                vs[0][t] = 0.0f; vs[1][t] = 0.0f; vs[2][t] = 0.0f; vs[3][t] = 0.0f;
+            if constexpr (!KV_FP16) {
+                if (r >= 0) {
+                    const uint2 vsc4 = __ldg(reinterpret_cast<const uint2*>(p.v_scale + r * NG));
+                    vs[0][t] = __half2float(__ushort_as_half((uint16_t) (vsc4.x & 0xffffu)));
+                    vs[1][t] = __half2float(__ushort_as_half((uint16_t) (vsc4.x >> 16)));
+                    vs[2][t] = __half2float(__ushort_as_half((uint16_t) (vsc4.y & 0xffffu)));
+                    vs[3][t] = __half2float(__ushort_as_half((uint16_t) (vsc4.y >> 16)));
+                } else {
+                    vs[0][t] = 0.0f; vs[1][t] = 0.0f; vs[2][t] = 0.0f; vs[3][t] = 0.0f;
+                }
             }
         }
         __syncthreads();   // sqh/sql (ci==0), srow, vs ready; previous chunk's PV done
 
         // Compute per-group vup/vdown (warps 0..3) before QK^T so it's ready right after QK^T's barrier
-        if (warp < NG) {
-            const float vm = pa906_dpp_max32(vs[warp][lane], lane64);
-            if (lane == 0) {
-                vup[warp] = vm > 0.0f ? (16384.0f / vm) : 0.0f;
-                vdown[warp] = vm * (1.0f / 16384.0f);
+        if constexpr (!KV_FP16) {
+            if (warp < NG) {
+                const float vm = pa906_dpp_max32(vs[warp][lane], lane64);
+                if (lane == 0) {
+                    vup[warp] = vm > 0.0f ? (16384.0f / vm) : 0.0f;
+                    vdown[warp] = vm * (1.0f / 16384.0f);
+                }
             }
         }
 
-        // Pipelined QK^T: 8 sub-warps of 32 lanes, 4 cells/sub-warp, double-buffered kraw+ksc + 3-cycle i8x2_to_h2
-        auto load_k = [&](int c, uint2& kr, uint16_t& ks) {
-            const long long row = (c < n_here) ? srow[c] : -1LL;
-            if (row >= 0) {
-                kr = __ldg(reinterpret_cast<const uint2*>(p.k_q + row * HD + lane * 8));
-                ks = __ldg(p.k_scale + row * NG + (lane >> 3));
-            } else {
-                kr = make_uint2(0u, 0u);
-                ks = 0u;
-            }
-        };
-        uint2 nk_raw;
-        uint16_t nk_sc;
-        load_k(warp, nk_raw, nk_sc);
-        for (int ic = 0; ic < 4; ++ic) {
-            const int c = warp + ic * 8;
-            const uint2 kraw = nk_raw;
-            const uint16_t ksc_u = nk_sc;
-            if (ic + 1 < 4) load_k(c + 8, nk_raw, nk_sc);
-            if (c >= n_here || srow[c] < 0) {
-                if (lane < G) sp[lane][c] = -INFINITY;
-                continue;
-            }
-            const float ksc = __half2float(__ushort_as_half(ksc_u));
-            const uint32_t k0 = pa906_i8x2_to_h2(kraw.x, 0x04010400u);
-            const uint32_t k1 = pa906_i8x2_to_h2(kraw.x, 0x04030402u);
-            const uint32_t k2 = pa906_i8x2_to_h2(kraw.y, 0x04010400u);
-            const uint32_t k3 = pa906_i8x2_to_h2(kraw.y, 0x04030402u);
-            float part[16];
-#pragma unroll
-            for (int h = 0; h < G; ++h) {
-                const uint4 qh4 = *reinterpret_cast<const uint4*>(&sqh[h][lane * 8]);
-                float s = pa906_fdot2(qh4.x, k0, 0.0f);
-                s = pa906_fdot2(qh4.y, k1, s);
-                s = pa906_fdot2(qh4.z, k2, s);
-                s = pa906_fdot2(qh4.w, k3, s);
-                if constexpr (SPLIT) {
-                    const uint4 ql4 = *reinterpret_cast<const uint4*>(&sql[h][lane * 8]);
-                    s = pa906_fdot2(ql4.x, k0, s);
-                    s = pa906_fdot2(ql4.y, k1, s);
-                    s = pa906_fdot2(ql4.z, k2, s);
-                    s = pa906_fdot2(ql4.w, k3, s);
+        // Pipelined QK^T: 8 sub-warps of 32 lanes, 4 cells/sub-warp
+        if constexpr (KV_FP16) {
+            auto load_kf16 = [&](int c) -> uint4 {
+                const long long row = (c < n_here) ? srow[c] : -1LL;
+                return row >= 0 ? __ldg(reinterpret_cast<const uint4*>(p.k_pool + row * HD + lane * 8))
+                                : make_uint4(0u, 0u, 0u, 0u);
+            };
+            uint4 nk4 = load_kf16(warp);
+            for (int ic = 0; ic < 4; ++ic) {
+                const int c = warp + ic * 8;
+                const uint4 kw = nk4;
+                if (ic + 1 < 4) nk4 = load_kf16(c + 8);
+                if (c >= n_here || srow[c] < 0) {
+                    if (lane < G) sp[lane][c] = -INFINITY;
+                    continue;
                 }
-                part[h] = s * ksc;
-            }
+                float part[16];
 #pragma unroll
-            for (int h = G; h < 16; ++h) part[h] = 0.0f;
-            const float score = pa906_reduce12(part, lane);
-            const int head = pa906_head_of_lane(lane);
-            if ((lane & 1) == 0 && head < G) sp[head][c] = score * qdown;
+                for (int h = 0; h < G; ++h) {
+                    const uint4 qh4 = *reinterpret_cast<const uint4*>(&sqh[h][lane * 8]);
+                    float s = pa906_fdot2(qh4.x, kw.x, 0.0f);
+                    s = pa906_fdot2(qh4.y, kw.y, s);
+                    s = pa906_fdot2(qh4.z, kw.z, s);
+                    s = pa906_fdot2(qh4.w, kw.w, s);
+                    if constexpr (SPLIT) {
+                        const uint4 ql4 = *reinterpret_cast<const uint4*>(&sql[h][lane * 8]);
+                        s = pa906_fdot2(ql4.x, kw.x, s);
+                        s = pa906_fdot2(ql4.y, kw.y, s);
+                        s = pa906_fdot2(ql4.z, kw.z, s);
+                        s = pa906_fdot2(ql4.w, kw.w, s);
+                    }
+                    part[h] = s;
+                }
+#pragma unroll
+                for (int h = G; h < 16; ++h) part[h] = 0.0f;
+                const float score = pa906_reduce12(part, lane);
+                const int head = pa906_head_of_lane(lane);
+                if ((lane & 1) == 0 && head < G) sp[head][c] = score * qdown;
+            }
+        } else {
+            auto load_k = [&](int c, uint2& kr, uint16_t& ks) {
+                const long long row = (c < n_here) ? srow[c] : -1LL;
+                if (row >= 0) {
+                    kr = __ldg(reinterpret_cast<const uint2*>(p.k_q + row * HD + lane * 8));
+                    ks = __ldg(p.k_scale + row * NG + (lane >> 3));
+                } else {
+                    kr = make_uint2(0u, 0u);
+                    ks = 0u;
+                }
+            };
+            uint2 nk_raw;
+            uint16_t nk_sc;
+            load_k(warp, nk_raw, nk_sc);
+            for (int ic = 0; ic < 4; ++ic) {
+                const int c = warp + ic * 8;
+                const uint2 kraw = nk_raw;
+                const uint16_t ksc_u = nk_sc;
+                if (ic + 1 < 4) load_k(c + 8, nk_raw, nk_sc);
+                if (c >= n_here || srow[c] < 0) {
+                    if (lane < G) sp[lane][c] = -INFINITY;
+                    continue;
+                }
+                const float ksc = __half2float(__ushort_as_half(ksc_u));
+                const uint32_t k0 = pa906_i8x2_to_h2(kraw.x, 0x04010400u);
+                const uint32_t k1 = pa906_i8x2_to_h2(kraw.x, 0x04030402u);
+                const uint32_t k2 = pa906_i8x2_to_h2(kraw.y, 0x04010400u);
+                const uint32_t k3 = pa906_i8x2_to_h2(kraw.y, 0x04030402u);
+                float part[16];
+#pragma unroll
+                for (int h = 0; h < G; ++h) {
+                    const uint4 qh4 = *reinterpret_cast<const uint4*>(&sqh[h][lane * 8]);
+                    float s = pa906_fdot2(qh4.x, k0, 0.0f);
+                    s = pa906_fdot2(qh4.y, k1, s);
+                    s = pa906_fdot2(qh4.z, k2, s);
+                    s = pa906_fdot2(qh4.w, k3, s);
+                    if constexpr (SPLIT) {
+                        const uint4 ql4 = *reinterpret_cast<const uint4*>(&sql[h][lane * 8]);
+                        s = pa906_fdot2(ql4.x, k0, s);
+                        s = pa906_fdot2(ql4.y, k1, s);
+                        s = pa906_fdot2(ql4.z, k2, s);
+                        s = pa906_fdot2(ql4.w, k3, s);
+                    }
+                    part[h] = s * ksc;
+                }
+#pragma unroll
+                for (int h = G; h < 16; ++h) part[h] = 0.0f;
+                const float score = pa906_reduce12(part, lane);
+                const int head = pa906_head_of_lane(lane);
+                if ((lane & 1) == 0 && head < G) sp[head][c] = score * qdown;
+            }
         }
         __syncthreads();
 
-        // Online softmax across 32 cells (1 sub-warp per head) + pack transposed half2 sph_hi / sph_lo with v_scale folded
+        // Online softmax across 32 cells (1 sub-warp per head) + pack transposed half2 sph_hi / sph_lo
         for (int h = warp; h < G; h += 8) {
             const float sc = sp[h][lane];
             const float mx = pa906_dpp_max32(sc, lane64);
@@ -2697,14 +2741,23 @@ __global__ void __launch_bounds__(PA906_TH, 3) prompt_attn_gfx906_kernel(
             const float e1 = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, e0), 0xb1, 0xf, 0xf, false));
             if ((lane & 1) == 0) {
                 const int cp = lane >> 1;
-#pragma unroll
-                for (int vg = 0; vg < NG; ++vg) {
-                    const float p0 = e0 * (vs[vg][lane] * vup[vg]);
-                    const float p1 = e1 * (vs[vg][lane + 1] * vup[vg]);
+                if constexpr (KV_FP16) {
+                    const float p0 = e0 * 16384.0f;
+                    const float p1 = e1 * 16384.0f;
                     const _Float16 hi0 = (_Float16) p0, hi1 = (_Float16) p1;
-                    sph_hi[cp][vg][h] = pa906_pack_h2(hi0, hi1);
+                    sph_hi[cp][0][h] = pa906_pack_h2(hi0, hi1);
                     if constexpr (SPLIT)
-                        sph_lo[cp][vg][h] = pa906_pack_h2((_Float16) (p0 - (float) hi0), (_Float16) (p1 - (float) hi1));
+                        sph_lo[cp][0][h] = pa906_pack_h2((_Float16) (p0 - (float) hi0), (_Float16) (p1 - (float) hi1));
+                } else {
+#pragma unroll
+                    for (int vg = 0; vg < NG; ++vg) {
+                        const float p0 = e0 * (vs[vg][lane] * vup[vg]);
+                        const float p1 = e1 * (vs[vg][lane + 1] * vup[vg]);
+                        const _Float16 hi0 = (_Float16) p0, hi1 = (_Float16) p1;
+                        sph_hi[cp][vg][h] = pa906_pack_h2(hi0, hi1);
+                        if constexpr (SPLIT)
+                            sph_lo[cp][vg][h] = pa906_pack_h2((_Float16) (p0 - (float) hi0), (_Float16) (p1 - (float) hi1));
+                    }
                 }
             }
             if (lane == 0) {
@@ -2716,18 +2769,25 @@ __global__ void __launch_bounds__(PA906_TH, 3) prompt_attn_gfx906_kernel(
         }
         __syncthreads();
 
-        // Pipelined PV: 2-pair lookahead (unrolled by 2 -> static registers, 0 spills) + 3-cycle pa906_u8pair_to_h2
+        // Pipelined PV: 2-pair lookahead (unrolled by 2 -> static registers, 0 spills)
         float tmp[G];
 #pragma unroll
         for (int h = 0; h < G; ++h) tmp[h] = 0.0f;
         const int n_pairs = (n_here + 1) >> 1;
-        auto load_vpair = [&](int cp, uint8_t& v0, uint8_t& v1) {
+        using V_ELEM = std::conditional_t<KV_FP16, uint16_t, uint8_t>;
+        auto load_vpair = [&](int cp, V_ELEM& v0, V_ELEM& v1) {
             const long long r0 = srow[2 * cp], r1 = srow[2 * cp + 1];
-            v0 = r0 >= 0 ? (uint8_t) __ldg(p.v_q + r0 * HD + t) : 0u;
-            v1 = r1 >= 0 ? (uint8_t) __ldg(p.v_q + r1 * HD + t) : 0u;
+            if constexpr (KV_FP16) {
+                v0 = r0 >= 0 ? __ldg(p.v_pool + r0 * HD + t) : (uint16_t) 0u;
+                v1 = r1 >= 0 ? __ldg(p.v_pool + r1 * HD + t) : (uint16_t) 0u;
+            } else {
+                v0 = r0 >= 0 ? (uint8_t) __ldg(p.v_q + r0 * HD + t) : (uint8_t) 0u;
+                v1 = r1 >= 0 ? (uint8_t) __ldg(p.v_q + r1 * HD + t) : (uint8_t) 0u;
+            }
         };
-        auto accum_vpair = [&](int cp, uint8_t cv0, uint8_t cv1) {
-            const uint32_t vb = pa906_u8pair_to_h2(cv0, cv1);
+        auto accum_vpair = [&](int cp, V_ELEM cv0, V_ELEM cv1) {
+            const uint32_t vb = KV_FP16 ? ((uint32_t) cv0 | ((uint32_t) cv1 << 16))
+                                        : pa906_u8pair_to_h2((uint8_t) cv0, (uint8_t) cv1);
             const uint4* ph4 = reinterpret_cast<const uint4*>(&sph_hi[cp][vg_t][0]);
             const uint4 p0 = ph4[0], p1 = ph4[1], p2 = ph4[2];
             tmp[0]  = pa906_fdot2(p0.x, vb, tmp[0]);  tmp[1]  = pa906_fdot2(p0.y, vb, tmp[1]);
@@ -2747,20 +2807,20 @@ __global__ void __launch_bounds__(PA906_TH, 3) prompt_attn_gfx906_kernel(
                 tmp[10] = pa906_fdot2(l2.z, vb, tmp[10]); tmp[11] = pa906_fdot2(l2.w, vb, tmp[11]);
             }
         };
-        uint8_t a0 = 0, a1 = 0, b0 = 0, b1 = 0;
+        V_ELEM a0 = 0, a1 = 0, b0 = 0, b1 = 0;
         if (n_pairs > 0) load_vpair(0, a0, a1);
         if (n_pairs > 1) load_vpair(1, b0, b1);
         for (int cp = 0; cp < n_pairs; cp += 2) {
-            const uint8_t ca0 = a0, ca1 = a1;
+            const V_ELEM ca0 = a0, ca1 = a1;
             if (cp + 2 < n_pairs) load_vpair(cp + 2, a0, a1);
             accum_vpair(cp, ca0, ca1);
             if (cp + 1 < n_pairs) {
-                const uint8_t cb0 = b0, cb1 = b1;
+                const V_ELEM cb0 = b0, cb1 = b1;
                 if (cp + 3 < n_pairs) load_vpair(cp + 3, b0, b1);
                 accum_vpair(cp + 1, cb0, cb1);
             }
         }
-        const float vd = vdown[vg_t];
+        const float vd = KV_FP16 ? (1.0f / 16384.0f) : vdown[vg_t];
 #pragma unroll
         for (int h = 0; h < G; ++h) acc[h] = fmaf(acc[h], alpha[h], tmp[h] * vd);
         if (ci + 1 < n_chunks) __syncthreads();
@@ -2792,8 +2852,11 @@ bool launch_gfx906(const float* q, const QsaAttnPools& pools, const int32_t* ids
                    const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st, const float* gate_qf = nullptr,
                    uint16_t* gate_o16 = nullptr, int64_t gate_ld = 0) {
     if (!gfx906_pa_enabled()) return false;
-    if (pools.k_q == nullptr || pools.v_q == nullptr || pools.k_scale == nullptr || pools.v_scale == nullptr ||
-        pools.k_q4 != nullptr || pools.v_q4 != nullptr || s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv ||
+    const bool kv_int8 = (pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
+                          pools.k_q4 == nullptr && pools.v_q4 == nullptr);
+    const bool kv_fp16 = (!kv_int8 && pools.k_pool != nullptr && pools.v_pool != nullptr &&
+                          pools.k_q == nullptr && pools.v_q == nullptr && pools.k_q4 == nullptr && pools.v_q4 == nullptr);
+    if ((!kv_int8 && !kv_fp16) || s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv ||
         cap <= 0 || !ids || !steps || !pools.page_table)
         return false;
     static const bool fast = [] { const char* e = std::getenv("STRATA_PA_FAST"); return e != nullptr && e[0] == '1'; }();
@@ -2807,12 +2870,22 @@ bool launch_gfx906(const float* q, const QsaAttnPools& pools, const int32_t* ids
         if (gate_qf != nullptr) {
             const float* qfq = gate_qf + (size_t) q0 * s.n_head * 2 * HD;
             uint16_t* o16q = gate_o16 + (size_t) q0 * gate_ld;
-            if (fast) prompt_attn_gfx906_kernel<false, true><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, nullptr, (int) cap, qfq, o16q, gate_ld);
-            else prompt_attn_gfx906_kernel<true, true><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, nullptr, (int) cap, qfq, o16q, gate_ld);
+            if (kv_fp16) {
+                if (fast) prompt_attn_gfx906_kernel<false, true, true><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, nullptr, (int) cap, qfq, o16q, gate_ld);
+                else prompt_attn_gfx906_kernel<true, true, true><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, nullptr, (int) cap, qfq, o16q, gate_ld);
+            } else {
+                if (fast) prompt_attn_gfx906_kernel<false, true, false><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, nullptr, (int) cap, qfq, o16q, gate_ld);
+                else prompt_attn_gfx906_kernel<true, true, false><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, nullptr, (int) cap, qfq, o16q, gate_ld);
+            }
         } else {
             float* aq = attn + q0 * s.n_head * HD;
-            if (fast) prompt_attn_gfx906_kernel<false, false><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap);
-            else prompt_attn_gfx906_kernel<true, false><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap);
+            if (kv_fp16) {
+                if (fast) prompt_attn_gfx906_kernel<false, false, true><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap);
+                else prompt_attn_gfx906_kernel<true, false, true><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap);
+            } else {
+                if (fast) prompt_attn_gfx906_kernel<false, false, false><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap);
+                else prompt_attn_gfx906_kernel<true, false, false><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap);
+            }
         }
     }
     const cudaError_t e = cudaGetLastError();
