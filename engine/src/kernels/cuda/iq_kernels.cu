@@ -57,6 +57,27 @@ __device__ __forceinline__ int get_int_b2(const void* x, const int& i32) {
     return x32;
 }
 __device__ __forceinline__ int get_int_b4(const void* x, const int& i32) { return ((const int*) x)[i32]; }
+#if defined(STRATA_HIP_GFX906) && defined(__HIP_DEVICE_COMPILE__)
+// S10.13 (gfx906): grp_ptr[g] casts uint64 -> generic pointer (addrspace 0), causing Clang to emit flat_load_*
+// which increments BOTH vmcnt and lgkmcnt. Casting known-HBM2 Q2_0 weight pointers to addrspace(1) lowers to
+// global_load_* with SGPR base + 32-bit VGPR offset, winning at all decode widths T=1..8 on Q2_0 down.
+template<typename T>
+__device__ __forceinline__ const T __attribute__((address_space(1)))* iq_as_global(const void* p) {
+    return reinterpret_cast<const T __attribute__((address_space(1)))*>(reinterpret_cast<uintptr_t>(p));
+}
+template<typename T>
+__device__ __forceinline__ T iq_gld(const T* p) {
+    if constexpr (sizeof(T) == 2 && !std::is_integral_v<T>) {
+        const uint16_t bits = *iq_as_global<uint16_t>(p);
+        return __builtin_bit_cast(T, bits);
+    } else {
+        return *iq_as_global<T>(p);
+    }
+}
+#else
+template<typename T>
+__device__ __forceinline__ T iq_gld(const T* p) { return *p; }
+#endif
 __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     const uint32_t p = __popc(v) & 1;
     const uint32_t s = v ^ p << 7;
@@ -1440,12 +1461,12 @@ template<> struct Split<42> {   // Q2_0
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
         const block_q2_0* bq2_0 = (const block_q2_0*) vbq + kbx;
         W r;
-        r.d2 = bq2_0->d;
+        r.d2 = iq_gld(&bq2_0->d);
 #if defined(STRATA_HIP_GFX906)
         const uint16_t* qs = (const uint16_t*) bq2_0->qs + iqs * 4;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const uint32_t q = (uint32_t) qs[j];
+            const uint32_t q = (uint32_t) iq_gld(qs + j);
             const uint32_t t0 = (q & 0x0Fu) | ((q << 12) & 0x000F0000u);
             const uint32_t s0 = (t0 & 0x00030003u) | ((t0 << 6) & 0x03000300u);
             r.qx[j] = (int) __builtin_amdgcn_perm(0x020100FFu, 0x020100FFu, s0);
@@ -7844,6 +7865,17 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const int em0d = sm75_down_em(em0, cap_groups);
     int dev_d = 0;
     cudaGetDevice(&dev_d);
+#if defined(STRATA_HIP_GFX906)
+    // S10.13 (gfx906): native_down_multi_kernel<20> (32 rows/block, <=51 VGPR) beats native_down_lds_kernel<20>
+    // (64 rows/block, 83 VGPR) on IQ4_NL at every decode token count (MI50 T=1: 39.9 vs 45.8 us, T=2: 46.1 vs 48.5 us,
+    // T=8: 97.2 vs 101.6 us, 100% bitwise identical), while LDS down stays faster for Q2_0 (27.5 vs 56.8 us).
+    static const bool gfx906_down20_multi = [] { const char* v = std::getenv("STRATA_GFX906_DOWN20_MULTI"); return v == nullptr || v[0] != '0'; }();
+    if ((em0d == 7 || em0d == 8) && L.d_type == 20 && gfx906_down20_multi && !g_old_kernels && !g_no_sub16_gu && L.n_ff == 640) {
+        launch_down<20>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        check("native_expert_grouped/down20");
+        return;
+    }
+#endif
     // gfx1151: the LDS down kernel is slower than the CUDA layout for IQ4_NL (86 vs 63 us, 24 groups) and faster for Q2_0 (-18%)
     const bool lds_down_ok = L.n_ff <= 4096 &&
                              (L.d_type == 6 || L.d_type == 8 || L.d_type == 12 || L.d_type == 13 ||

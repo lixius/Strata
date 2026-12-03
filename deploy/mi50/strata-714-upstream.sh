@@ -175,6 +175,7 @@ PREFILL_TIMING="${PREFILL_TIMING:-0}"
 DF2_PROFILE="${DF2_PROFILE:-0}"
 DF2_GEMM4="${DF2_GEMM4:-}"
 EXP_NT8="${EXP_NT8:-}"
+GFX906_DOWN20_MULTI="${GFX906_DOWN20_MULTI:-}"
 LOOKUP_CHAIN="${LOOKUP_CHAIN:-}"
 DETERMINISTIC="${DETERMINISTIC:-0}"
 ROCBLAS_TABLE="${ROCBLAS_TABLE:-/work/Strata/terminal/tools/hip/gfx906-rocblas-5.5.0.cd957402309.txt}"
@@ -397,6 +398,8 @@ if "${DF2_GEMM4}":
   cfg["env"]["STRATA_DF2_GEMM4"] = "${DF2_GEMM4}"
 if "${EXP_NT8}":
   cfg["env"]["STRATA_EXP_NT8"] = "${EXP_NT8}"
+if "${GFX906_DOWN20_MULTI}":
+  cfg["env"]["STRATA_GFX906_DOWN20_MULTI"] = "${GFX906_DOWN20_MULTI}"
 if "${LOOKUP_CHAIN}":
   cfg["args"].extend(["--lookup-chain", "${LOOKUP_CHAIN}"])
 if "${DETERMINISTIC}" == "1":
