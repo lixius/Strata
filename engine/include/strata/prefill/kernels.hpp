@@ -26,9 +26,13 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
 /// F-2: gr_write, then gr_norm_rs of the next half (its norm weights) over the rows just written - the same bits as
 /// the two calls, without reading R back.
 /// S23 (opt-in STRATA_HC_UPMIX=1): the up projection (lo16 x w_up^T, BF16, FP32 accumulate) with gr_mix_r as its
-/// epilogue - `gated` is never written.  gfx11 and CUDA sm_80+; false (nothing launched) elsewhere.
+/// epilogue - `gated` is never written.  gfx906, gfx11 and CUDA sm_80+; false (nothing launched) elsewhere.
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
               float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream);
+/// Stage 11.6 (gfx906): fused hyper-connection down (10240->320) + SiLU -> lo16 AND inject (10240->4) -> inj
+/// in a single L2-shared pass over xn16 using v_dot2_f32_f16; false (nothing launched) elsewhere.
+bool gr_down_silu_inj(const uint16_t* xn16, const uint16_t* w_down, const uint16_t* w_inj,
+                      uint16_t* lo16, float* inj, int64_t T, void* stream);
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr,
                       int64_t ldx = 0, bool f16img = false);

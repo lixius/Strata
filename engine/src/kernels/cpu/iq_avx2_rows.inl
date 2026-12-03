@@ -81,14 +81,53 @@ void gu_ggml_one(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const
 template <int TY, int NT, bool EX = false> STRATA_ROWS_FN
 inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
     const int pf = prefetch_distance();
-    __m256 accf[NT];
-    for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
+    // Stage 11.5 (Broadwell 16-YMM): for NT >= 2, holding both accf[NT] and acci[NT][A] in YMM registers alongside
+    // decode constants overflows 16 YMMs (causing 35-92 YMM stack spills/block on IQ3_S!).
+    // Keeping accf in aligned L1 stack (updated once per 256-value block) + 2-stage block decode for NT >= 6
+    // eliminates spills while preserving 100% bitwise identical integer & FP32 arithmetic!
+    if constexpr (NT >= 6) {
+        alignas(32) float accf_m[NT][8];
+        for (int t = 0; t < NT; ++t) _mm256_store_ps(accf_m[t], _mm256_setzero_ps());
+        for (int i = 0; i < nblocks; ++i) {
+            const uint8_t* blk = row + (size_t) i * Fmt32<TY>::bytes;
+            rows_ahead(blk, pf);
+            alignas(32) __m256i dg[8], dsgn[8], dsc[8];
+            for (int j = 0; j < 4; ++j) {
+                Fmt32<TY>::decode(blk, j, 0, dg[2 * j], dsgn[2 * j], dsc[2 * j]);
+                Fmt32<TY>::decode(blk, j, 1, dg[2 * j + 1], dsgn[2 * j + 1], dsc[2 * j + 1]);
+            }
+            const float dx = EX ? h2f(u16(blk)) : h2f(u16(blk)) * Fmt32<TY>::K;
+            for (int t = 0; t < NT; ++t) {
+                __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
+                const int8_t* qs = y[t][i].qs;
+                for (int k = 0; k < 8; k += 2) {
+                    const __m256i y0 = _mm256_loadu_si256((const __m256i*) (qs + 32 * k));
+                    a0 = madd_add(a0, _mm256_maddubs_epi16(dg[k], _mm256_sign_epi8(y0, dsgn[k])), dsc[k]);
+                    const __m256i y1 = _mm256_loadu_si256((const __m256i*) (qs + 32 * k + 32));
+                    a1 = madd_add(a1, _mm256_maddubs_epi16(dg[k + 1], _mm256_sign_epi8(y1, dsgn[k + 1])), dsc[k + 1]);
+                }
+                const __m256 af = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d),
+                                                  _mm256_cvtepi32_ps(_mm256_add_epi32(a0, a1)),
+                                                  _mm256_load_ps(accf_m[t]));
+                _mm256_store_ps(accf_m[t], af);
+            }
+        }
+        for (int t = 0; t < NT; ++t) {
+            const __m256 af = _mm256_load_ps(accf_m[t]);
+            res[t] = EX ? Fmt32<TY>::K * ggml_hsum8(af) : hsum8(af);
+        }
+        return;
+    }
+    alignas(32) float accf_m[NT][8];
+    __m256 accf_r[NT == 1 ? 1 : 1];
+    if constexpr (NT == 1) accf_r[0] = _mm256_setzero_ps();
+    else for (int t = 0; t < NT; ++t) _mm256_store_ps(accf_m[t], _mm256_setzero_ps());
     for (int i = 0; i < nblocks; ++i) {
         const uint8_t* blk = row + (size_t) i * Fmt32<TY>::bytes;
         rows_ahead(blk, pf);
-        // EX: independent integer accumulators a token (A of them) cut the dependent madd+add chain from eight steps to 8/A -
-        // few tokens have too little else in flight to hide it (integer sums, the same bits)
-        constexpr int A = EX ? (NT == 1 ? 4 : NT == 2 ? 2 : 1) : (NT <= 2 ? 2 : 1);
+        // EX: independent integer accumulators a token (A of them) cut the dependent madd+add chain from eight steps to 8/A.
+        // For non-EX NT=2..5, A=1 keeps acci[NT] inside 16 YMMs with zero spills on Broadwell!
+        constexpr int A = EX ? (NT == 1 ? 4 : NT == 2 ? 2 : 1) : (NT == 1 ? 2 : 1);
         __m256i acci[NT][A];
         for (int t = 0; t < NT; ++t)
             for (int a = 0; a < A; ++a) acci[t][a] = _mm256_setzero_si256();
@@ -106,14 +145,26 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
         }
         for (int t = 0; t < NT; ++t)
             for (int a = 1; a < A; ++a) acci[t][0] = _mm256_add_epi32(acci[t][0], acci[t][a]);
-        // EX (the DeepSeek CPU lane's rows): ggml's float order, so a token's dot is the same bits as ggml-cpu's whatever
-        // number of tokens share the pass - block scale f16(d) * y.d, the format's constant K after the sum, ggml's hsum.
-        // Without EX the order of the main engine's rows (unchanged).
         const float dx = EX ? h2f(u16(blk)) : h2f(u16(blk)) * Fmt32<TY>::K;
-        for (int t = 0; t < NT; ++t)
-            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(acci[t][0]), accf[t]);
+        if constexpr (NT == 1) {
+            accf_r[0] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[0][i].d), _mm256_cvtepi32_ps(acci[0][0]), accf_r[0]);
+        } else {
+#if defined(__GNUC__) || defined(__clang__)
+            asm volatile("" : "+m"(accf_m));   // keep accf_m in L1 stack across j=0..3 so SROA cannot re-introduce YMM spills at NT=3..5
+#endif
+            for (int t = 0; t < NT; ++t) {
+                const __m256 af = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d),
+                                                  _mm256_cvtepi32_ps(acci[t][0]),
+                                                  _mm256_load_ps(accf_m[t]));
+                _mm256_store_ps(accf_m[t], af);
+            }
+        }
     }
-    for (int t = 0; t < NT; ++t) res[t] = EX ? Fmt32<TY>::K * ggml_hsum8(accf[t]) : hsum8(accf[t]);
+    if constexpr (NT == 1) res[0] = EX ? Fmt32<TY>::K * ggml_hsum8(accf_r[0]) : hsum8(accf_r[0]);
+    else for (int t = 0; t < NT; ++t) {
+        const __m256 af = _mm256_load_ps(accf_m[t]);
+        res[t] = EX ? Fmt32<TY>::K * ggml_hsum8(af) : hsum8(af);
+    }
 }
 
 // ---- IQ2_XS (17) with ggml's vectorized sign decode (arch/x86/quants.c, ggml_vec_dot_iq2_xs_q8_K):

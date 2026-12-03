@@ -198,8 +198,8 @@ float median(std::vector<float> v) {
     return v[v.size() / 2];
 }
 
-void bench(strata::prefill::Gemm& gm, cudaStream_t st, float* gated, int64_t T) {
-    Inputs in(T, 7);
+void bench(strata::prefill::Gemm& gm, cudaStream_t st, float* gated, int64_t T, bool f16 = false) {
+    Inputs in(T, 7, f16);
     Outputs o(T);
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0);
@@ -243,6 +243,128 @@ void bench(strata::prefill::Gemm& gm, cudaStream_t st, float* gated, int64_t T) 
     cudaEventDestroy(e1);
 }
 
+#if defined(__HIPCC__)
+int check_down_silu_inj(strata::prefill::Gemm& gm, cudaStream_t st, int64_t T, uint32_t seed) {
+    gm.set_f16_io(true);
+    strata::prefill::set_act_f16(true);
+    struct Reset {
+        strata::prefill::Gemm& g;
+        ~Reset() { g.set_f16_io(false); strata::prefill::set_act_f16(false); }
+    } reset{gm};
+    std::mt19937 g(seed);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<uint16_t> xn16((size_t) T * D), wd((size_t) LR * D), wi((size_t) HC * D);
+    for (auto& x : xn16) x = to_f16(nd(g) * 0.5f);
+    for (auto& x : wd) x = to_bf16(nd(g) * 0.05f);
+    for (auto& x : wi) x = to_bf16(nd(g) * 0.05f);
+    uint16_t *d_x = dalloc<uint16_t>(xn16.size()), *d_wd = dalloc<uint16_t>(wd.size()), *d_wi = dalloc<uint16_t>(wi.size());
+    uint16_t *d_lo16_ref = dalloc<uint16_t>((size_t) T * LR), *d_lo16_got = dalloc<uint16_t>((size_t) T * LR);
+    float *d_lo = dalloc<float>((size_t) T * LR), *d_inj_ref = dalloc<float>((size_t) T * HC), *d_inj_got = dalloc<float>((size_t) T * HC);
+    cudaMemcpy(d_x, xn16.data(), xn16.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_wd, wd.data(), wd.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_wi, wi.data(), wi.size() * 2, cudaMemcpyHostToDevice);
+    gm.bf16(d_x, d_wd, d_lo, T, LR, D);
+    strata::prefill::gr_silu(d_lo, d_lo16_ref, T, st);
+    gm.bf16(d_x, d_wi, d_inj_ref, T, HC, D);
+    if (!strata::prefill::gr_down_silu_inj(d_x, d_wd, d_wi, d_lo16_got, d_inj_got, T, st)) {
+        std::printf("FAIL down+inj T=%lld: refused\n", (long long) T);
+        return 1;
+    }
+    cudaStreamSynchronize(st);
+    std::vector<uint16_t> lref((size_t) T * LR), lgot((size_t) T * LR);
+    std::vector<float> iref((size_t) T * HC), igot((size_t) T * HC);
+    cudaMemcpy(lref.data(), d_lo16_ref, lref.size() * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(lgot.data(), d_lo16_got, lgot.size() * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(iref.data(), d_inj_ref, iref.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(igot.data(), d_inj_got, igot.size() * 4, cudaMemcpyDeviceToHost);
+    double lmd = 0, lmv = 0, imd = 0, imv = 0;
+    for (size_t i = 0; i < lref.size(); ++i) {
+        const float a = from_f16(lref[i]), b = from_f16(lgot[i]);
+        lmd = std::max(lmd, (double) std::fabs(a - b));
+        lmv = std::max(lmv, (double) std::fabs(a));
+    }
+    for (size_t i = 0; i < iref.size(); ++i) {
+        imd = std::max(imd, (double) std::fabs(iref[i] - igot[i]));
+        imv = std::max(imv, (double) std::fabs(iref[i]));
+    }
+    // Check vs FP64 on sampled rows
+    double el_ref = 0, el_got = 0, el_v = 0, ei_ref = 0, ei_got = 0, ei_v = 0;
+    const int ns = (int) std::min<int64_t>(T, 8);
+    for (int t = 0; t < ns; ++t) {
+        for (int n = 0; n < LR; n += 19) {
+            double acc = 0.0;
+            for (int k = 0; k < D; ++k) acc += (double) from_f16(xn16[(size_t) t * D + k]) * (double) from_bf16(wd[(size_t) n * D + k]);
+            const double x = acc / (double) HC;
+            const double ex = x / (1.0 + std::exp(-x));
+            el_ref = std::max(el_ref, std::fabs(from_f16(lref[(size_t) t * LR + n]) - ex));
+            el_got = std::max(el_got, std::fabs(from_f16(lgot[(size_t) t * LR + n]) - ex));
+            el_v = std::max(el_v, std::fabs(ex));
+        }
+        for (int c = 0; c < HC; ++c) {
+            double acc = 0.0;
+            for (int k = 0; k < D; ++k) acc += (double) from_f16(xn16[(size_t) t * D + k]) * (double) from_bf16(wi[(size_t) c * D + k]);
+            ei_ref = std::max(ei_ref, std::fabs(iref[(size_t) t * HC + c] - acc));
+            ei_got = std::max(ei_got, std::fabs(igot[(size_t) t * HC + c] - acc));
+            ei_v = std::max(ei_v, std::fabs(acc));
+        }
+    }
+    const double lrel = lmd / std::max(lmv, 1e-30), irel = imd / std::max(imv, 1e-30);
+    const bool bad = lrel > 2e-3 || irel > 2e-3 || el_got > 2.0 * el_ref + 1e-3 * el_v || ei_got > 2.0 * ei_ref + 1e-4 * ei_v;
+    std::printf("%s down+inj T=%-6lld lo16 rel %.2e (FP64 ref %.2e fused %.2e) | inj rel %.2e (FP64 ref %.2e fused %.2e)\n",
+                bad ? "FAIL" : "ok  ", (long long) T, lrel, el_ref / std::max(el_v, 1e-30), el_got / std::max(el_v, 1e-30),
+                irel, ei_ref / std::max(ei_v, 1e-30), ei_got / std::max(ei_v, 1e-30));
+    cudaFree(d_x); cudaFree(d_wd); cudaFree(d_wi); cudaFree(d_lo16_ref); cudaFree(d_lo16_got);
+    cudaFree(d_lo); cudaFree(d_inj_ref); cudaFree(d_inj_got);
+    return bad ? 1 : 0;
+}
+
+void bench_down_silu_inj(strata::prefill::Gemm& gm, cudaStream_t st, int64_t T) {
+    gm.set_f16_io(true);
+    strata::prefill::set_act_f16(true);
+    struct Reset {
+        strata::prefill::Gemm& g;
+        ~Reset() { g.set_f16_io(false); strata::prefill::set_act_f16(false); }
+    } reset{gm};
+    uint16_t *d_x = dalloc<uint16_t>((size_t) T * D), *d_wd = dalloc<uint16_t>((size_t) LR * D), *d_wi = dalloc<uint16_t>((size_t) HC * D);
+    uint16_t *d_lo16 = dalloc<uint16_t>((size_t) T * LR);
+    float *d_lo = dalloc<float>((size_t) T * LR), *d_inj = dalloc<float>((size_t) T * HC);
+    cudaMemset(d_x, 0x38, (size_t) T * D * 2);
+    cudaMemset(d_wd, 0x3c, (size_t) LR * D * 2);
+    cudaMemset(d_wi, 0x3c, (size_t) HC * D * 2);
+    cudaEvent_t e0, e1, em;
+    cudaEventCreate(&e0); cudaEventCreate(&e1); cudaEventCreate(&em);
+    std::vector<float> tp, td, ti, tf;
+    for (int i = 0; i < 23; ++i) {
+        const bool fused_first = i & 1;
+        for (int k = 0; k < 2; ++k) {
+            if ((k == 0) == fused_first) {
+                cudaEventRecord(e0, st);
+                strata::prefill::gr_down_silu_inj(d_x, d_wd, d_wi, d_lo16, d_inj, T, st);
+                cudaEventRecord(e1, st);
+                cudaEventSynchronize(e1);
+                float ms; cudaEventElapsedTime(&ms, e0, e1);
+                if (i >= 3) tf.push_back(ms);
+            } else {
+                cudaEventRecord(e0, st);
+                gm.bf16(d_x, d_wd, d_lo, T, LR, D);
+                strata::prefill::gr_silu(d_lo, d_lo16, T, st);
+                cudaEventRecord(em, st);
+                gm.bf16(d_x, d_wi, d_inj, T, HC, D);
+                cudaEventRecord(e1, st);
+                cudaEventSynchronize(e1);
+                float ms, msd; cudaEventElapsedTime(&ms, e0, e1); cudaEventElapsedTime(&msd, e0, em);
+                if (i >= 3) { tp.push_back(ms); td.push_back(msd); ti.push_back(ms - msd); }
+            }
+        }
+    }
+    const float p = median(tp), f = median(tf);
+    std::printf("  down+inj T=%-6lld default %.3f ms (down+silu %.3f + inj %.3f) | fused %.3f ms: %.2fx (%.1f TFLOPS)\n",
+                (long long) T, p, median(td), median(ti), f, p / f, 2.0 * T * D * (LR + HC) / f / 1e9);
+    cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(em);
+    cudaFree(d_x); cudaFree(d_wd); cudaFree(d_wi); cudaFree(d_lo16); cudaFree(d_lo); cudaFree(d_inj);
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -253,9 +375,11 @@ int main(int argc, char** argv) {
             return 77;
         }
 #if defined(__HIPCC__)
-        cudaDeviceProp prop;   // HIP: the gfx11 matrix-core kernel (gr_upmix refuses every other architecture)
-        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || !strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName)) {
-            std::printf("gr_upmix_parity: not a gfx11 device, skipped\n");
+        cudaDeviceProp prop;   // HIP: gfx11 WMMA or gfx906 v_dot2_f32_f16
+        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess ||
+            (!strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName) &&
+             !strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx906"))) {
+            std::printf("gr_upmix_parity: not a gfx906/gfx11 device, skipped\n");
             return 77;
         }
 #else
@@ -280,10 +404,35 @@ int main(int argc, char** argv) {
 #if defined(__HIPCC__)
     // the FP16 prompt path (STRATA_HIP_PROMPT_F16=1): the up-mix reads FP16 images (it read them as BF16 before; the FP64 column is the arbiter)
     for (const int64_t T : {33, 128, 600, 2048, 4099, 8192}) { if (T <= Tmax) fails += check(gm, st, gated, T, seed++, true); }
+    {
+        cudaDeviceProp prop;
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+            strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx906")) {
+            for (const int64_t T : {1, 33, 127, 128, 129, 512, 2048, 4099}) {
+                if (T <= Tmax) fails += check_down_silu_inj(gm, st, T, seed++);
+            }
+        }
+    }
 #endif
     if (do_bench) {
-        std::printf("--bench: the hyper-connection read's up projection + mix (medians of 20 alternating runs)\n");
-        for (const int64_t T : {2048, 8192, 32768}) { if (T <= Tmax) bench(gm, st, gated, T); }
+        std::printf("--bench: the hyper-connection read's up projection + mix (FP16 io, medians of 20 alternating runs)\n");
+#if defined(__HIPCC__)
+        gm.set_f16_io(true);
+        strata::prefill::set_act_f16(true);
+#endif
+        for (const int64_t T : {512, 1024, 2048, 4096, 8192, 16384}) { if (T <= Tmax) bench(gm, st, gated, T, true); }
+#if defined(__HIPCC__)
+        gm.set_f16_io(false);
+        strata::prefill::set_act_f16(false);
+        cudaDeviceProp prop;
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+            strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx906")) {
+            std::printf("--bench: fused HC down + SiLU + inject (FP16 io, medians of 20 alternating runs)\n");
+            for (const int64_t T : {256, 512, 1024, 2048, 4096, 8192, 16384}) { if (T <= Tmax) bench_down_silu_inj(gm, st, T); }
+        }
+#endif
     }
     cudaFree(gated);
     std::printf("gr_upmix_parity: %d failures\n", fails);

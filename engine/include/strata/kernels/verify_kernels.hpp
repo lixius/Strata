@@ -74,6 +74,12 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
 bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
                        const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
                        int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream);
+/// Track-2 opt-in (STRATA_GDN_STATE_FP16=1, default OFF): per-(head, col) dynamically scaled FP16 GDN state stored
+/// in-place in the first half of the existing 3.00 MiB/layer gdn_state buffer (+0 B per-session VRAM, halves decode
+/// verify/commit state traffic 324 -> 164 MiB/step). Pack after prefill recurrence, unpack before incremental prefill.
+bool gdn_state_fp16_enabled();
+void gdn_state_pack_fp16(float* state, int h_v, void* stream);
+void gdn_state_unpack_fp16(float* state, int h_v, void* stream);
 /// (xq_out, S26 STRATA_QFUSE: also write the q8_1 image of output rows [t_out_begin, n_tok) there - the bytes
 /// native_quantize_q8_1(y + t_out_begin * value_dim, xq_out, value_dim, n_tok - t_out_begin) would write.)
 /// Spin until *flag >= value (a mapped host flag).  The value is fixed at capture, so several rings can be

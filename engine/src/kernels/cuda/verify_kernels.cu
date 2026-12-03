@@ -215,6 +215,39 @@ __global__ void __launch_bounds__(S) gdn_conv_ab_kernel(int conv_blocks, float* 
     }
 }
 
+#if defined(STRATA_HIP_GFX906)
+// Stage 11.4 (gfx906): Load/store 32 state rows via addrspace(1) wave-uniform SGPR base `head_base` + single
+// 32-bit VGPR byte offset (`global_load_dword v_dst, v_off32, s[base:base+1]`), eliminating 32x 64-bit VGPR
+// pointer pairs and breaking GVN load->store pointer caching for 0-spill high occupancy!
+template <bool LDG, int NROWS = RPG>
+__device__ __forceinline__ void gdn_load_state_gfx906(const float* __restrict__ state, int head, int rg, int col, int h_v, float (&s)[NROWS]) {
+    typedef const float __attribute__((address_space(1)))* gdn_gptr_c;
+    const gdn_gptr_c hbase = (gdn_gptr_c)(state + (size_t) head * S);
+    const uint32_t step = (uint32_t) h_v * (uint32_t) S;
+    uint32_t idx = (uint32_t) (rg * NROWS) * step + (uint32_t) col;
+#pragma unroll
+    for (int r = 0; r < NROWS; ++r) {
+        s[r] = hbase[idx];
+        idx += step;
+        if ((r & 3) == 3) asm volatile("" : "+v"(idx));
+    }
+}
+template <int NROWS = RPG>
+__device__ __forceinline__ void gdn_store_state_gfx906(float* __restrict__ state, int head, int rg, int col, int h_v, const float (&s)[NROWS]) {
+    typedef float __attribute__((address_space(1)))* gdn_gptr_w;
+    const gdn_gptr_w hbase = (gdn_gptr_w)(state + (size_t) head * S);
+    const uint32_t step = (uint32_t) h_v * (uint32_t) S;
+    uint32_t idx = (uint32_t) (rg * NROWS) * step + (uint32_t) col;
+    asm volatile("" : "+v"(idx));
+#pragma unroll
+    for (int r = 0; r < NROWS; ++r) {
+        hbase[idx] = s[r];
+        idx += step;
+        if ((r & 3) == 3) asm volatile("" : "+v"(idx));
+    }
+}
+#endif
+
 // State-only commit kernel: each head's 128 independent state columns are split across 4 blocks of 32 columns
 // (48 * 4 = 192 blocks of 128 threads across all SMs, vs 48 blocks of 512 threads), with no sq/o/norm/z/y work.
 // DBG (STRATA_DBG_GDN=1, #937): a window count the launch never allowed (n_keep is read from device memory; n_max is the
@@ -224,7 +257,11 @@ __device__ __forceinline__ void gdn_step_commit_body(float* __restrict__ state, 
                                                      int h_k, int h_v, int n);
 
 template <bool DBG>
+#if defined(STRATA_HIP_GFX906)
+__global__ void __launch_bounds__(32 * RG, 2) gdn_step_commit_kernel(float* __restrict__ state,
+#else
 __global__ void __launch_bounds__(32 * RG) gdn_step_commit_kernel(float* __restrict__ state,
+#endif
                                                                   const float* __restrict__ hbuf, int C,
                                                                   const float* __restrict__ gate,
                                                                   const float* __restrict__ beta,
@@ -242,7 +279,11 @@ __global__ void __launch_bounds__(32 * RG) gdn_step_commit_kernel(float* __restr
 
 // engine-latency: gdn_step_commit_kernel for every GDN layer of the commit in one launch (blockIdx.z = the layer); each
 // layer's blocks run gdn_step_commit_body on that layer's state and rows, exactly as its own launch did
+#if defined(STRATA_HIP_GFX906)
+__global__ void __launch_bounds__(32 * RG, 2) gdn_step_commit_layers_kernel(float* __restrict__ state, long long state_stride,
+#else
 __global__ void __launch_bounds__(32 * RG) gdn_step_commit_layers_kernel(float* __restrict__ state, long long state_stride,
+#endif
                                                                          const float* __restrict__ hbuf, long long h_stride,
                                                                          int C, const float* __restrict__ gate,
                                                                          const float* __restrict__ beta, long long gb_stride,
@@ -277,6 +318,44 @@ __global__ void gdn_conv_commit_layers_kernel(float* __restrict__ hist0, long lo
 __device__ __forceinline__ void gdn_step_commit_body(float* __restrict__ state, const float* __restrict__ hbuf, int C,
                                                      const float* __restrict__ gate, const float* __restrict__ beta,
                                                      int h_k, int h_v, int n) {
+#if defined(STRATA_HIP_GFX906)
+    // Stage 11.4: double-buffered sk[2][S] + red[2][RG][32] cuts 3 barriers -> 1 barrier/token,
+    // and gdn_load/store_state_gfx906 drops VGPRs from 138 (1w) -> <=64 (4w-5w/SIMD), bit-exact.
+    __shared__ float sk[2][S];
+    __shared__ float red[2][RG][32];
+    const int head = blockIdx.x;
+    const int col_local = threadIdx.x;
+    const int col = blockIdx.y * 32 + col_local;
+    const int rg = threadIdx.y;
+    const int tid = rg * 32 + col_local;    // 0 .. 127
+    const int qh = head % h_k;
+    const int qk = S * h_k;
+    sk[0][tid] = hbuf[qk + qh * S + tid];
+    float s[RPG];
+    gdn_load_state_gfx906<false>(state, head, rg, col, h_v, s);
+    __syncthreads();
+    for (int t = 0; t < n; ++t) {
+        const int cur = t & 1, nxt = (t + 1) & 1;
+        const float* ht = hbuf + (size_t) t * C;
+        const float g = __expf(gate[(size_t) t * h_v + head]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            kv = fmaf(s[r], sk[cur][rg * RPG + r], kv);
+            if ((r & 3) == 3) asm volatile("" : "+v"(kv));
+        }
+        red[cur][rg][col_local] = kv;
+        if (t + 1 < n) sk[nxt][tid] = (ht + C)[qk + qh * S + tid];
+        __syncthreads();
+        const float kv_col = red[cur][0][col_local] + red[cur][1][col_local] + red[cur][2][col_local] + red[cur][3][col_local];
+        const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
+        int rg_u = rg;
+        asm volatile("" : "+v"(rg_u));   // prevent LLVM from caching all 32 sk[] floats across __syncthreads() (0 spill!)
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) s[r] = fmaf(g, s[r], sk[cur][rg_u * RPG + r] * delta);
+    }
+    gdn_store_state_gfx906(state, head, rg, col, h_v, s);
+#else
     __shared__ float sk[S];
     __shared__ float red[RG][32];
     const int head = blockIdx.x;
@@ -309,6 +388,7 @@ __device__ __forceinline__ void gdn_step_commit_body(float* __restrict__ state, 
     }
 #pragma unroll
     for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+#endif
 }
 
 // S26 (STRATA_QFUSE=1): the q8_1 image of a 32-column block, written by the warp that holds those columns with
@@ -332,7 +412,11 @@ __device__ __forceinline__ void gdn_q8_1_store(GdnQ81* __restrict__ xq, size_t i
 }
 
 template <bool ALL_OUT, bool Q>
+#if defined(STRATA_HIP_GFX906)
+__global__ void __launch_bounds__(S * RG, 2) gdn_step_norm_multi_kernel(float* __restrict__ state,
+#else
 __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __restrict__ state,
+#endif
                                                                      const float* __restrict__ hbuf, int C,
                                                                      const float* __restrict__ gate,
                                                                      const float* __restrict__ beta,
@@ -369,10 +453,14 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
     }
     const float gam = (rg == 0) ? gamma[col] : 0.0f;
     float s[RPG];
+#if defined(STRATA_HIP_GFX906)
+    gdn_load_state_gfx906<ALL_OUT>(state, head, rg, col, h_v, s);
+#else
     float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
     const size_t row_stride = (size_t) h_v * S;
 #pragma unroll
     for (int r = 0; r < RPG; ++r) s[r] = ALL_OUT ? __ldg(&base[r * row_stride]) : base[r * row_stride];
+#endif
     __syncthreads();
     for (int t = 0; t < n; ++t) {
         const int cur = t & 1, nxt = (t + 1) & 1;
@@ -425,10 +513,304 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
         }
     }
     if (!ALL_OUT && n_keep != nullptr && n > 0) {
+#if defined(STRATA_HIP_GFX906)
+        gdn_store_state_gfx906(state, head, rg, col, h_v, s);
+#else
 #pragma unroll
         for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+#endif
     }
 }
+
+#if defined(STRATA_HIP_GFX906)
+// Stage 11.4 Track-1 (gfx906): Zero-ds_bpermute Wave32-in-Wave64 DPP helpers + fused 1024T (RG=8, RPG=16) GDN verify & commit.
+template <int Ctrl>
+__device__ __forceinline__ float gdn_dpp_f32(float v) {
+    return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), Ctrl, 0xf, 0xf, false));
+}
+__device__ __forceinline__ float gdn_readlane_f32(float v, int lane) {
+    return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v), lane));
+}
+__device__ __forceinline__ float gdn_wave32_sum_dpp(float v) {
+    v += gdn_dpp_f32<0xb1>(v);
+    v += gdn_dpp_f32<0x4e>(v);
+    v += gdn_dpp_f32<0x124>(v);
+    v += gdn_dpp_f32<0x128>(v);
+    const float r0 = gdn_readlane_f32(v, 0);
+    const float r1 = gdn_readlane_f32(v, 16);
+    const float r2 = gdn_readlane_f32(v, 32);
+    const float r3 = gdn_readlane_f32(v, 48);
+    return ((int(threadIdx.x) & 63) < 32) ? (r0 + r1) : (r2 + r3);
+}
+__device__ __forceinline__ float gdn_wave32_max_dpp(float v) {
+    v = fmaxf(v, gdn_dpp_f32<0xb1>(v));
+    v = fmaxf(v, gdn_dpp_f32<0x4e>(v));
+    v = fmaxf(v, gdn_dpp_f32<0x124>(v));
+    v = fmaxf(v, gdn_dpp_f32<0x128>(v));
+    const float r0 = gdn_readlane_f32(v, 0);
+    const float r1 = gdn_readlane_f32(v, 16);
+    const float r2 = gdn_readlane_f32(v, 32);
+    const float r3 = gdn_readlane_f32(v, 48);
+    return ((int(threadIdx.x) & 63) < 32) ? fmaxf(r0, r1) : fmaxf(r2, r3);
+}
+__device__ __forceinline__ void gdn_q8_1_store_dpp(GdnQ81* __restrict__ xq, size_t idx, float xi) {
+    const float amax = gdn_wave32_max_dpp(fabsf(xi));
+    const float sum  = gdn_wave32_sum_dpp(xi);
+    const float d = q8_1_finite(q81_div(amax, 127.0f));
+    const int8_t q = q8_1_quant(xi, d, amax);
+    xq[idx / 32].qs[idx % 32] = q;
+    if ((idx & 31) == 0) xq[idx / 32].ds = q8_1_ds(d, sum);
+}
+
+// Stage 11.4 Track-1 (gfx906): Wave-uniform RG=8 (dim3(128,8), 1024T = 16 Wave64s/CTA = 4w/SIMD on active CUs, 0 spill):
+// - Halves inner-loop state depth RPG=32 -> RPG8=16 (2x shorter FMA dependency chain per token!)
+// - Preserves 100% 256-byte coalesced state reads & 100% wave-uniform LDS broadcast on sk[]/sq[] (0 bank conflicts!)
+// - Deferred norm + SiLU(z) + Q8_1 epilogue via oc_s[T][128] in LDS (0 spill, cuts barriers/tok 3 -> 2, removes z/expf/Q8_1 from inner loop!)
+// - Zero ds_bpermute (pure Wave32-in-Wave64 DPP + readlane)
+constexpr int RG8 = 8;
+constexpr int RPG8 = S / RG8;   // 16
+
+// Track-2 opt-in (STRATA_GDN_STATE_FP16=1, default OFF): per-(head, col) dynamically scaled FP16 GDN state helpers.
+// Layout inside float* state (S * h_v * S floats):
+//   [0 .. S*h_v*S/2) floats: uint16_t S_h[S][h_v][S] (exact [r][head][col] coalesced layout, half bytes)
+//   [S*h_v*S/2 .. S*h_v*S/2 + h_v*S) floats: float scale[h_v][S] (per-(head, col) amax / 65000.0f)
+using gdn_gptr16_c = const uint16_t __attribute__((address_space(1)))*;
+using gdn_gptr16   = uint16_t __attribute__((address_space(1)))*;
+
+template <bool READONLY = true, int NROWS = RPG8>
+__device__ __forceinline__ void gdn_load_state_fp16_gfx906(const float* __restrict__ state, int head, int rg, int col,
+                                                           int h_v, float (&s)[NROWS]) {
+    const float sc = state[((size_t) S * h_v * S) / 2 + (size_t) head * S + col];
+    const gdn_gptr16_c hbase = (gdn_gptr16_c) (reinterpret_cast<const uint16_t*>(state) + (size_t) head * S);
+    const uint32_t step = (uint32_t) (h_v * S);
+    uint32_t idx = (uint32_t) (rg * NROWS) * step + (uint32_t) col;
+    asm volatile("" : "+v"(idx));
+#pragma unroll
+    for (int r = 0; r < NROWS; ++r) {
+        const uint16_t hv = hbase[idx];
+        s[r] = __half2float(__ushort_as_half(hv)) * sc;
+        idx += step;
+        if ((r & 3) == 3) asm volatile("" : "+v"(idx));
+    }
+}
+
+template <int NROWS = RPG8, int RCOLS = S>
+__device__ __forceinline__ void gdn_store_state_fp16_gfx906(float* __restrict__ state, int head, int rg, int col,
+                                                            int col_local, int h_v, const float (&s)[NROWS],
+                                                            float (&red_max)[RG8][RCOLS]) {
+    float am = 0.0f;
+#pragma unroll
+    for (int r = 0; r < NROWS; ++r) am = fmaxf(am, fabsf(s[r]));
+    __syncthreads();
+    red_max[rg][col_local] = am;
+    __syncthreads();
+    const float amax = fmaxf(fmaxf(fmaxf(red_max[0][col_local], red_max[1][col_local]),
+                                   fmaxf(red_max[2][col_local], red_max[3][col_local])),
+                             fmaxf(fmaxf(red_max[4][col_local], red_max[5][col_local]),
+                                   fmaxf(red_max[6][col_local], red_max[7][col_local])));
+    const float inv_sc = amax > 1e-30f ? (65000.0f * __frcp_rn(amax)) : 0.0f;
+    float* st_out = state;
+    asm volatile("" : "+s"(st_out));
+    if (rg == 0) st_out[((size_t) S * h_v * S) / 2 + (size_t) head * S + col] = amax > 1e-30f ? (amax * (1.0f / 65000.0f)) : 0.0f;
+    const gdn_gptr16 hbase = (gdn_gptr16) (reinterpret_cast<uint16_t*>(st_out) + (size_t) head * S);
+    const uint32_t step = (uint32_t) (h_v * S);
+    uint32_t idx = (uint32_t) (rg * NROWS) * step + (uint32_t) col;
+    asm volatile("" : "+v"(idx));
+#pragma unroll
+    for (int r = 0; r < NROWS; ++r) {
+        hbase[idx] = __half_as_ushort(__float2half_rn(s[r] * inv_sc));
+        idx += step;
+        if ((r & 3) == 3) asm volatile("" : "+v"(idx));
+    }
+}
+
+__global__ void __launch_bounds__(128) gdn_state_pack_fp16_kernel(const float* __restrict__ src_f32,
+                                                                  float* __restrict__ dst_packed, int h_v) {
+    const int head = blockIdx.x;
+    const int col = threadIdx.x;
+    const size_t stride = (size_t) h_v * S;
+    const size_t base = (size_t) head * S + col;
+    float amax = 0.0f;
+    for (int r = 0; r < S; ++r) amax = fmaxf(amax, fabsf(src_f32[r * stride + base]));
+    const float sc = amax > 1e-30f ? (amax * (1.0f / 65000.0f)) : 0.0f;
+    const float inv = amax > 1e-30f ? (65000.0f / amax) : 0.0f;
+    dst_packed[((size_t) S * h_v * S) / 2 + base] = sc;
+    uint16_t* dst_h = reinterpret_cast<uint16_t*>(dst_packed);
+    for (int r = 0; r < S; ++r) dst_h[r * stride + base] = __half_as_ushort(__float2half_rn(src_f32[r * stride + base] * inv));
+}
+
+__global__ void __launch_bounds__(128) gdn_state_unpack_fp16_kernel(const float* __restrict__ src_packed,
+                                                                    float* __restrict__ dst_f32, int h_v) {
+    const int head = blockIdx.x;
+    const int col = threadIdx.x;
+    const size_t stride = (size_t) h_v * S;
+    const size_t base = (size_t) head * S + col;
+    const float sc = src_packed[((size_t) S * h_v * S) / 2 + base];
+    const uint16_t* src_h = reinterpret_cast<const uint16_t*>(src_packed);
+    for (int r = 0; r < S; ++r) dst_f32[r * stride + base] = __half2float(__ushort_as_half(src_h[r * stride + base])) * sc;
+}
+
+template <bool COMMIT, bool Q, bool FP16_STATE = false>
+__global__ void __launch_bounds__(S * RG8, 1) gdn_step_norm_multi_fast_kernel(
+    float* __restrict__ state, const float* __restrict__ hbuf, int C,
+    const float* __restrict__ gate, const float* __restrict__ beta,
+    const float* __restrict__ z, const float* __restrict__ gamma, float eps,
+    float* __restrict__ y, int h_k, int h_v, int T,
+    const int32_t* __restrict__ n_keep, int t_out_begin, GdnQ81* __restrict__ xq) {
+    __shared__ float sk[2][S], sq[2][S];
+    __shared__ float red_kv[2][RG8][S];
+    __shared__ float red_o[RG8][S];
+    __shared__ float oc_s[kVerifyMaxT][S];      // 4 KB LDS: zero register spill!
+    __shared__ float wsum[kVerifyMaxT][S / 32]; // 128 B LDS
+    const int head = blockIdx.x;
+    const int col = threadIdx.x;                // 0..127 (contiguous 256B per Wave64!)
+    const int rg = threadIdx.y;                 // 0..7 (100% WAVE-UNIFORM -> 0 LDS bank conflicts!)
+    const int qh = head % h_k;
+    const int qk = S * h_k;
+    const int value_dim = S * h_v;
+    const int n = COMMIT ? (n_keep ? *n_keep : T) : T;
+    if (n <= 0) return;
+
+    if (rg == 0) sk[0][col] = hbuf[qk + qh * S + col];
+    else if (rg == 1 && 0 >= t_out_begin) sq[0][col] = hbuf[qh * S + col];
+
+    float s[RPG8];
+    if constexpr (FP16_STATE)
+        gdn_load_state_fp16_gfx906<!COMMIT, RPG8>(state, head, rg, col, h_v, s);
+    else
+        gdn_load_state_gfx906<!COMMIT, RPG8>(state, head, rg, col, h_v, s);
+    __syncthreads();
+
+    for (int t = 0; t < n; ++t) {
+        const int cur = t & 1, nxt = (t + 1) & 1;
+        const float* ht = hbuf + (size_t) t * C;
+        const bool need_out = (t >= t_out_begin);
+        const float g = __expf(gate[(size_t) t * h_v + head]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG8; ++r) kv = fmaf(s[r], sk[cur][rg * RPG8 + r], kv);
+        red_kv[cur][rg][col] = kv;
+        if (t + 1 < n) {
+            const float* ht_next = ht + C;
+            if (rg == 0) sk[nxt][col] = ht_next[qk + qh * S + col];
+            else if (rg == 1 && t + 1 >= t_out_begin) sq[nxt][col] = ht_next[qh * S + col];
+        }
+        __syncthreads();
+        const float kv_col =
+            ((red_kv[cur][0][col] + red_kv[cur][1][col]) + (red_kv[cur][2][col] + red_kv[cur][3][col])) +
+            ((red_kv[cur][4][col] + red_kv[cur][5][col]) + (red_kv[cur][6][col] + red_kv[cur][7][col]));
+        const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
+        if (!need_out) {
+#pragma unroll
+            for (int r = 0; r < RPG8; ++r) s[r] = fmaf(g, s[r], sk[cur][rg * RPG8 + r] * delta);
+            continue;
+        }
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG8; ++r) {
+            s[r] = fmaf(g, s[r], sk[cur][rg * RPG8 + r] * delta);
+            o = fmaf(s[r], sq[cur][rg * RPG8 + r], o);
+        }
+        red_o[rg][col] = o;
+        __syncthreads();
+        if (rg == 0) {
+            const float oc =
+                (((red_o[0][col] + red_o[1][col]) + (red_o[2][col] + red_o[3][col])) +
+                 ((red_o[4][col] + red_o[5][col]) + (red_o[6][col] + red_o[7][col]))) * rsqrtf((float) S);
+            oc_s[t][col] = oc;
+            const float sq_part = gdn_wave32_sum_dpp(oc * oc);
+            if ((col & 31) == 0) wsum[t][col >> 5] = sq_part;
+        }
+    }
+
+    if constexpr (COMMIT) {
+        if constexpr (FP16_STATE)
+            gdn_store_state_fp16_gfx906<RPG8, S>(state, head, rg, col, col, h_v, s, red_o);
+        else
+            gdn_store_state_gfx906<RPG8>(state, head, rg, col, h_v, s);
+    }
+
+    if (t_out_begin >= n) return;
+    __syncthreads();
+    if (rg != 0) return;
+
+    const float gam = gamma[col];
+    for (int t = t_out_begin; t < n; ++t) {
+        const float ss = (wsum[t][0] + wsum[t][1]) + (wsum[t][2] + wsum[t][3]);
+        const float scale = rsqrtf(ss / (float) S + eps);
+        const size_t y_idx = (size_t) t * value_dim + head * S + col;
+        const float zz = z[y_idx];
+        const float yv = oc_s[t][col] * scale * gam * (1.0f / (1.0f + __expf(-zz)));
+        y[y_idx] = yv;
+        if constexpr (Q) gdn_q8_1_store_dpp(xq, (size_t) (t - t_out_begin) * value_dim + head * S + col, yv);
+    }
+}
+
+// Stage 11.4 Track-1 RG=8 Commit (48 VGPR = 5w/SIMD, 0 spill, 1 barrier/token -> -14%..-16% commit latency!):
+template <bool FP16_STATE = false>
+__device__ __forceinline__ void gdn_step_commit_rg8_body(float* __restrict__ state, const float* __restrict__ hbuf, int C,
+                                                         const float* __restrict__ gate, const float* __restrict__ beta,
+                                                         int h_k, int h_v, int n) {
+    __shared__ float sk[2][S];
+    __shared__ float red[2][RG8][32];
+    const int head = blockIdx.x;
+    const int col_local = threadIdx.x;          // 0..31
+    const int col = blockIdx.y * 32 + col_local;
+    const int rg = threadIdx.y;                 // 0..7
+    const int tid = rg * 32 + col_local;        // 0..255
+    const int qh = head % h_k;
+    const int qk = S * h_k;
+    if (tid < S) sk[0][tid] = hbuf[qk + qh * S + tid];
+    float s[RPG8];
+    if constexpr (FP16_STATE)
+        gdn_load_state_fp16_gfx906<false, RPG8>(state, head, rg, col, h_v, s);
+    else
+        gdn_load_state_gfx906<false, RPG8>(state, head, rg, col, h_v, s);
+    __syncthreads();
+    for (int t = 0; t < n; ++t) {
+        const int cur = t & 1, nxt = (t + 1) & 1;
+        const float* ht = hbuf + (size_t) t * C;
+        const float g = __expf(gate[(size_t) t * h_v + head]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG8; ++r) kv = fmaf(s[r], sk[cur][rg * RPG8 + r], kv);
+        red[cur][rg][col_local] = kv;
+        if (t + 1 < n && tid < S) sk[nxt][tid] = (ht + C)[qk + qh * S + tid];
+        __syncthreads();
+        const float kv_col =
+            ((red[cur][0][col_local] + red[cur][1][col_local]) + (red[cur][2][col_local] + red[cur][3][col_local])) +
+            ((red[cur][4][col_local] + red[cur][5][col_local]) + (red[cur][6][col_local] + red[cur][7][col_local]));
+        const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
+#pragma unroll
+        for (int r = 0; r < RPG8; ++r) s[r] = fmaf(g, s[r], sk[cur][rg * RPG8 + r] * delta);
+    }
+    if constexpr (FP16_STATE)
+        gdn_store_state_fp16_gfx906<RPG8, 32>(state, head, rg, col, col_local, h_v, s, red[0]);
+    else
+        gdn_store_state_gfx906<RPG8>(state, head, rg, col, h_v, s);
+}
+
+template <bool FP16_STATE = false>
+__global__ void __launch_bounds__(32 * RG8, 4) gdn_step_commit_layers_rg8_kernel(
+    float* __restrict__ state, long long state_stride, const float* __restrict__ hbuf, long long h_stride,
+    int C, const float* __restrict__ gate, const float* __restrict__ beta, long long gb_stride,
+    int h_k, int h_v, const int32_t* __restrict__ n_keep) {
+    const int n = *n_keep;
+    if (n <= 0) return;
+    const long long z = blockIdx.z;
+    gdn_step_commit_rg8_body<FP16_STATE>(state + z * state_stride, hbuf + z * h_stride, C, gate + z * gb_stride,
+                                         beta + z * gb_stride, h_k, h_v, n);
+}
+
+template <bool FP16_STATE = false>
+__global__ void __launch_bounds__(32 * RG8, 4) gdn_step_commit_rg8_kernel(
+    float* __restrict__ state, const float* __restrict__ hbuf, int C, const float* __restrict__ gate,
+    const float* __restrict__ beta, int h_k, int h_v, const int32_t* __restrict__ n_keep) {
+    const int n = *n_keep;
+    if (n <= 0) return;
+    gdn_step_commit_rg8_body<FP16_STATE>(state, hbuf, C, gate, beta, h_k, h_v, n);
+}
+#endif
 
 // S25 (STRATA_GDN_SPLIT=1): the same recurrence with each head's 128 state columns over 4 blocks of 32 columns
 // (128 threads: the same (column, row group) threads, each with the same 32 state rows), so 4x the blocks of
@@ -441,7 +823,11 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
 // the 128-thread version differed from the old kernel by 1 ulp in ~7% of the outputs.
 constexpr int GS_COLS = 32;
 template<bool OUT>
+#if defined(STRATA_HIP_GFX906)
+__global__ void __launch_bounds__(GS_COLS * RG, 2) gdn_step_split_kernel(float* __restrict__ state,
+#else
 __global__ void __launch_bounds__(GS_COLS * RG) gdn_step_split_kernel(float* __restrict__ state,
+#endif
                                                                       const float* __restrict__ hbuf, int C,
                                                                       const float* __restrict__ gate,
                                                                       const float* __restrict__ beta,
@@ -466,10 +852,14 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_step_split_kernel(float* __r
         if constexpr (OUT) sq[0][tid] = hbuf[qh * S + tid];
     }
     float s[RPG];
+#if defined(STRATA_HIP_GFX906)
+    gdn_load_state_gfx906<false>(state, head, rg, col, h_v, s);
+#else
     float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
     const size_t row_stride = (size_t) h_v * S;
 #pragma unroll
     for (int r = 0; r < RPG; ++r) s[r] = (n_keep == nullptr) ? __ldg(&base[r * row_stride]) : base[r * row_stride];
+#endif
     __syncthreads();
     for (int t = 0; t < n; ++t) {
         const int cur = t & 1, nxt = (t + 1) & 1;
@@ -505,8 +895,12 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_step_split_kernel(float* __r
                 (red_o[0][lc] + red_o[1][lc] + red_o[2][lc] + red_o[3][lc]) * rsqrtf((float) S);
     }
     if (n_keep != nullptr && n > 0) {
+#if defined(STRATA_HIP_GFX906)
+        gdn_store_state_gfx906(state, head, rg, col, h_v, s);
+#else
 #pragma unroll
         for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+#endif
     }
 }
 
@@ -1269,6 +1663,66 @@ void gdn_conv_commit(float* history, const float* qkv, int channels, const int32
     check("gdn_conv_commit");
 }
 
+bool gdn_state_fp16_enabled() {
+#if defined(STRATA_HIP_GFX906)
+    static const bool on = [] {
+        const char* be = std::getenv("STRATA_BIT_EXACT");
+        if (be && be[0] == '1') return false;
+        const char* e = std::getenv("STRATA_GDN_STATE_FP16");
+        return e && e[0] == '1';
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
+#if defined(STRATA_HIP_GFX906)
+static float* gdn_fp16_scratch_buf(size_t packed_floats) {
+    static float* buf = nullptr;
+    static size_t cap = 0;
+    if (packed_floats > cap) {
+        if (buf) cudaFree(buf);
+        buf = nullptr;
+        cap = 0;
+        if (cudaMalloc(&buf, packed_floats * sizeof(float)) != cudaSuccess) {
+            std::fprintf(stderr, "gdn_state_fp16: scratch cudaMalloc(%zu B) failed\n", packed_floats * sizeof(float));
+            std::exit(1);
+        }
+        cap = packed_floats;
+    }
+    return buf;
+}
+#endif
+
+void gdn_state_pack_fp16(float* state, int h_v, void* stream) {
+#if defined(STRATA_HIP_GFX906)
+    if (!state || h_v <= 0) return;
+    const size_t packed_floats = ((size_t) S * h_v * S) / 2 + (size_t) h_v * S;
+    float* scratch = gdn_fp16_scratch_buf(packed_floats);
+    cudaStream_t st = (cudaStream_t) stream;
+    gdn_state_pack_fp16_kernel<<<(unsigned) h_v, S, 0, st>>>(state, scratch, h_v);
+    cudaMemcpyAsync(state, scratch, packed_floats * sizeof(float), cudaMemcpyDeviceToDevice, st);
+    check("gdn_state_pack_fp16");
+#else
+    (void) state; (void) h_v; (void) stream;
+#endif
+}
+
+void gdn_state_unpack_fp16(float* state, int h_v, void* stream) {
+#if defined(STRATA_HIP_GFX906)
+    if (!state || h_v <= 0) return;
+    const size_t packed_floats = ((size_t) S * h_v * S) / 2 + (size_t) h_v * S;
+    float* scratch = gdn_fp16_scratch_buf(packed_floats);
+    cudaStream_t st = (cudaStream_t) stream;
+    cudaMemcpyAsync(scratch, state, packed_floats * sizeof(float), cudaMemcpyDeviceToDevice, st);
+    gdn_state_unpack_fp16_kernel<<<(unsigned) h_v, S, 0, st>>>(scratch, state, h_v);
+    check("gdn_state_unpack_fp16");
+#else
+    (void) state; (void) h_v; (void) stream;
+#endif
+}
+
 bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
                        const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
                        int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream) {
@@ -1286,9 +1740,33 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
     cudaStream_t st = (cudaStream_t) stream;
     gdn_conv_commit_layers_kernel<<<dim3((unsigned) ((conv_channels + 255) / 256), (unsigned) n_layers), 256, 0, st>>>(
         state + conv_off, (long long) state_stride, qkv, (long long) qkv_stride, conv_channels, n_keep);
+#if defined(STRATA_HIP_GFX906)
+    if (gdn_state_fp16_enabled()) {
+        gdn_step_commit_layers_rg8_kernel<true><<<dim3((unsigned) h_v, 4u, (unsigned) n_layers), dim3(32, RG8), 0, st>>>(
+            state, (long long) state_stride, h, (long long) h_stride, conv_channels, gate, beta, (long long) gb_stride, h_k, h_v,
+            n_keep);
+    } else {
+        static const bool gdn_rg8_commit = [] {
+            const char* be = std::getenv("STRATA_BIT_EXACT");
+            if (be && be[0] == '1') return false;
+            const char* e = std::getenv("STRATA_GDN_RG8");
+            return !(e && e[0] == '0');
+        }();
+        if (gdn_rg8_commit) {
+            gdn_step_commit_layers_rg8_kernel<false><<<dim3((unsigned) h_v, 4u, (unsigned) n_layers), dim3(32, RG8), 0, st>>>(
+                state, (long long) state_stride, h, (long long) h_stride, conv_channels, gate, beta, (long long) gb_stride, h_k, h_v,
+                n_keep);
+        } else {
+            gdn_step_commit_layers_kernel<<<dim3((unsigned) h_v, 4u, (unsigned) n_layers), dim3(32, RG), 0, st>>>(
+                state, (long long) state_stride, h, (long long) h_stride, conv_channels, gate, beta, (long long) gb_stride, h_k, h_v,
+                n_keep);
+        }
+    }
+#else
     gdn_step_commit_layers_kernel<<<dim3((unsigned) h_v, 4u, (unsigned) n_layers), dim3(32, RG), 0, st>>>(
         state, (long long) state_stride, h, (long long) h_stride, conv_channels, gate, beta, (long long) gb_stride, h_k, h_v,
         n_keep);
+#endif
     check("gdn_commit_layers");
     return true;
 }
@@ -1351,6 +1829,16 @@ void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_chan
             std::fprintf(stderr, "gdn_step_norm_groups: invalid group %d\n", i);
             std::exit(1);
         }
+    if (gdn_state_fp16_enabled()) {
+        const int value_dim = S * h_v;
+        for (int i = 0; i < groups.n; ++i) {
+            const size_t f = (size_t) groups.first[i];
+            gdn_step_norm_multi(groups.state[i], h + f * conv_channels, conv_channels, gate + f * h_v, beta + f * h_v,
+                                z + f * value_dim, gamma, eps, y + f * value_dim, h_k, h_v, groups.ntok[i],
+                                commit ? groups.keep[i] : nullptr, stream, commit ? groups.ntok[i] : 0, nullptr);
+        }
+        return;
+    }
     const dim3 g1((unsigned) h_v, (unsigned) groups.n), b1(S, RG);
     // the kernel gdn_step_norm_multi picks for these calls: a window's rows (all outputs, no keep) or a commit of
     // one-row groups (keep, t_out_begin 0)
@@ -1380,8 +1868,9 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     }
     // S26: the split runs where it is faster (gfx1151 harness, h_v 48: the commit 8-19% per call; a window of 2+ rows
     // 3-13%; one row: no gain, the old kernel stays) - bitwise equal in every case
-    if ((split && (t_out_begin >= n_tok || n_tok - t_out_begin >= 2)) ||
-        (verify_split && t_out_begin < n_tok && n_tok - t_out_begin >= 2 && n_tok <= kVerifyMaxT)) {
+    if (!gdn_state_fp16_enabled() &&
+        ((split && (t_out_begin >= n_tok || n_tok - t_out_begin >= 2)) ||
+         (verify_split && t_out_begin < n_tok && n_tok - t_out_begin >= 2 && n_tok <= kVerifyMaxT))) {
         const dim3 grid((unsigned) h_v, S / GS_COLS), block(GS_COLS, RG);
         if (t_out_begin >= n_tok) {   // no outputs (the commit): the state only
             if (n_tok > kVerifyNarrowT)
@@ -1406,6 +1895,26 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     }();
     if (commit_split && n_keep != nullptr && t_out_begin >= n_tok) {
         static const bool dbg = [] { const char* e = std::getenv("STRATA_DBG_GDN"); return e && e[0] == '1'; }();
+#if defined(STRATA_HIP_GFX906)
+        if (gdn_state_fp16_enabled() && !dbg) {
+            gdn_step_commit_rg8_kernel<true><<<dim3((unsigned) h_v, 4u), dim3(32, RG8), 0, (cudaStream_t) stream>>>(
+                state, h, conv_channels, gate, beta, h_k, h_v, n_keep);
+            check("gdn_step_commit_rg8_fp16");
+            return;
+        }
+        static const bool gdn_rg8 = [] {
+            const char* be = std::getenv("STRATA_BIT_EXACT");
+            if (be && be[0] == '1') return false;
+            const char* e = std::getenv("STRATA_GDN_RG8");
+            return !(e && e[0] == '0');
+        }();
+        if (gdn_rg8 && !dbg) {
+            gdn_step_commit_rg8_kernel<false><<<dim3((unsigned) h_v, 4u), dim3(32, RG8), 0, (cudaStream_t) stream>>>(
+                state, h, conv_channels, gate, beta, h_k, h_v, n_keep);
+            check("gdn_step_commit_rg8");
+            return;
+        }
+#endif
         if (dbg) gdn_step_commit_kernel<true><<<dim3((unsigned) h_v, 4u), dim3(32, RG), 0, (cudaStream_t) stream>>>(
             state, h, conv_channels, gate, beta, h_k, h_v, n_keep, n_tok);
         else gdn_step_commit_kernel<false><<<dim3((unsigned) h_v, 4u), dim3(32, RG), 0, (cudaStream_t) stream>>>(
@@ -1413,6 +1922,58 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         check("gdn_step_commit");
         return;
     }
+#if defined(STRATA_HIP_GFX906)
+    if (gdn_state_fp16_enabled() && n_tok <= kVerifyMaxT) {
+        const dim3 fg((unsigned) h_v), fb(S, RG8);
+        const bool commit = (n_keep != nullptr);
+        if (xq) {
+            if (commit)
+                gdn_step_norm_multi_fast_kernel<true, true, true><<<fg, fb, 0, (cudaStream_t) stream>>>(
+                    state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin, xq);
+            else
+                gdn_step_norm_multi_fast_kernel<false, true, true><<<fg, fb, 0, (cudaStream_t) stream>>>(
+                    state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, nullptr, t_out_begin, xq);
+        } else {
+            if (commit)
+                gdn_step_norm_multi_fast_kernel<true, false, true><<<fg, fb, 0, (cudaStream_t) stream>>>(
+                    state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin, nullptr);
+            else
+                gdn_step_norm_multi_fast_kernel<false, false, true><<<fg, fb, 0, (cudaStream_t) stream>>>(
+                    state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, nullptr, t_out_begin, nullptr);
+        }
+        check("gdn_step_norm_multi_fast_fp16");
+        return;
+    }
+    // Stage 11.4 Track-1 (gfx906): Zero-barrier Wave64 lockstep GDN verify/commit kernel (2 barriers total vs 24 at T=8,
+    // 0 ds_bpermute, 0 spill). Enabled by default when STRATA_GDN_RG8 != 0 (and STRATA_BIT_EXACT != 1).
+    static const bool gdn_fast_v = [] {
+        const char* be = std::getenv("STRATA_BIT_EXACT");
+        if (be && be[0] == '1') return false;
+        const char* e = std::getenv("STRATA_GDN_RG8");
+        return !(e && e[0] == '0');
+    }();
+    if (gdn_fast_v && n_tok >= 2 && t_out_begin < n_tok && n_tok <= kVerifyMaxT) {
+        const dim3 fg((unsigned) h_v), fb(S, RG8);
+        const bool commit = (n_keep != nullptr);
+        if (xq) {
+            if (commit)
+                gdn_step_norm_multi_fast_kernel<true, true, false><<<fg, fb, 0, (cudaStream_t) stream>>>(
+                    state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin, xq);
+            else
+                gdn_step_norm_multi_fast_kernel<false, true, false><<<fg, fb, 0, (cudaStream_t) stream>>>(
+                    state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, nullptr, t_out_begin, xq);
+        } else {
+            if (commit)
+                gdn_step_norm_multi_fast_kernel<true, false, false><<<fg, fb, 0, (cudaStream_t) stream>>>(
+                    state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin, nullptr);
+            else
+                gdn_step_norm_multi_fast_kernel<false, false, false><<<fg, fb, 0, (cudaStream_t) stream>>>(
+                    state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, nullptr, t_out_begin, nullptr);
+        }
+        check("gdn_step_norm_multi_fast");
+        return;
+    }
+#endif
     const dim3 g1((unsigned) h_v), b1(S, RG);
     const bool all_out = n_keep == nullptr && t_out_begin <= 0;
     if (xq && t_out_begin < n_tok) {

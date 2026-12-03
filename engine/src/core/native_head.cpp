@@ -67,6 +67,7 @@ void NativeHead::unload() {
         if (max_idx1_) cudaFree(max_idx1_);
         if (nf1_) cudaFree(nf1_);
         if (weights_) strata::kernels::native_q6_k_unpack(weights_);
+        if (weights_) strata::kernels::native_head_soa_unregister(weights_);
         if (weights_) strata::kernels::native_q8_0_sm60_release(weights_);
         if (scratch_) cudaFree(scratch_);
         if (host_) cudaFreeHost(host_);   // the mapped-host fallback (weights_ is its device alias)
@@ -74,6 +75,7 @@ void NativeHead::unload() {
         (void) cudaGetLastError();
     } else {
         if (weights_) strata::kernels::native_q6_k_unpack(weights_);
+        if (weights_) strata::kernels::native_head_soa_unregister(weights_);
         if (weights_) strata::kernels::native_q8_0_sm60_release(weights_);
         if (scratch_) cudaFree(scratch_);
         if (host_) cudaFreeHost(host_);
@@ -240,9 +242,34 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         }
         if (status == cudaSuccess)
             status = cudaMalloc(&scratch, strata::kernels::native_q8_1_bytes((int) n_in, 1));
+        const bool do_soa = (status == cudaSuccess && host == nullptr &&
+                             strata::kernels::native_head_soa_enabled() &&
+                             strata::kernels::native_head_soa_eligible((int) tensor->type, (int) n_in, (int) n_out) &&
+                             !((int) tensor->type == 14 && strata::kernels::native_q6_k_packed_enabled()));
         strata::platform::advise_willneed(gguf.tensor_data(*tensor), bytes);
-        if (status == cudaSuccess && host == nullptr)
-            status = cudaMemcpy(weights, gguf.tensor_data(*tensor), bytes, cudaMemcpyHostToDevice);
+        if (status == cudaSuccess && host == nullptr) {
+            if (do_soa) {
+                // Stage 11.2: In-Place 64-row SoA Tile Repack on CPU in 64-tile (~8.6 MiB) chunks -> +0 B VRAM!
+                const auto* raw = static_cast<const uint8_t*>(gguf.tensor_data(*tensor));
+                const uint64_t row_b = bytes / (uint64_t) n_out;
+                const uint64_t tile_b = 64ull * row_b;
+                const int64_t n_tiles = n_out / 64;
+                constexpr int64_t kChunkTiles = 64;
+                std::vector<uint8_t> stage((size_t) std::min(n_tiles, kChunkTiles) * (size_t) tile_b);
+                for (int64_t t0 = 0; t0 < n_tiles && status == cudaSuccess; t0 += kChunkTiles) {
+                    const int64_t nt = std::min(n_tiles - t0, kChunkTiles);
+                    for (int64_t i = 0; i < nt; ++i) {
+                        strata::kernels::native_head_soa_pack_tile_host(
+                            (int) tensor->type, raw + (uint64_t) (t0 + i) * tile_b,
+                            stage.data() + (size_t) i * (size_t) tile_b, (int) n_in);
+                    }
+                    status = cudaMemcpy(static_cast<uint8_t*>(weights) + (uint64_t) t0 * tile_b, stage.data(),
+                                        (size_t) nt * (size_t) tile_b, cudaMemcpyHostToDevice);
+                }
+            } else {
+                status = cudaMemcpy(weights, gguf.tensor_data(*tensor), bytes, cudaMemcpyHostToDevice);
+            }
+        }
         if (status != cudaSuccess) {
             if (host) cudaFreeHost(host);
             weights = host ? nullptr : weights;
@@ -259,6 +286,11 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         n_in_ = (int) n_in;
         n_out_ = (int) n_out;
         type_ = (int) tensor->type;
+        if (do_soa) {
+            strata::kernels::native_head_soa_register(weights_, type_, n_in_, n_out_);
+            std::fprintf(stderr, "strata generate: Stage 11.2 In-Place 64-row SoA %s head repacked (+0 B VRAM, %d x %d)\n",
+                         strata::ggml_type_name((uint32_t) type_), n_out_, n_in_);
+        }
         if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled())   // STRATA_Q6_PACKED=1
             strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
         if (type_ == 8)   // STRATA_Q8_SM60=1 (a no-op otherwise); the MTP draft head reads the same matrix
@@ -295,7 +327,9 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
 }
 
 bool NativeHead::to_host(std::string& err) {
-    if (is_split() || weights_ == nullptr || host_ != nullptr || (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) || (type_ == 8 && std::getenv("STRATA_Q8_SM60") != nullptr)) return false;   // (repacked/split stays in VRAM)
+    if (is_split() || weights_ == nullptr || host_ != nullptr ||
+        strata::kernels::native_head_soa_registered(weights_) ||
+        (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) || (type_ == 8 && std::getenv("STRATA_Q8_SM60") != nullptr)) return false;   // (repacked/split stays in VRAM)
     if (bitplane_) { strata::kernels::vhead_bitplane_destroy(bitplane_); bitplane_ = nullptr; }
     { int d = 0; cudaDeviceProp pr{}; if (cudaGetDevice(&d) != cudaSuccess || cudaGetDeviceProperties(&pr, d) != cudaSuccess || !strata::spill_allowed(strata::kSpillMetalBuild, pr.integrated != 0)) { (void) cudaGetLastError(); return false; } }   // (Q6_K / Q8_0 may be repacked in place: those stay)
     void* hp = nullptr;

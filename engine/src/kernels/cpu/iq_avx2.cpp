@@ -126,11 +126,23 @@ static_assert(even_signs.v[0] == 0x0101010101010101ull && even_signs.v[1] == 0xF
 struct HiSpread {
     uint64_t iq3s[256];
     uint64_t iq2s[256];
-    constexpr HiSpread() : iq3s{}, iq2s{} {
+    // Stage 11.5 (Broadwell AVX2): pre-shifted uint16 tables (4 KB / 2 KB) eliminate Port-0 vpsllvd + 2 constant YMMs
+    // in Fmt32<121> (IQ3_S) and Fmt32<122> (IQ2_S) without thrashing L1D load ports alongside vpgatherdd!
+    alignas(16) uint16_t iq3s_hi16[256][8];
+    alignas(16) uint16_t iq2s_hi16[256][4];
+    constexpr HiSpread() : iq3s{}, iq2s{}, iq3s_hi16{}, iq2s_hi16{} {
         for (int h = 0; h < 256; ++h) {
             uint64_t r3 = 0, r2 = 0;
-            for (int k = 0; k < 8; ++k) r3 |= (uint64_t) ((h >> k) & 1) << (8 * k);
-            for (int k = 0; k < 4; ++k) r2 |= (uint64_t) ((h >> (2 * k)) & 3) << (8 * k);
+            for (int k = 0; k < 8; ++k) {
+                const uint32_t b3 = (uint32_t) ((h >> k) & 1);
+                r3 |= (uint64_t) b3 << (8 * k);
+                iq3s_hi16[h][k] = (uint16_t) (b3 << 8);
+            }
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t b2 = (uint32_t) ((h >> (2 * k)) & 3);
+                r2 |= (uint64_t) b2 << (8 * k);
+                iq2s_hi16[h][k] = (uint16_t) (b2 << 8);
+            }
             iq3s[h] = r3;
             iq2s[h] = r2;
         }
@@ -301,11 +313,9 @@ template <> struct Fmt32<121> {
         const uint8_t* q = b + 2 + 16 * j + 8 * half;
         const uint32_t h = b[66 + 2 * j + half];
         const __m256i lo = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) q));
-        const __m256i hb = _mm256_and_si256(_mm256_sllv_epi32(_mm256_set1_epi32((int) h),
-                                                              _mm256_setr_epi32(8, 7, 6, 5, 4, 3, 2, 1)),
-                                            _mm256_set1_epi32(0x100));
+        const __m256i hb = _mm256_cvtepu16_epi32(_mm_load_si128((const __m128i*) hi_spread.iq3s_hi16[h]));
         g = _mm256_i32gather_epi32((const int*) iq3s_grid, _mm256_or_si256(lo, hb), 4);
-        sgn = sgn_half(b + 74 + 8 * j, half);
+        sgn = sgn_vec_at(b + 74 + 8 * j + 4 * half);
         const uint8_t s = b[106 + j];
         sc = scale_vec(scale_vecs.s32[half ? s >> 4 : s & 15]);
     }
@@ -341,11 +351,11 @@ template <> struct Fmt32<122> {
         const uint32_t h = b[66 + 2 * j + half];
         const __m128i idx = _mm_or_si128(
             _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int) u32(qs))),
-            _mm_and_si128(_mm_sllv_epi32(_mm_set1_epi32((int) h), _mm_setr_epi32(8, 6, 4, 2)), _mm_set1_epi32(0x300)));
+            _mm_cvtepu16_epi32(_mm_loadl_epi64((const __m128i*) hi_spread.iq2s_hi16[h])));
         g = _mm256_i32gather_epi64((const long long*) iq2s_grid, idx, 8);
-        sgn = sgn_half(b + 2 + 32 + 8 * j, half);
+        sgn = sgn_vec_at(b + 2 + 32 + 8 * j + 4 * half);
         const uint8_t sb = b[74 + 2 * j + half];
-        sc = sc16(2 * (sb & 15) + 1, 2 * (sb >> 4) + 1);
+        sc = scale_vec(scale_vecs.s16[sb]);
     }
 };
 

@@ -409,7 +409,7 @@ bool bf16_gemv_fp32_mmvf_multi_pair(const float* x, int64_t ldx, const uint16_t*
                                     int64_t n_out1, const uint16_t* w2, float* y2, int64_t ldy2, int64_t n_out2,
                                     int64_t n_in, int n_tok, void* stream) {
     const bool rows = mmvf_rows();
-    if (!rows || n_out1 < 64 || n_out2 <= 0 || n_tok < 2 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 ||
+    if (!rows || n_out1 < 64 || n_out2 <= 0 || n_tok < 1 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 ||
         (ldx & 1) != 0 || x == nullptr || w1 == nullptr || y1 == nullptr || w2 == nullptr || y2 == nullptr ||
         (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         return false;

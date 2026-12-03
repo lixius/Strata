@@ -4435,6 +4435,456 @@ void native_q6_k_unpack(const void* weights) {
     registry.erase(found);
 }
 
+// ======================= Stage 11.2: gfx906 In-Place 64-Row SoA Tile LM Head (+0 B VRAM) =======================
+//
+// Each 64-row tile (tg = row / 64) x K-block (kbx = 0..n_in/256-1) stores the exact same bytes in 16-byte/128-byte
+// aligned SoA order so one Wave64 processes 64 rows simultaneously (1 row per lane):
+// - 100% coalesced global_load_dwordx4 + slc (non-temporal, preserves 4 MB L2 for activations)
+// - 0 cross-lane DPP/shuffle reductions, 0 2-byte unaligned loads, 0 tail split
+// - Uniform scalar activation broadcast across all 64 lanes (Q6_K: 0 LDS, 0 barriers, <=40 VGPR -> 6w/SIMD)
+namespace {
+
+struct HeadSoaEntry {
+    int type;
+    int n_in;
+    int n_out;
+};
+
+std::unordered_map<const void*, HeadSoaEntry>& head_soa_registry() {
+    static std::unordered_map<const void*, HeadSoaEntry> reg;
+    return reg;
+}
+
+#if defined(STRATA_HIP_GFX906)
+__device__ __forceinline__ gfx906_u32x4 nt_load_u4(const void* p) {
+    return __builtin_nontemporal_load(reinterpret_cast<const gfx906_u32x4*>(p));
+}
+__device__ __forceinline__ uint16_t nt_load_u16(const void* p) {
+    return __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(p));
+}
+
+template <int NCOLS, bool USE_LDS>
+__launch_bounds__(256, 4)
+__global__ void gfx906_q6k_soa_kernel(const uint8_t* __restrict__ w_soa,
+                                      const Q81Block* __restrict__ x,
+                                      float* __restrict__ y,
+                                      int n_in, int n_out) {
+    // Stage 1 K-block (256 elems = 8 Q81Blocks) per column in LDS when USE_LDS (2,304 B at NCOLS=8 -> 6 CTAs/CU = 24 waves/CU!).
+    // All 64 lanes read the same (j, sub, s) -> 0 bank conflicts, 1-cycle LDS broadcast, <=28 SGPRs!
+    __shared__ alignas(16) gfx906_u32x4 s_u[USE_LDS ? NCOLS : 1][USE_LDS ? 8 : 1][2];
+    __shared__ float s_d[USE_LDS ? NCOLS : 1][USE_LDS ? 8 : 1];
+
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 63;
+    const int wave = tid >> 6;
+    const int tg = int(blockIdx.x) * 4 + wave;
+    const int n_tiles = n_out >> 6;
+    if (!USE_LDS && tg >= n_tiles) return;
+
+    const int nb = n_in >> 8;        // n_in / 256
+    const int x_stride = n_in >> 5;  // n_in / 32
+
+    float acc[NCOLS];
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) acc[j] = 0.0f;
+
+    const uint8_t* tile_base = w_soa + std::size_t(tg) * std::size_t(nb) * 13440u;
+
+#pragma nounroll
+    for (int kbx = 0; kbx < nb; ++kbx) {
+        if constexpr (USE_LDS) {
+            if (tid < NCOLS * 8) {
+                const int sb = tid & 7;
+                const int j = tid >> 3;
+                const Q81Block* xb = x + std::size_t(j) * x_stride + kbx * 8 + sb;
+                s_u[j][sb][0] = reinterpret_cast<const gfx906_u32x4_a4*>(xb->qs)[0];
+                s_u[j][sb][1] = reinterpret_cast<const gfx906_u32x4_a4*>(xb->qs)[1];
+                s_d[j][sb] = __low2float(xb->ds);
+            }
+            __syncthreads();
+        }
+
+        if (tg < n_tiles) {
+            const uint8_t* blk = tile_base + std::size_t(kbx) * 13440u;
+            const uint16_t dh = nt_load_u16(blk + lane * 2);
+            const float wd = __half2float(__ushort_as_half(dh));
+            const gfx906_u32x4 sc = nt_load_u4(blk + 128 + lane * 16);
+
+#pragma nounroll
+            for (int p = 0; p < 4; ++p) {
+                const int h = p >> 1;
+                const int s = p & 1;
+                const uint8_t* ch = blk + 1152 + p * 3072;
+                const gfx906_u32x4 qh = nt_load_u4(ch + 2048 + lane * 16);
+                const uint32_t sc_lo = (h == 0) ? sc[0] : sc[2];
+                const uint32_t sc_hi = (h == 0) ? sc[1] : sc[3];
+                const int s_sh = s * 8;
+                const int sb0 = h * 4;
+                const int b0 = kbx * 8 + sb0;
+
+#pragma nounroll
+                for (int ab = 0; ab < 2; ++ab) {
+                    const gfx906_u32x4 q = nt_load_u4(ch + ab * 1024 + lane * 16);
+                    const int qh_base = ab * 2;
+#pragma nounroll
+                    for (int hi = 0; hi < 2; ++hi) {
+                        const int l_sh = hi * 4;
+                        const int h_sh = qh_base + hi * 4;
+                        const int v0 = sub32_bytes(((int(q[0]) >> l_sh) & 0x0f0f0f0f) | (((int(qh[0]) >> h_sh) & 0x03030303) << 4));
+                        const int v1 = sub32_bytes(((int(q[1]) >> l_sh) & 0x0f0f0f0f) | (((int(qh[1]) >> h_sh) & 0x03030303) << 4));
+                        const int v2 = sub32_bytes(((int(q[2]) >> l_sh) & 0x0f0f0f0f) | (((int(qh[2]) >> h_sh) & 0x03030303) << 4));
+                        const int v3 = sub32_bytes(((int(q[3]) >> l_sh) & 0x0f0f0f0f) | (((int(qh[3]) >> h_sh) & 0x03030303) << 4));
+                        const uint32_t sc_w = (hi == 0) ? sc_lo : sc_hi;
+                        const float wds = wd * float(int(int8_t(sc_w >> (ab * 16 + s_sh))));
+                        const int g_off = hi * 2 + ab;
+#pragma unroll
+                        for (int j = 0; j < NCOLS; ++j) {
+                            gfx906_u32x4 u;
+                            float d8;
+                            if constexpr (USE_LDS) {
+                                u = s_u[j][sb0 + g_off][s];
+                                d8 = s_d[j][sb0 + g_off];
+                            } else {
+                                const Q81Block* xb = x + std::size_t(j) * x_stride + (b0 + g_off);
+                                u = reinterpret_cast<const gfx906_u32x4_a4*>(xb->qs)[s];
+                                d8 = __low2float(xb->ds);
+                            }
+                            int dot = STRATA_DP4A(v0, int(u[0]), 0);
+                            dot = STRATA_DP4A(v1, int(u[1]), dot);
+                            dot = STRATA_DP4A(v2, int(u[2]), dot);
+                            dot = STRATA_DP4A(v3, int(u[3]), dot);
+                            acc[j] = fmaf(wds * d8, float(dot), acc[j]);
+                        }
+                    }
+                }
+            }
+        }
+        if constexpr (USE_LDS) __syncthreads();
+    }
+
+    if (tg < n_tiles) {
+        const int row = tg * 64 + lane;
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) y[std::size_t(j) * n_out + row] = acc[j];
+    }
+}
+
+template <int NCOLS>
+__launch_bounds__(256, 4)
+__global__ void gfx906_q5k_soa_kernel(const uint8_t* __restrict__ w_soa,
+                                      const Q81Block* __restrict__ x,
+                                      float* __restrict__ y,
+                                      int n_in, int n_out) {
+    __shared__ alignas(16) gfx906_u32x4 s_u0[NCOLS][8];
+    __shared__ alignas(16) gfx906_u32x4 s_u1[NCOLS][8];
+    __shared__ float2 s_ds[NCOLS][8];
+
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 63;
+    const int wave = tid >> 6;
+    const int tg = int(blockIdx.x) * 4 + wave;
+    const int n_tiles = n_out >> 6;
+    const int nb = n_in >> 8;
+    const int x_stride = n_in >> 5;
+
+    float acc[NCOLS];
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) acc[j] = 0.0f;
+
+    const uint8_t* tile_base = w_soa + std::size_t(tg) * std::size_t(nb) * 11264u;
+
+#pragma nounroll
+    for (int kbx = 0; kbx < nb; ++kbx) {
+        if (tid < NCOLS * 8) {
+            const int sb = tid & 7;
+            const int j = tid >> 3;
+            const Q81Block* xb = x + std::size_t(j) * x_stride + kbx * 8 + sb;
+            const gfx906_u32x4 u0 = reinterpret_cast<const gfx906_u32x4_a4*>(xb->qs)[0];
+            const gfx906_u32x4 u1 = reinterpret_cast<const gfx906_u32x4_a4*>(xb->qs)[1];
+            s_u0[j][sb] = u0;
+            s_u1[j][sb] = u1;
+            const float d8 = __low2float(xb->ds);
+            int sumu = STRATA_DP4A(0x01010101, int(u0[0]), 0);
+            sumu = STRATA_DP4A(0x01010101, int(u0[1]), sumu);
+            sumu = STRATA_DP4A(0x01010101, int(u0[2]), sumu);
+            sumu = STRATA_DP4A(0x01010101, int(u0[3]), sumu);
+            sumu = STRATA_DP4A(0x01010101, int(u1[0]), sumu);
+            sumu = STRATA_DP4A(0x01010101, int(u1[1]), sumu);
+            sumu = STRATA_DP4A(0x01010101, int(u1[2]), sumu);
+            sumu = STRATA_DP4A(0x01010101, int(u1[3]), sumu);
+            s_ds[j][sb] = make_float2(d8, d8 * float(sumu));
+        }
+        __syncthreads();
+
+        if (tg < n_tiles) {
+            const uint8_t* blk = tile_base + std::size_t(kbx) * 11264u;
+            const gfx906_u32x4 dm_sc = nt_load_u4(blk + lane * 16);
+            half2 dm_h2;
+            uint32_t dm_u32 = dm_sc[0];
+            memcpy(&dm_h2, &dm_u32, 4);
+            const float2 dmf = __half22float2(dm_h2);
+            const uint32_t s0 = dm_sc[1], s1 = dm_sc[2], s2 = dm_sc[3];
+            const gfx906_u32x4 qh0 = nt_load_u4(blk + 1024 + lane * 16);
+            const gfx906_u32x4 qh1 = nt_load_u4(blk + 2048 + lane * 16);
+
+#pragma nounroll
+            for (int c = 0; c < 4; ++c) {
+                const gfx906_u32x4 q0 = nt_load_u4(blk + 3072 + (c * 2 + 0) * 1024 + lane * 16);
+                const gfx906_u32x4 q1 = nt_load_u4(blk + 3072 + (c * 2 + 1) * 1024 + lane * 16);
+#pragma nounroll
+                for (int hb = 0; hb < 2; ++hb) {
+                    const int sb = c * 2 + hb;
+                    const int shift = hb * 4;
+                    int sc_i, mn_i;
+                    if (sb < 4) {
+                        sc_i = int((s0 >> (sb * 8)) & 63u);
+                        mn_i = int((s1 >> (sb * 8)) & 63u);
+                    } else {
+                        const int r = sb - 4;
+                        const uint32_t b_hi = (s2 >> (r * 8)) & 0xffu;
+                        const uint32_t b_s0 = (s0 >> (r * 8)) & 0xffu;
+                        const uint32_t b_s1 = (s1 >> (r * 8)) & 0xffu;
+                        sc_i = int((b_hi & 0x0fu) | ((b_s0 >> 6) << 4));
+                        mn_i = int((b_hi >> 4) | ((b_s1 >> 6) << 4));
+                    }
+                    const float ds = dmf.x * float(sc_i);
+                    const float ms = dmf.y * float(mn_i);
+                    {
+                        const int v00 = int(((q0[0] >> shift) & 0x0f0f0f0fu) | (((qh0[0] >> sb) & 0x01010101u) << 4));
+                        const int v01 = int(((q0[1] >> shift) & 0x0f0f0f0fu) | (((qh0[1] >> sb) & 0x01010101u) << 4));
+                        const int v02 = int(((q0[2] >> shift) & 0x0f0f0f0fu) | (((qh0[2] >> sb) & 0x01010101u) << 4));
+                        const int v03 = int(((q0[3] >> shift) & 0x0f0f0f0fu) | (((qh0[3] >> sb) & 0x01010101u) << 4));
+#pragma unroll
+                        for (int j = 0; j < NCOLS; ++j) {
+                            const gfx906_u32x4 u0 = s_u0[j][sb];
+                            const float2 xds = s_ds[j][sb];
+                            int dot = STRATA_DP4A(v00, int(u0[0]), 0);
+                            dot = STRATA_DP4A(v01, int(u0[1]), dot);
+                            dot = STRATA_DP4A(v02, int(u0[2]), dot);
+                            dot = STRATA_DP4A(v03, int(u0[3]), dot);
+                            acc[j] = fmaf(ds * xds.x, float(dot), fmaf(-ms, xds.y, acc[j]));
+                        }
+                    }
+                    {
+                        const int v10 = int(((q1[0] >> shift) & 0x0f0f0f0fu) | (((qh1[0] >> sb) & 0x01010101u) << 4));
+                        const int v11 = int(((q1[1] >> shift) & 0x0f0f0f0fu) | (((qh1[1] >> sb) & 0x01010101u) << 4));
+                        const int v12 = int(((q1[2] >> shift) & 0x0f0f0f0fu) | (((qh1[2] >> sb) & 0x01010101u) << 4));
+                        const int v13 = int(((q1[3] >> shift) & 0x0f0f0f0fu) | (((qh1[3] >> sb) & 0x01010101u) << 4));
+#pragma unroll
+                        for (int j = 0; j < NCOLS; ++j) {
+                            const gfx906_u32x4 u1 = s_u1[j][sb];
+                            const float xds_x = s_ds[j][sb].x;
+                            int dot = STRATA_DP4A(v10, int(u1[0]), 0);
+                            dot = STRATA_DP4A(v11, int(u1[1]), dot);
+                            dot = STRATA_DP4A(v12, int(u1[2]), dot);
+                            dot = STRATA_DP4A(v13, int(u1[3]), dot);
+                            acc[j] = fmaf(ds * xds_x, float(dot), acc[j]);
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tg < n_tiles) {
+        const int row = tg * 64 + lane;
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) y[std::size_t(j) * n_out + row] = acc[j];
+    }
+}
+
+__global__ void gfx906_q6k_soa_gather_kernel(const uint8_t* __restrict__ w_soa, int nb,
+                                             const int32_t* __restrict__ ids, int64_t n_rows,
+                                             Q6KBlock* __restrict__ dst) {
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = n_rows * nb;
+    if (idx >= total) return;
+    const int64_t out_r = idx / nb;
+    const int kbx = int(idx % nb);
+    const int src_r = ids[out_r];
+    const int tg = src_r >> 6;
+    const int lane = src_r & 63;
+    const uint8_t* blk = w_soa + (std::size_t(tg) * nb + kbx) * 13440u;
+    Q6KBlock* ob = dst + out_r * nb + kbx;
+    memcpy(&ob->d, blk + lane * 2, 2);
+    memcpy(ob->scales, blk + 128 + lane * 16, 16);
+    for (int p = 0; p < 4; ++p) {
+        const int h = p >> 1, s = p & 1;
+        const uint8_t* ch = blk + 1152 + p * 3072;
+        memcpy(ob->ql + h * 64 + s * 16, ch + lane * 16, 16);
+        memcpy(ob->ql + h * 64 + 32 + s * 16, ch + 1024 + lane * 16, 16);
+        memcpy(ob->qh + h * 32 + s * 16, ch + 2048 + lane * 16, 16);
+    }
+}
+
+__global__ void gfx906_q5k_soa_gather_kernel(const uint8_t* __restrict__ w_soa, int nb,
+                                             const int32_t* __restrict__ ids, int64_t n_rows,
+                                             Q5KBlock* __restrict__ dst) {
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = n_rows * nb;
+    if (idx >= total) return;
+    const int64_t out_r = idx / nb;
+    const int kbx = int(idx % nb);
+    const int src_r = ids[out_r];
+    const int tg = src_r >> 6;
+    const int lane = src_r & 63;
+    const uint8_t* blk = w_soa + (std::size_t(tg) * nb + kbx) * 11264u;
+    Q5KBlock* ob = dst + out_r * nb + kbx;
+    memcpy(&ob->dm, blk + lane * 16, 4);
+    memcpy(ob->scales, blk + lane * 16 + 4, 12);
+    memcpy(ob->qh, blk + 1024 + lane * 16, 16);
+    memcpy(ob->qh + 16, blk + 2048 + lane * 16, 16);
+    for (int c = 0; c < 8; ++c) memcpy(ob->qs + c * 16, blk + 3072 + c * 1024 + lane * 16, 16);
+}
+
+bool head_soa_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
+                   int n_in, int n_out, int ncols, void* stream) {
+    auto& reg = head_soa_registry();
+    if (reg.empty()) return false;
+    const auto it = reg.find(weights);
+    if (it == reg.end() || it->second.type != ggml_type || it->second.n_in != n_in || it->second.n_out != n_out)
+        return false;
+    validate_shape(n_in, ncols, 256);
+    validate_pointer(x_q8_1);
+    validate_pointer(y);
+    validate_stream(stream);
+    const auto* w = static_cast<const uint8_t*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const auto s = static_cast<cudaStream_t>(stream);
+    const unsigned grid = unsigned(((n_out >> 6) + 3) / 4);
+    if (ggml_type == 14) {
+        switch (ncols) {
+            case 1: gfx906_q6k_soa_kernel<1, false><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+            case 2: gfx906_q6k_soa_kernel<2, true><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+            case 3: gfx906_q6k_soa_kernel<3, true><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+            case 4: gfx906_q6k_soa_kernel<4, true><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+            case 5: gfx906_q6k_soa_kernel<5, true><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+            case 6: gfx906_q6k_soa_kernel<6, true><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+            case 7: gfx906_q6k_soa_kernel<7, true><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+            case 8: gfx906_q6k_soa_kernel<8, true><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+            default: return false;
+        }
+    } else if (ggml_type == 13) {
+        switch (ncols) {
+            case 1: gfx906_q5k_soa_kernel<1><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+            case 2: gfx906_q5k_soa_kernel<2><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+            case 3: gfx906_q5k_soa_kernel<3><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+            case 4: gfx906_q5k_soa_kernel<4><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+            case 5: gfx906_q5k_soa_kernel<5><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+            case 6: gfx906_q5k_soa_kernel<6><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+            case 7: gfx906_q5k_soa_kernel<7><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+            case 8: gfx906_q5k_soa_kernel<8><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+            default: return false;
+        }
+    } else {
+        return false;
+    }
+    launch_check();
+    return true;
+}
+#endif
+
+} // namespace
+
+bool native_head_soa_enabled() {
+#if defined(STRATA_HIP_GFX906)
+    static const bool on = [] {
+        if (!g_mmvq_fast) return false;   // BIT_EXACT=1 sets STRATA_MMVQ_FAST=0
+        const char* v = std::getenv("STRATA_HEAD_SOA");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
+bool native_head_soa_eligible(int ggml_type, int n_in, int n_out) {
+#if defined(STRATA_HIP_GFX906)
+    return (ggml_type == 14 || ggml_type == 13) && n_in > 0 && (n_in % 256) == 0 && n_out >= 4096 && (n_out % 64) == 0;
+#else
+    (void) ggml_type; (void) n_in; (void) n_out;
+    return false;
+#endif
+}
+
+void native_head_soa_pack_tile_host(int ggml_type, const void* gguf_64rows, void* soa_tile, int n_in) {
+    const int nb = n_in / 256;
+    auto* out = static_cast<uint8_t*>(soa_tile);
+    if (ggml_type == 14) {
+        const auto* src = static_cast<const Q6KBlock*>(gguf_64rows);
+        for (int kbx = 0; kbx < nb; ++kbx) {
+            uint8_t* blk = out + std::size_t(kbx) * 13440u;
+            for (int r = 0; r < 64; ++r) {
+                const Q6KBlock& b = src[std::size_t(r) * nb + kbx];
+                std::memcpy(blk + r * 2, &b.d, 2);
+                std::memcpy(blk + 128 + r * 16, b.scales, 16);
+                for (int p = 0; p < 4; ++p) {
+                    const int h = p >> 1, s = p & 1;
+                    uint8_t* ch = blk + 1152 + p * 3072;
+                    std::memcpy(ch + r * 16, b.ql + h * 64 + s * 16, 16);
+                    std::memcpy(ch + 1024 + r * 16, b.ql + h * 64 + 32 + s * 16, 16);
+                    std::memcpy(ch + 2048 + r * 16, b.qh + h * 32 + s * 16, 16);
+                }
+            }
+        }
+    } else if (ggml_type == 13) {
+        const auto* src = static_cast<const Q5KBlock*>(gguf_64rows);
+        for (int kbx = 0; kbx < nb; ++kbx) {
+            uint8_t* blk = out + std::size_t(kbx) * 11264u;
+            for (int r = 0; r < 64; ++r) {
+                const Q5KBlock& b = src[std::size_t(r) * nb + kbx];
+                std::memcpy(blk + r * 16, &b.dm, 4);
+                std::memcpy(blk + r * 16 + 4, b.scales, 12);
+                std::memcpy(blk + 1024 + r * 16, b.qh, 16);
+                std::memcpy(blk + 2048 + r * 16, b.qh + 16, 16);
+                for (int c = 0; c < 8; ++c) std::memcpy(blk + 3072 + c * 1024 + r * 16, b.qs + c * 16, 16);
+            }
+        }
+    }
+}
+
+void native_head_soa_register(const void* dev_weights, int ggml_type, int n_in, int n_out) {
+    head_soa_registry()[dev_weights] = HeadSoaEntry{ggml_type, n_in, n_out};
+}
+
+void native_head_soa_unregister(const void* dev_weights) {
+    head_soa_registry().erase(dev_weights);
+}
+
+bool native_head_soa_registered(const void* dev_weights) {
+    auto& reg = head_soa_registry();
+    return !reg.empty() && reg.count(dev_weights) > 0;
+}
+
+bool native_head_soa_gather_rows(const void* dev_weights, const int32_t* ids_dev, int64_t n_rows, void* dst_gguf_dev,
+                                 void* stream) {
+#if defined(STRATA_HIP_GFX906)
+    auto& reg = head_soa_registry();
+    const auto it = reg.find(dev_weights);
+    if (it == reg.end() || !ids_dev || !dst_gguf_dev || n_rows <= 0) return false;
+    const int nb = it->second.n_in / 256;
+    const int64_t total = n_rows * nb;
+    const unsigned grid = unsigned((total + 255) / 256);
+    const auto s = static_cast<cudaStream_t>(stream);
+    if (it->second.type == 14) {
+        gfx906_q6k_soa_gather_kernel<<<grid, 256, 0, s>>>(static_cast<const uint8_t*>(dev_weights), nb, ids_dev, n_rows,
+                                                          static_cast<Q6KBlock*>(dst_gguf_dev));
+    } else if (it->second.type == 13) {
+        gfx906_q5k_soa_gather_kernel<<<grid, 256, 0, s>>>(static_cast<const uint8_t*>(dev_weights), nb, ids_dev, n_rows,
+                                                          static_cast<Q5KBlock*>(dst_gguf_dev));
+    } else {
+        return false;
+    }
+    launch_check();
+    return true;
+#else
+    (void) dev_weights; (void) ids_dev; (void) n_rows; (void) dst_gguf_dev; (void) stream;
+    return false;
+#endif
+}
+
 void native_mmvq_set_multi_exact(bool exact) { g_multi_exact = exact; }
 bool native_mmvq_multi_exact() { return g_multi_exact; }
 void native_mmvq_set_b6_rows(int mode) { g_b6_rows = mode; }
@@ -4476,6 +4926,9 @@ void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_
 
 void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_HIP_GFX906)
+    if (head_soa_mmvq(13, weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;
+#endif
     validate_shape(n_in, ncols, QK);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
     validate_pointer(weights);
@@ -4766,6 +5219,9 @@ void native_q4_k_f32(const void* weights, const float* x, void* scratch_q8_1,
 void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
     if (q6_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q6_PACKED=1 heads
+#if defined(STRATA_HIP_GFX906)
+    if (head_soa_mmvq(14, weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;
+#endif
     validate_shape(n_in, ncols, 256);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
     validate_pointer(weights);

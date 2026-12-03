@@ -18,12 +18,12 @@
 #    REASONING_CLOSE_RETRY=1 (#1053: 未闭合 </think> 吐 EOS 时自动补 </think> 续写答案)  EXACT_REPLY_CACHE=1 (多轮 Agent 精确复用生成 token IDs 防 GDN 重读)  DEFAULT_TEMP=0.6 (合并 qwen4exp 0.6/0.95/20; 设 none 用 1.0)
 #    VISION=cpu|off (默认 cpu: 0 显存占用, 20C Xeon 原生 AVX2 编码)  VISION_THREADS=18  VISION_MAX_TOKENS=1024  NR_HUGEPAGES=24200 (47.3 GiB 2MB 静态大页承载 CPU 专家池)
 #    MI50_OC_PROFILE=ultra|balanced|stock (perf-max 时默认 ultra: 1850/1175MHz 275W 1050mV + FCLK=1278MHz)
-#    Stage 10 默认零损解码 + 满速预填充档 (256K FP16-KV + 逐比特零损解码核 + 零溢出 XOR-Swizzle BF16 HC + Verify 1:20 2:18 4:22 8:33 ms + 108.6K NIAH 1083/85 tok/s):
-#      KV_TYPE=fp16 GFX906_ATTN_F16=1 GR_SPLIT=1 GR_GFX906_BF16=3 FUSE_HEAD_GR=1 LFUSE=1 MMVQ_FAST=1 Q2_BITPLANE=1 TOPK_SPLIT=1
+#    Stage 11 默认零损解码 + 满速预填充档 (256K FP16-KV + 64行 SoA 248K lm_head + Wave64 DPP DFlash2 + RG=8 GDN + 原生 gfx906 v_dot2 HC 双核 + PREFILL_CPU_SHARE=auto):
+#      KV_TYPE=fp16 PREFILL_CPU_SHARE=auto HEAD_SOA=1 GDN_RG8=1 HC_UPMIX=1 HC_DOWN_FUSE=1 GFX906_ATTN_F16=1 GR_SPLIT=1 GR_GFX906_BF16=3 FUSE_HEAD_GR=1 LFUSE=1 MMVQ_FAST=1 Q2_BITPLANE=1 TOPK_SPLIT=1
 #      PROMPT_F16=1 GFX906_PROMPT_ATTN=1 PA_FAST=0 I8_TM=0 HIP_SWIGLU_FUSED=1 DENSE_I8=1 DENSE_I8_BLK=128 GDN_CHUNKED=1
 #      SHORT_READ=128 PREFILL_STAGE_GRP=256 PREFILL_STAGED_SPARSE_EV=1 MMQ_TIER_SORT=1 IDLE_ADAPT_DRAIN=1 ADAPT_KMISS=2,4 PROMPT_TAIL=1 ADAPT_EVERY=8 ADAPT_SWAPS=48
-#    显式 opt-in 开关: PREFILL_CPU_SHARE=auto (中短增量预填充 -18%~-31% TTFT 零损)  LOOKUP_CHAIN=8 (代码编辑 +1.6% 零损)  PA_FAST=1 (长文预填充 +4.8%)  KV_TYPE=k8t4 (省 61% KV RAM +241 槽, 108K NIAH PASS)  DETERMINISTIC=1
-#    纯 FP16 预填充可选: DENSE_I8=0 (~850-920 tok/s, KL=0.000161); 全链路参考回退: BIT_EXACT=1 (关闭全部近似与重排核)
+#    显式 opt-in 开关: KV_TYPE=k8t4 (Stage 11.7 原生 gfx906 解码+预填充核: 省 61% KV RAM +247 槽, 114.5K NIAH PASS, 预填充仅 -2.4%)  GDN_STATE_FP16=1 (Track-2 激进实验: 动态缩放 FP16 GDN 状态, 36L Commit -24%~-45%, 114.5K NIAH PASS)  LOOKUP_CHAIN=8  PA_FAST=1  DETERMINISTIC=1
+#    纯 FP16 预填充可选: DENSE_I8=0 (~850-920 tok/s, KL=0.000161); 全链路参考回退: BIT_EXACT=1 (关闭全部近似与重排核, 含 STRATA_BIT_EXACT=1)
 #    DECODE_TIMING=0  PREFILL_TIMING=0
 # =============================================================================
 set -euo pipefail
@@ -156,7 +156,12 @@ SHORT_READ="${SHORT_READ:-128}"
 PREFILL_STAGE_GRP="${PREFILL_STAGE_GRP:-256}"
 PREFILL_STAGED_SPARSE_EV="${PREFILL_STAGED_SPARSE_EV:-1}"
 MMQ_TIER_SORT="${MMQ_TIER_SORT:-1}"
-PREFILL_CPU_SHARE="${PREFILL_CPU_SHARE:-0}"
+PREFILL_CPU_SHARE="${PREFILL_CPU_SHARE:-auto}"
+HEAD_SOA="${HEAD_SOA:-1}"
+GDN_RG8="${GDN_RG8:-1}"
+HC_UPMIX="${HC_UPMIX:-1}"
+HC_DOWN_FUSE="${HC_DOWN_FUSE:-1}"
+GDN_STATE_FP16="${GDN_STATE_FP16:-0}"
 IDLE_ADAPT_DRAIN="${IDLE_ADAPT_DRAIN:-1}"
 ADAPT_KMISS="${ADAPT_KMISS:-2,4}"
 PROMPT_TAIL="${PROMPT_TAIL:-1}"
@@ -204,6 +209,12 @@ if [[ "$BIT_EXACT" == "1" ]]; then
   Q2_BITPLANE=0
   ATTN_DOT2=0
   TOPK_SPLIT=0
+  PREFILL_CPU_SHARE=0
+  HEAD_SOA=0
+  GDN_RG8=0
+  HC_UPMIX=0
+  HC_DOWN_FUSE=0
+  GDN_STATE_FP16=0
 fi
 
 RUN_DIR="$WORK_ROOT/run"
@@ -279,6 +290,11 @@ cfg = {
   "backend": "hip",
   "env": {
     "STRATA_PREFILL_CPU_SHARE": "${PREFILL_CPU_SHARE}",
+    "STRATA_HEAD_SOA": "${HEAD_SOA}",
+    "STRATA_GDN_RG8": "${GDN_RG8}",
+    "STRATA_HC_UPMIX": "${HC_UPMIX}",
+    "STRATA_HC_DOWN_FUSE": "${HC_DOWN_FUSE}",
+    "STRATA_GDN_STATE_FP16": "${GDN_STATE_FP16}",
     "STRATA_ROUTE_TAIL_SKIP": "0",
     "STRATA_ADAPT_OVERLAP": "0",
     "STRATA_NAN_GUARD": "1",
@@ -339,6 +355,8 @@ cfg = {
     "STRATA_DF2_LOOKUP_SKIP": "${DF2_LOOKUP_SKIP}",
   }
 }
+if "${BIT_EXACT}" == "1":
+  cfg["env"]["STRATA_BIT_EXACT"] = "1"
 if "${EXPERT_PROFILE_SAVE}" == "1":
   cfg["args"].extend(["--expert-profile-save", "${learned_prof_ctr}"])
 if "${DF2_HEAD}":

@@ -998,7 +998,34 @@ inline bool dense_i8_upmix_req() {
     return v;
 }
 inline bool hc_upmix() {
-    static const bool v = [] { const char* e = std::getenv("STRATA_HC_UPMIX"); return e != nullptr && e[0] == '1'; }();
+    static const bool v = [] {
+        if (const char* be = std::getenv("STRATA_BIT_EXACT"); be != nullptr && be[0] == '1') return false;
+        const char* e = std::getenv("STRATA_HC_UPMIX");
+#if defined(STRATA_HIP_GFX906)
+        if (e == nullptr || e[0] == '\0') return true;
+#endif
+        return e != nullptr && e[0] == '1';
+    }();
+    return v;
+}
+// Stage 11.6 (gfx906): fused HC down (10240->320) + SiLU -> lo16 AND inject (10240->4) -> inj in one pass over xn16.
+// Default ON on gfx906 (disabled under STRATA_BIT_EXACT=1 or STRATA_HC_DOWN_FUSE=0).
+inline bool hc_down_fuse() {
+    static const bool v = [] {
+        if (const char* be = std::getenv("STRATA_BIT_EXACT"); be != nullptr && be[0] == '1') return false;
+        const char* e = std::getenv("STRATA_HC_DOWN_FUSE");
+#if defined(STRATA_HIP_GFX906)
+        if (e == nullptr || e[0] == '\0') return true;
+#endif
+        return e != nullptr && e[0] == '1';
+    }();
+    return v;
+}
+inline int64_t hc_down_fuse_min_t() {
+    static const int64_t v = [] {
+        const char* e = std::getenv("STRATA_HC_DOWN_FUSE_MIN_T");
+        return e != nullptr && e[0] != '\0' ? (int64_t) std::atoll(e) : (int64_t) 2048;
+    }();
     return v;
 }
 // CUDA: the fused read only on chunks of 33+ tokens - below that cuBLAS's up GEMM takes another kernel, rounding-level
@@ -5133,11 +5160,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 normed = false;
                 pt.mark(kPfHcDown, cs);   // STRATA_PREFILL_TIMING: the hyper-connection read's parts on their own lines (norm stays on "hc read")
                 bool hcd = false;
+                bool hcd_silu = false;
                 bool hdown = false;
-                if (wd->q8_scale == nullptr && ldx != D && !pf_hcdown()) {   // not with STRATA_HC_REQ8's int8 rows   // STRATA_HCD_EXACT: the exact-order down kernel when hipBLASLt would take 1176 / 1177
+                if (wd->q8_scale == nullptr && wi->q8_scale == nullptr && hc_down_fuse() &&
+                    T >= std::max(pf_switch_min_t(), hc_down_fuse_min_t()) && ldx == D && !m.xn16_lo && !m.lo16_lo &&
+                    wd->kind == core::WeightKind::Bf16InF32 && wd->data && wd->ne0 == D && wd->ne1 == LR &&
+                    wi->kind == core::WeightKind::Bf16InF32 && wi->data && wi->ne0 == D && wi->ne1 == HC) {
+                    if (gr_down_silu_inj(m.xn16, (const uint16_t*) wd->data, (const uint16_t*) wi->data,
+                                         m.lo16, m.inj, T, m.cs)) {
+                        hcd = true;
+                        hcd_silu = true;
+                    }
+                }
+                if (!hcd && wd->q8_scale == nullptr && ldx != D && !pf_hcdown()) {   // not with STRATA_HC_REQ8's int8 rows   // STRATA_HCD_EXACT: the exact-order down kernel when hipBLASLt would take 1176 / 1177
                     hdown = wd->kind == core::WeightKind::Bf16InF32 && wd->data && wd->ne0 == D && wd->ne1 == LR &&
                             m.gemm.bf16_hcd_exact(m.xn16, ldx, (const uint16_t*) wd->data, m.lo, T, LR, D);
-                } else if (wd->q8_scale == nullptr && ldx != D) {
+                } else if (!hcd && wd->q8_scale == nullptr && ldx != D) {
                     if (wd->kind != core::WeightKind::Bf16InF32 || !wd->data || wd->ne0 != D || wd->ne1 != LR ||
                         wi->kind != core::WeightKind::Bf16InF32 || !wi->data || wi->ne0 != D || wi->ne1 != HC ||
                         !strata_pf_hcdown_bf16(m.xn16, ldx, (const uint16_t*) wd->data, (const uint16_t*) wi->data, LR,
@@ -5148,7 +5186,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     hcd = true;
                 }
                 if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
-                gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
+                if (!hcd_silu) gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
                 pt.mark(kPfHcUp, cs);
                 bool upmixed = false;
                 // on the FP16 prompt path (m.f16_io) lo16 holds FP16 bits (act16) and gr_upmix reads it on the FP16 matrix-core builtin (g_act_f16)
@@ -5223,6 +5261,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
                     const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
                     bool fused_gdn = false;
+                    const bool gdn_fp16 = strata::kernels::gdn_state_fp16_enabled();
+                    if (gdn_fp16 && p0 > 0) strata::kernels::gdn_state_unpack_fp16(state, (int) HV, m.cs);
 #if defined(STRATA_USE_HIP)
                     // gfx12, STRATA_GDN_CHUNKED=1: conv and recurrence together, the conv output as FP16 (their time then shows in "gdn conv+gates")
                     if (!kva_state_only)
@@ -5237,6 +5277,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     else
                         gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs,
                                        ld_y);
+                    if (gdn_fp16) strata::kernels::gdn_state_pack_fp16(state, (int) HV, m.cs);
                     pt.mark(kPfGdnOut, cs);
                     if (!kva_state_only)   // KVA: the out projection feeds only the residual write and the MoE half
                         if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, ld_y)) return false;
@@ -9392,6 +9433,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         pt.mark(kPfGdnConv, cs);
                         gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, cs);
                         bool fused_gdn = false;
+                        const bool gdn_fp16 = strata::kernels::gdn_state_fp16_enabled();
+                        if (gdn_fp16 && p0 > 0) strata::kernels::gdn_state_unpack_fp16(state, (int) HV, cs);
 #if defined(STRATA_USE_HIP)
                         fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
                                                               (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, 0);
@@ -9400,6 +9443,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         pt.mark(kPfGdnRec, cs);
                         if (!fused_gdn)
                             gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, cs);
+                        if (gdn_fp16) strata::kernels::gdn_state_pack_fp16(state, (int) HV, cs);
                         pt.mark(kPfGdnOut, cs);
                         if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err)) return false;
                         ++gdn_index;

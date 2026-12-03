@@ -55,6 +55,7 @@ const Case CASES[] = {
     {"shexp down IQ4_NL", 20, 640, 2560, 32, 18, {0, -1}},
     {"router BF16", 30, 2560, 512, 1, 2, {-1, -1}},
     {"head Q5_K", 13, 2560, 248320, 256, 176, {0, 2}},
+    {"head Q6_K", 14, 2560, 248320, 256, 210, {208, -1}},
 };
 const int WIDTHS[] = {1, 2, 3, 4, 5, 8};
 
@@ -116,8 +117,191 @@ double median_ms(const Case& c, const Buf& b, int ncols, int reps, cudaStream_t 
 
 }  // namespace
 
+int run_soa_bench(int reps) {
+    cudaSetDevice(0);
+    cudaStream_t s;
+    if (!ck(cudaStreamCreate(&s), "stream")) return 1;
+    std::vector<cudaEvent_t> ev((size_t) 2 * reps);
+    for (auto& e : ev) cudaEventCreate(&e);
+    const Case head_cases[] = {
+        {"head Q6_K", 14, 2560, 248320, 256, 210, {208, -1}},
+        {"head Q5_K", 13, 2560, 248320, 256, 176, {0, 2}},
+    };
+    const int widths[] = {1, 2, 3, 4, 5, 7, 8};
+    int fails = 0;
+    for (const Case& c : head_cases) {
+        std::mt19937 rng(77u + (unsigned) c.type * 131u + (unsigned) c.n_out);
+        const size_t wbytes = K::native_mmvq_weight_bytes(c.type, c.n_in, c.n_out);
+        std::vector<uint8_t> w_gguf(wbytes), w_soa(wbytes);
+        for (auto& x : w_gguf) x = (uint8_t) (rng() & 0xff);
+        const size_t nb = (size_t) c.n_out * (size_t) (c.n_in / c.block_elems);
+        for (size_t k = 0; k < nb; ++k)
+            for (int at : c.scale_at)
+                if (at >= 0) {
+                    const uint16_t h = sane_half(rng);
+                    std::memcpy(&w_gguf[k * (size_t) c.block_bytes + (size_t) at], &h, 2);
+                }
+        const size_t tile_b = 64ull * (size_t) (c.n_in / c.block_elems) * (size_t) c.block_bytes;
+        const int n_tiles = c.n_out / 64;
+        for (int tg = 0; tg < n_tiles; ++tg)
+            K::native_head_soa_pack_tile_host(c.type, w_gguf.data() + (size_t) tg * tile_b,
+                                              w_soa.data() + (size_t) tg * tile_b, c.n_in);
+        void *d_gguf = nullptr, *d_soa = nullptr, *d_xq = nullptr;
+        float *d_xf = nullptr, *d_yg = nullptr, *d_ys = nullptr;
+        std::vector<float> x((size_t) 8 * c.n_in);
+        std::normal_distribution<float> nx(0.f, 1.f);
+        for (auto& v : x) v = nx(rng);
+        ck(cudaMalloc(&d_gguf, wbytes), "d_gguf");
+        ck(cudaMalloc(&d_soa, wbytes), "d_soa");
+        ck(cudaMemcpy(d_gguf, w_gguf.data(), wbytes, cudaMemcpyHostToDevice), "cp gguf");
+        ck(cudaMemcpy(d_soa, w_soa.data(), wbytes, cudaMemcpyHostToDevice), "cp soa");
+        ck(cudaMalloc(&d_xf, x.size() * 4), "d_xf");
+        ck(cudaMemcpy(d_xf, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "cp x");
+        ck(cudaMalloc(&d_xq, K::native_q8_1_bytes(c.n_in, 8)), "d_xq");
+        K::quantize_q8_1_rows(d_xf, 8, c.n_in, d_xq, s);
+        ck(cudaMalloc(&d_yg, (size_t) 8 * c.n_out * 4), "d_yg");
+        ck(cudaMalloc(&d_ys, (size_t) 8 * c.n_out * 4), "d_ys");
+        K::native_head_soa_register(d_soa, c.type, c.n_in, c.n_out);
+
+        // Verify gather_rows round-trip bitwise equality on 1024 random rows
+        std::vector<int32_t> h_ids(1024);
+        for (auto& id : h_ids) id = (int32_t) (rng() % (unsigned) c.n_out);
+        int32_t* d_ids = nullptr;
+        uint8_t* d_gath = nullptr;
+        const size_t rb = wbytes / (size_t) c.n_out;
+        ck(cudaMalloc(&d_ids, h_ids.size() * 4), "d_ids");
+        ck(cudaMalloc(&d_gath, h_ids.size() * rb), "d_gath");
+        ck(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * 4, cudaMemcpyHostToDevice), "cp ids");
+        const bool g_ok = K::native_head_soa_gather_rows(d_soa, d_ids, (int64_t) h_ids.size(), d_gath, s);
+        ck(cudaStreamSynchronize(s), "sync gather");
+        std::vector<uint8_t> h_gath(h_ids.size() * rb);
+        ck(cudaMemcpy(h_gath.data(), d_gath, h_gath.size(), cudaMemcpyDeviceToHost), "cp gath");
+        int g_bad = !g_ok;
+        for (size_t i = 0; i < h_ids.size() && !g_bad; ++i)
+            if (std::memcmp(h_gath.data() + i * rb, w_gguf.data() + (size_t) h_ids[i] * rb, rb) != 0) ++g_bad;
+        cudaFree(d_ids); cudaFree(d_gath);
+
+        // Compute exact FP64 reference on first 1024 rows for col 0 to verify true FP32 accuracy vs FP64
+        auto half_to_f64 = [](uint16_t h) -> double {
+            const int s = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023;
+            if (e == 0) return (s ? -1.0 : 1.0) * std::ldexp((double) m, -24);
+            if (e == 31) return 0.0;
+            return (s ? -1.0 : 1.0) * std::ldexp((double) (1024 + m), e - 25);
+        };
+        std::vector<uint8_t> h_xq(K::native_q8_1_bytes(c.n_in, 8));
+        ck(cudaMemcpy(h_xq.data(), d_xq, h_xq.size(), cudaMemcpyDeviceToHost), "cp xq");
+        const int n_chk = 1024;
+        std::vector<double> ref64((size_t) n_chk, 0.0);
+        const int nb_row = c.n_in / 256;
+        for (int r = 0; r < n_chk; ++r) {
+            double acc = 0.0;
+            for (int kb = 0; kb < nb_row; ++kb) {
+                const uint8_t* wb = w_gguf.data() + ((size_t) r * nb_row + kb) * c.block_bytes;
+                if (c.type == 14) {
+                    uint16_t dh; std::memcpy(&dh, wb + 208, 2);
+                    const double d = half_to_f64(dh);
+                    const uint8_t* ql = wb;
+                    const uint8_t* qh = wb + 128;
+                    const int8_t* sc = reinterpret_cast<const int8_t*>(wb + 192);
+                    for (int h = 0; h < 2; ++h) {
+                        for (int l = 0; l < 32; ++l) {
+                            const int is = l / 16;
+                            const int q1 = int((ql[h * 64 + l] & 0xF) | (((qh[h * 32 + l] >> 0) & 3) << 4)) - 32;
+                            const int q2 = int((ql[h * 64 + l + 32] & 0xF) | (((qh[h * 32 + l] >> 2) & 3) << 4)) - 32;
+                            const int q3 = int((ql[h * 64 + l] >> 4) | (((qh[h * 32 + l] >> 4) & 3) << 4)) - 32;
+                            const int q4 = int((ql[h * 64 + l + 32] >> 4) | (((qh[h * 32 + l] >> 6) & 3) << 4)) - 32;
+                            const int qs_vals[4] = {q1, q2, q3, q4};
+                            for (int g = 0; g < 4; ++g) {
+                                const uint8_t* xb = h_xq.data() + (size_t) (kb * 8 + h * 4 + g) * 36;
+                                uint16_t xd; std::memcpy(&xd, xb, 2);
+                                const double d8 = half_to_f64(xd);
+                                const int8_t xv = (int8_t) xb[4 + l];
+                                acc += d * (double) sc[h * 8 + g * 2 + is] * d8 * (double) (qs_vals[g] * xv);
+                            }
+                        }
+                    }
+                } else {
+                    uint16_t dm0, dm1; std::memcpy(&dm0, wb, 2); std::memcpy(&dm1, wb + 2, 2);
+                    const double d = half_to_f64(dm0), dm = half_to_f64(dm1);
+                    const uint8_t* scales = wb + 4;
+                    const uint8_t* qh = wb + 16;
+                    const uint8_t* qs = wb + 48;
+                    for (int sb = 0; sb < 8; ++sb) {
+                        int sc_i, mn_i;
+                        if (sb < 4) { sc_i = scales[sb] & 63; mn_i = scales[sb + 4] & 63; }
+                        else { sc_i = (scales[sb + 4] & 0xf) | ((scales[sb - 4] >> 6) << 4); mn_i = (scales[sb + 4] >> 4) | ((scales[sb] >> 6) << 4); }
+                        const uint8_t* xb = h_xq.data() + (size_t) (kb * 8 + sb) * 36;
+                        uint16_t xd; std::memcpy(&xd, xb, 2);
+                        const double d8 = half_to_f64(xd);
+                        const int c_off = (sb >> 1) * 32, shift = (sb & 1) * 4;
+                        for (int l = 0; l < 32; ++l) {
+                            const int q = ((qs[c_off + l] >> shift) & 0xF) | (((qh[l] >> sb) & 1) << 4);
+                            const int8_t xv = (int8_t) xb[4 + l];
+                            acc += (d * sc_i * q - dm * mn_i) * d8 * (double) xv;
+                        }
+                    }
+                }
+            }
+            ref64[r] = acc;
+        }
+
+        std::printf("\n=== Stage 11.2 In-Place SoA %s (%.2f MB, gather=%s) ===\n",
+                    c.name, double(wbytes) / 1e6, g_bad ? "FAIL" : "BITWISE_OK");
+        if (g_bad) ++fails;
+        std::printf("%-6s %9s %9s %9s %9s %8s %11s %11s %11s\n",
+                    "cols", "GGUF ms", "SoA ms", "GGUF GB/s", "SoA GB/s", "speedup", "SoA-GGUF", "SoA-FP64", "GGUF-FP64");
+        auto bench_one = [&](void* wptr, float* yptr, int nc) {
+            for (int r = 0; r < 10; ++r) K::native_mmvq(c.type, wptr, d_xq, yptr, c.n_in, c.n_out, nc, s);
+            for (int r = 0; r < reps; ++r) {
+                cudaEventRecord(ev[(size_t) 2 * r], s);
+                K::native_mmvq(c.type, wptr, d_xq, yptr, c.n_in, c.n_out, nc, s);
+                cudaEventRecord(ev[(size_t) 2 * r + 1], s);
+            }
+            cudaStreamSynchronize(s);
+            std::vector<float> t((size_t) reps);
+            for (int r = 0; r < reps; ++r) cudaEventElapsedTime(&t[(size_t) r], ev[(size_t) 2 * r], ev[(size_t) 2 * r + 1]);
+            std::nth_element(t.begin(), t.begin() + reps / 2, t.end());
+            return (double) t[(size_t) reps / 2];
+        };
+        for (int nc : widths) {
+            const double tg = bench_one(d_gguf, d_yg, nc);
+            const double ts = bench_one(d_soa, d_ys, nc);
+            std::vector<float> hg((size_t) nc * c.n_out), hs((size_t) nc * c.n_out);
+            ck(cudaMemcpy(hg.data(), d_yg, hg.size() * 4, cudaMemcpyDeviceToHost), "cp yg");
+            ck(cudaMemcpy(hs.data(), d_ys, hs.size() * 4, cudaMemcpyDeviceToHost), "cp ys");
+            double max_abs = 0, rms_ref = 0, err_s64 = 0, err_g64 = 0;
+            int nonfin = 0;
+            for (size_t i = 0; i < hg.size(); ++i) {
+                if (!std::isfinite(hs[i])) { ++nonfin; continue; }
+                const double d = std::fabs((double) hs[i] - (double) hg[i]);
+                if (d > max_abs) max_abs = d;
+                rms_ref += (double) hg[i] * (double) hg[i];
+            }
+            rms_ref = std::sqrt(rms_ref / (double) hg.size());
+            for (int r = 0; r < n_chk; ++r) {
+                err_s64 = std::max(err_s64, std::fabs((double) hs[r] - ref64[r]));
+                err_g64 = std::max(err_g64, std::fabs((double) hg[r] - ref64[r]));
+            }
+            const double rel_rms = max_abs / std::max(1.0, rms_ref);
+            if (nonfin || rel_rms > 1e-4 || err_s64 > std::max(1e-2, 4.0 * err_g64)) ++fails;
+            std::printf("%-6d %9.4f %9.4f %9.1f %9.1f %7.2fx %11.3e %11.3e %11.3e%s\n",
+                        nc, tg, ts, (double(wbytes) / 1e6) / tg, (double(wbytes) / 1e6) / ts,
+                        tg / ts, max_abs, err_s64, err_g64, nonfin ? " NONFIN" : "");
+        }
+        K::native_head_soa_unregister(d_soa);
+        cudaFree(d_gguf); cudaFree(d_soa); cudaFree(d_xq); cudaFree(d_xf); cudaFree(d_yg); cudaFree(d_ys);
+    }
+    for (auto& e : ev) cudaEventDestroy(e);
+    cudaStreamDestroy(s);
+    std::printf("\nhead_soa_bench: %s (%d failures)\n", fails ? "FAILED" : "PASS", fails);
+    return fails ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc > 1 && std::strcmp(argv[1], "--soa") == 0) {
+        return run_soa_bench(argc > 2 ? std::max(10, std::atoi(argv[2])) : 50);
+    }
     const int reps = argc > 1 ? std::max(50, std::atoi(argv[1])) : 500;
     int n_dev = 0;
     if (!ck(cudaGetDeviceCount(&n_dev), "device count")) return 1;

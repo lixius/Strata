@@ -136,6 +136,17 @@ bool native_q6_k_packed_enabled();
 bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what);
 void native_q6_k_unpack(const void* weights);
 
+/// Stage 11.2 (gfx906 Wave64): In-Place 64-row SoA Tile Repack (+0 B permanent VRAM) for Q6_K (type 14) and
+/// Q5_K (type 13) LM heads. Default-ON on gfx906 when STRATA_HEAD_SOA != 0 and STRATA_MMVQ_FAST != 0.
+bool native_head_soa_enabled();
+bool native_head_soa_eligible(int ggml_type, int n_in, int n_out);
+void native_head_soa_pack_tile_host(int ggml_type, const void* gguf_64rows, void* soa_tile, int n_in);
+void native_head_soa_register(const void* dev_weights, int ggml_type, int n_in, int n_out);
+void native_head_soa_unregister(const void* dev_weights);
+bool native_head_soa_registered(const void* dev_weights);
+bool native_head_soa_gather_rows(const void* dev_weights, const int32_t* ids_dev, int64_t n_rows, void* dst_gguf_dev,
+                                 void* stream);
+
 void native_q8_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream);
 

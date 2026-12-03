@@ -393,7 +393,7 @@ int main() {
             max_vs_true = std::max(max_vs_true, (double) std::fabs(h_at_dec[i] - ref_true[i]));
             if (prm_took) max_prm_dec = std::max(max_prm_dec, (double) std::fabs(h_at_prm[i] - h_at_dec[i]));
         }
-#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_HIP_GFX906)
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
         const bool t4_ok = max_vs_true < 0.05 && (!prm_took || max_prm_dec < 5e-4);
 #else
         const bool t4_ok = prm_took && max_vs_true < 0.05 && max_prm_dec < 5e-4;
