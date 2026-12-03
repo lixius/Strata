@@ -184,6 +184,54 @@ int main(int argc, char**) {
         bad += cfg_bad;
     }
 
+    // ---- Stage 10.4: gated combine (hits_added_gated & multi_gated) bitwise against combine_multi_hits_gated
+    {
+        int gbad = 0, gcases = 0;
+        const int K = 10;
+        for (int n = 1; n <= 8; ++n) {
+            std::vector<float> parts((size_t) n * K * N), hits((size_t) n * K * N), merged((size_t) n * K * N);
+            std::vector<float> w((size_t) n * K), sh((size_t) n * N), sg((size_t) n);
+            std::vector<int32_t> dst;
+            for (int r = 0; r < n * K; ++r) {
+                const bool is_hit = ((r * 7 + n) % 3) != 0;
+                if (is_hit) dst.push_back(r);
+                for (int col = 0; col < N; ++col) {
+                    const float pv = is_hit ? 0.0f : gauss(rng);
+                    const float hv = is_hit ? gauss(rng) : gauss(rng) * 3.0f;   // non-hit rows in hits must be ignored
+                    parts[(size_t) r * N + col] = pv;
+                    hits[(size_t) r * N + col] = hv;
+                    merged[(size_t) r * N + col] = is_hit ? (0.0f + hv) : pv;
+                }
+            }
+            for (auto& v : w) v = (float) (rng() % 1000) / 1000.0f;
+            for (auto& v : sh) v = gauss(rng);
+            for (auto& v : sg) v = gauss(rng) * 2.0f;
+            int32_t cnt = (int32_t) dst.size();
+            if (dst.empty()) dst.push_back(0);
+            float *d_p = up(parts), *d_h = up(hits), *d_m = up(merged), *d_w = up(w), *d_s = up(sh), *d_g = up(sg);
+            int32_t *d_dst = up(dst), *d_cnt = up(std::vector<int32_t>{cnt});
+            float *d_o1 = nullptr, *d_o2 = nullptr, *d_oref = nullptr;
+            check(cudaMalloc(&d_o1, (size_t) n * N * 4), "o1");
+            check(cudaMalloc(&d_o2, (size_t) n * N * 4), "o2");
+            check(cudaMalloc(&d_oref, (size_t) n * N * 4), "oref");
+            native_moe_combine_multi_hits_added_gated(d_p, d_h, d_dst, d_cnt, d_w, d_s, d_g, d_o1, N, K, n, st);
+            native_moe_combine_multi_gated(d_m, d_w, d_s, d_g, d_o2, N, K, n, st);
+            native_moe_combine_multi_hits_gated(d_m, d_w, d_s, d_g, d_oref, N, K, n, st);
+            check(cudaDeviceSynchronize(), "sync");
+            const auto o1 = down(d_o1, (size_t) n * N), o2 = down(d_o2, (size_t) n * N), oref = down(d_oref, (size_t) n * N);
+            ++gcases;
+            if (std::memcmp(o1.data(), o2.data(), o1.size() * 4) != 0 ||
+                std::memcmp(o2.data(), oref.data(), o2.size() * 4) != 0) {
+                std::printf("    *** S10.4 gated combine n=%d differs from reference ***\n", n);
+                ++gbad;
+            }
+            cudaFree(d_p); cudaFree(d_h); cudaFree(d_m); cudaFree(d_w); cudaFree(d_s); cudaFree(d_g);
+            cudaFree(d_dst); cudaFree(d_cnt); cudaFree(d_o1); cudaFree(d_o2); cudaFree(d_oref);
+        }
+        std::printf("  %-52s %s (%d cases)\n", "S10.4 combine hits_added_gated + multi_gated", gbad ? "*** NO ***" : "bitwise", gcases);
+        bad += gbad;
+    }
+
     std::printf("\nnative_multi: %d failures\n", bad);
     if (bad) return 1;
     std::printf("native_multi_parity OK\n");
