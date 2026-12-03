@@ -5631,18 +5631,344 @@ __global__ void __launch_bounds__(THREADS, (T <= 4) ? 4 : ((T <= 7) ? 3 : 2)) gr
         }
 }
 
+// Stage 10.3 (GR_GFX906_BF16=3): gfx906 Wave64 zero-scratch zero-spill pure-FP32 BF16 HC read
+// - gr_norm_bf16_hcf_gfx906_kernel: reads R, bo_prev, w_norm ONCE, writes R_out & rs, writes L2-hot xn[T][D] (<=320 KB).
+// - gr_down_lds_hcf_gfx906_kernel: XOR-swizzled 16,384 B exact (<=4 CTAs/CU, 0 bank conflicts on read+write) TILE=512 LDS,
+//   KS=4 (1 stream/slice, 5 tiles), 4 Wave64s/CTA, 16-byte slc weight prefetch overlapped with LDS fill,
+//   sched_barrier-bounded live ranges (<=64/84 VGPR -> >=3 CTAs/CU = 180 >= 164 CTAs in 1 wave, 0 tail wave, 0 spill!).
+// - gr_mid_hcf_ks_gfx906_kernel (T>=3): 4-slice sum + SiLU + inject (VGPR=9, LDS=0).
+// - gr_up_hcf_gfx906_kernel: XOR-swizzled bank-conflict-free lo LDS, 16-byte slc PW=2 prefetch, VGPR<=42 (5w/SIMD), 0 spill.
+using gr906_u32x4 = unsigned int __attribute__((ext_vector_type(4), aligned(16)));
+using gr906_f32x4 = float __attribute__((ext_vector_type(4), aligned(16)));
+
+__device__ __forceinline__ uint4 gr906_ntload4(const uint4* p) {
+    const gr906_u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const gr906_u32x4*>(p));
+    return make_uint4(v.x, v.y, v.z, v.w);
+}
+
+__device__ __forceinline__ float gr906_dot4(float w0, float w1, float w2, float w3, const float4 x, float acc) {
+    acc = fmaf(w0, x.x, acc);
+    acc = fmaf(w1, x.y, acc);
+    acc = fmaf(w2, x.z, acc);
+    acc = fmaf(w3, x.w, acc);
+    return acc;
+}
+
+__device__ __forceinline__ float gr906_dot4v(float w0, float w1, float w2, float w3, const gr906_f32x4 x, float acc) {
+    acc = fmaf(w0, x[0], acc);
+    acc = fmaf(w1, x[1], acc);
+    acc = fmaf(w2, x[2], acc);
+    acc = fmaf(w3, x[3], acc);
+    return acc;
+}
+
+template <int T>
+__global__ void __launch_bounds__(THREADS, 4) gr_norm_bf16_hcf_gfx906_kernel(GrMulti m) {
+    static_assert(N == 2560 && THREADS == 256, "gr_norm_bf16_hcf_gfx906 geometry");
+    __shared__ float red[4];
+    __shared__ float s_rs;
+    const int tid = int(threadIdx.x), lane64 = tid & 63, w64 = tid >> 6;
+    const int k = int(blockIdx.x), c = int(blockIdx.y);
+    const FusedGrArgs& a = m.a[k];
+    const bool apply = a.apply;
+    const float gw = apply ? 2.0f * sigmoidf_(a.inj_prev[c] * (1.0f / float(HC))) : 0.0f;
+    const float4* R4 = reinterpret_cast<const float4*>(a.R + (size_t) c * N);
+    const float4* W4 = reinterpret_cast<const float4*>(a.w_norm + (size_t) c * N);
+    const float4* B4 = apply ? reinterpret_cast<const float4*>(a.bo_prev) : nullptr;
+    float4* Rout4 = apply ? reinterpret_cast<float4*>(a.R_out + (size_t) c * N) : nullptr;
+    float4* Xn4 = reinterpret_cast<float4*>(m.xn + (size_t) k * D + (size_t) c * N);
+
+    float ss = 0.0f;
+    auto load_one = [&](int idx4) -> float4 {
+        float4 r = R4[idx4];
+        if (apply) {
+            const float4 b = B4[idx4];
+            r.x = fmaf(b.x, gw, r.x); r.y = fmaf(b.y, gw, r.y);
+            r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
+            Rout4[idx4] = r;
+        }
+        ss = fmaf(r.x, r.x, fmaf(r.y, r.y, fmaf(r.z, r.z, fmaf(r.w, r.w, ss))));
+        const float4 w = W4[idx4];
+        return make_float4(r.x * w.x, r.y * w.y, r.z * w.z, r.w * w.w);
+    };
+    const float4 xv0 = load_one(tid);
+    const float4 xv1 = load_one(tid + 256);
+    float4 xv2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (tid < 128) xv2 = load_one(tid + 512);
+
+    const float vss = gr906_dpp_sum64(ss);
+    if (lane64 == 0) red[w64] = vss;
+    __syncthreads();
+    if (tid == 0) {
+        const float tot = (red[0] + red[1]) + (red[2] + red[3]);
+        const float rs = rsqrtf(tot * (1.0f / float(N)) + a.eps);
+        s_rs = rs;
+        a.rs[c] = rs;
+    }
+    __syncthreads();
+    const float rs = s_rs;
+    Xn4[tid] = make_float4(xv0.x * rs, xv0.y * rs, xv0.z * rs, xv0.w * rs);
+    Xn4[tid + 256] = make_float4(xv1.x * rs, xv1.y * rs, xv1.z * rs, xv1.w * rs);
+    if (tid < 128) Xn4[tid + 512] = make_float4(xv2.x * rs, xv2.y * rs, xv2.z * rs, xv2.w * rs);
+}
+
+// XOR-swizzled 16,384 B exact TILE=512 LDS, KS=4 (1 stream/slice, 5 tiles), 4 Wave64s/CTA x 2 rows/wave (164 CTAs),
+// 16-byte slc weight prefetch overlapped with LDS staging, dual-acc dependency-pinned ds_read_b128 (<=64/84 VGPR ->
+// >=3 CTAs/CU = 180 >= 164 CTAs in 1 wave, 0 tail wave, 0 spill, 0 scratch).
+template <int T>
+__global__ void __launch_bounds__(THREADS, (T <= 4) ? 4 : 3)
+gr_down_lds_hcf_gfx906_kernel(GrMulti m, int total_rows) {
+    constexpr int SL = D / 4;          // 2560 cols (1 stream)
+    constexpr int NT = SL / 512;       // 5 tiles of 512 cols
+    constexpr int ROW_STRIDE4 = D / 8; // 1280 uint4s per weight row
+    __shared__ alignas(16) float xs_a[T][256];
+    __shared__ alignas(16) float xs_b[T][256];
+
+    const int tid = int(threadIdx.x), lane = tid & 63, w64 = tid >> 6;
+    const int lane_xor = lane ^ 4;
+    const int sl = int(blockIdx.y);
+    const int row0 = (int(blockIdx.x) * 4 + w64) * 2;
+    const bool valid = (row0 < total_rows);
+
+    // Since LR=320 and HC=4 are even and row0 is even, row0 and row0+1 always live in the same matrix, ROW_STRIDE4 apart.
+    const uint16_t* wp0 = !valid
+                              ? (m.a[0].w_down + (size_t) sl * SL)
+                              : (row0 >= LR ? (m.a[0].w_inject + (size_t) (row0 - LR) * D + (size_t) sl * SL)
+                                            : (m.a[0].w_down + (size_t) row0 * D + (size_t) sl * SL));
+    const uint4* w4 = reinterpret_cast<const uint4*>(wp0) + lane;
+
+    uint4 w_cur0 = gr906_ntload4(w4);
+    uint4 w_cur1 = gr906_ntload4(w4 + ROW_STRIDE4);
+
+    float acc0[T], acc1[T];
+#pragma unroll
+    for (int k = 0; k < T; ++k) { acc0[k] = 0.0f; acc1[k] = 0.0f; }
+
+    const float4* xn_sl = reinterpret_cast<const float4*>(m.xn + (size_t) sl * SL);
+
+#pragma nounroll
+    for (int tl = 0; tl < NT; ++tl) {
+        const int t_off4 = tl * 128;
+#pragma nounroll
+        for (int i = tid; i < T * 128; i += THREADS) {
+            const int k = i >> 7, idx4 = i & 127, j = idx4 >> 1;
+            const float4 v = xn_sl[(size_t) k * (D / 4) + t_off4 + idx4];
+            if ((idx4 & 1) == 0) *reinterpret_cast<float4*>(&xs_a[k][j * 4]) = v;
+            else                 *reinterpret_cast<float4*>(&xs_b[k][(j ^ 4) * 4]) = v;
+        }
+        __syncthreads();
+
+        const uint4 wb0 = w_cur0, wb1 = w_cur1;
+        if (tl + 1 < NT) {
+            w_cur0 = gr906_ntload4(w4 + (tl + 1) * 64);
+            w_cur1 = gr906_ntload4(w4 + ROW_STRIDE4 + (tl + 1) * 64);
+        }
+
+        // Pin ds_read_b128 strictly in k order (depending on BOTH acc0[k-1] and acc1[k-1]) so only 1 float4 (4 VGPRs)
+        // of LDS data is live per step while preserving 16-byte ds_read_b128 alignment via __builtin_assume_aligned.
+        auto ld_a = [&](int k, float d0, float d1) -> gr906_f32x4 {
+            int off = lane * 4;
+#if defined(__gfx906__)
+            asm volatile("" : "+v"(off) : "v"(d0), "v"(d1));
+#else
+            (void) d0; (void) d1;
+#endif
+            return *reinterpret_cast<const gr906_f32x4*>(__builtin_assume_aligned(&xs_a[k][off], 16));
+        };
+        auto ld_b = [&](int k, float d0, float d1) -> gr906_f32x4 {
+            int off = lane_xor * 4;
+#if defined(__gfx906__)
+            asm volatile("" : "+v"(off) : "v"(d0), "v"(d1));
+#else
+            (void) d0; (void) d1;
+#endif
+            return *reinterpret_cast<const gr906_f32x4*>(__builtin_assume_aligned(&xs_b[k][off], 16));
+        };
+
+        const float a0 = __uint_as_float(wb0.x << 16), a1 = __uint_as_float(wb0.x & 0xffff0000u);
+        const float a2 = __uint_as_float(wb0.y << 16), a3 = __uint_as_float(wb0.y & 0xffff0000u);
+        const float b0 = __uint_as_float(wb1.x << 16), b1 = __uint_as_float(wb1.x & 0xffff0000u);
+        const float b2 = __uint_as_float(wb1.y << 16), b3 = __uint_as_float(wb1.y & 0xffff0000u);
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const gr906_f32x4 xa = (k == 0)
+                ? *reinterpret_cast<const gr906_f32x4*>(__builtin_assume_aligned(&xs_a[0][lane * 4], 16))
+                : ld_a(k, acc0[k - 1], acc1[k - 1]);
+            acc0[k] = gr906_dot4v(a0, a1, a2, a3, xa, acc0[k]);
+            acc1[k] = gr906_dot4v(b0, b1, b2, b3, xa, acc1[k]);
+        }
+        const float a4 = __uint_as_float(wb0.z << 16), a5 = __uint_as_float(wb0.z & 0xffff0000u);
+        const float a6 = __uint_as_float(wb0.w << 16), a7 = __uint_as_float(wb0.w & 0xffff0000u);
+        const float b4 = __uint_as_float(wb1.z << 16), b5 = __uint_as_float(wb1.z & 0xffff0000u);
+        const float b6 = __uint_as_float(wb1.w << 16), b7 = __uint_as_float(wb1.w & 0xffff0000u);
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const gr906_f32x4 xb = (k == 0)
+                ? ld_b(0, acc0[T - 1], acc1[T - 1])
+                : ld_b(k, acc0[k - 1], acc1[k - 1]);
+            acc0[k] = gr906_dot4v(a4, a5, a6, a7, xb, acc0[k]);
+            acc1[k] = gr906_dot4v(b4, b5, b6, b7, xb, acc1[k]);
+        }
+        if (tl + 1 < NT) __syncthreads();
+    }
+
+    if (valid) {
+        float* part = g_gr_part[m.slot];
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const float s0 = gr906_dpp_sum64(acc0[k]);
+            const float s1 = gr906_dpp_sum64(acc1[k]);
+            if (lane == k) {
+                part[((size_t) k * 4 + sl) * PR + row0] = s0;
+                part[((size_t) k * 4 + sl) * PR + row0 + 1] = s1;
+            }
+        }
+    }
+}
+
+template <int T, int KS>
+__global__ void __launch_bounds__(LR) gr_mid_hcf_ks_gfx906_kernel(GrMulti m) {
+    const float* part = g_gr_part[m.slot];
+    const int r = int(threadIdx.x);
+    const int k = int(blockIdx.x);
+    const float* pb = part + (size_t) k * KS * PR + r;
+    float sum = pb[0] + pb[PR];
+    if constexpr (KS == 4) sum += pb[2 * PR] + pb[3 * PR];
+    const float x = sum * (1.0f / float(HC));
+    m.a[k].lo[r] = x / (1.0f + __expf(-x));
+    if (r < HC && m.a[0].w_inject != nullptr) {
+        const float* ip = part + (size_t) k * KS * PR + LR + r;
+        float isum = ip[0] + ip[PR];
+        if constexpr (KS == 4) isum += ip[2 * PR] + ip[3 * PR];
+        m.a[k].inject_out[r] = isum;
+    }
+}
+
+template <int T, bool FUSED_MID, int KS>
+__global__ void __launch_bounds__(THREADS, 5) gr_up_hcf_gfx906_kernel(GrMulti m) {
+    static_assert(LR == 320 && HC == 4 && UP8_COLS == 8 && THREADS == 256, "gr_up_hcf_gfx906 geometry");
+    __shared__ alignas(16) float lo_a[T][LR / 2];   // even float4s
+    __shared__ alignas(16) float lo_b[T][LR / 2];   // odd  float4s (j^4 swizzled -> 0 bank conflicts, 0 padding)
+    __shared__ float g_out[T][HC][UP8_COLS];
+
+    const int tid = int(threadIdx.x);
+    const int d0 = int(blockIdx.x) * UP8_COLS;
+
+    if constexpr (FUSED_MID) {
+        const float* part = g_gr_part[m.slot];
+        for (int idx = tid; idx < T * LR; idx += THREADS) {
+            const int k = idx / LR, r = idx - k * LR;
+            const float* pb = part + (size_t) k * KS * PR + r;
+            float sum = pb[0] + pb[PR];
+            if constexpr (KS == 4) sum += pb[2 * PR] + pb[3 * PR];
+            const float x = sum * (1.0f / float(HC));
+            const float xv = x / (1.0f + __expf(-x));
+            if (blockIdx.x == 0) m.a[k].lo[r] = xv;
+            const int blk4 = r >> 2, sub4 = r & 3, j = blk4 >> 1;
+            if ((blk4 & 1) == 0) lo_a[k][j * 4 + sub4] = xv;
+            else                 lo_b[k][(j ^ 4) * 4 + sub4] = xv;
+        }
+        if (blockIdx.x == 0 && m.a[0].w_inject != nullptr && tid < T * HC) {
+            const int k = tid / HC, ir = tid - k * HC;
+            const float* ip = part + (size_t) k * KS * PR + LR + ir;
+            float isum = ip[0] + ip[PR];
+            if constexpr (KS == 4) isum += ip[2 * PR] + ip[3 * PR];
+            m.a[k].inject_out[ir] = isum;
+        }
+    } else {
+        for (int i = tid; i < T * (LR / 4); i += THREADS) {
+            const int k = i / (LR / 4);
+            const int idx4 = i - k * (LR / 4);
+            const int j = idx4 >> 1;
+            const float4 v = reinterpret_cast<const float4*>(m.a[k].lo)[idx4];
+            if ((idx4 & 1) == 0) *reinterpret_cast<float4*>(&lo_a[k][j * 4]) = v;
+            else                 *reinterpret_cast<float4*>(&lo_b[k][(j ^ 4) * 4]) = v;
+        }
+    }
+    __syncthreads();
+
+    const int row_id = tid >> 3;          // 0..31 (4 streams x 8 cols)
+    const int sc = row_id >> 3;           // 0..3
+    const int dd = row_id & 7;            // 0..7
+    const int sub8 = tid & 7;             // 0..7 (8 lanes/row x 8 bf16/uint4 = 64/iter -> 5 iters total)
+    const int sub8_xor = sub8 ^ 4;
+    const int r_idx = sc * N + d0 + dd;
+    const uint4* w_row4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) r_idx * LR);
+
+    const float xn_val = (sub8 < T) ? m.xn[(size_t) sub8 * D + r_idx] : 0.0f;
+    uint4 w_cur = gr906_ntload4(w_row4 + sub8);
+    uint4 w_nxt = gr906_ntload4(w_row4 + 8 + sub8);
+
+    float acc[T];
+#pragma unroll
+    for (int k = 0; k < T; ++k) acc[k] = 0.0f;
+
+#pragma nounroll
+    for (int it = 0; it < LR / 64; ++it) {
+        const uint4 wb = w_cur;
+        w_cur = w_nxt;
+        if (it + 2 < LR / 64) w_nxt = gr906_ntload4(w_row4 + (it + 2) * 8 + sub8);
+        const int l_off_a = (it * 8 + sub8) * 4;
+        const int l_off_b = (it * 8 + sub8_xor) * 4;
+        const float w0 = __uint_as_float(wb.x << 16), w1 = __uint_as_float(wb.x & 0xffff0000u);
+        const float w2 = __uint_as_float(wb.y << 16), w3 = __uint_as_float(wb.y & 0xffff0000u);
+#pragma unroll
+        for (int k = 0; k < T; ++k)
+            acc[k] = gr906_dot4(w0, w1, w2, w3, *reinterpret_cast<const float4*>(&lo_a[k][l_off_a]), acc[k]);
+        const float w4f = __uint_as_float(wb.z << 16), w5 = __uint_as_float(wb.z & 0xffff0000u);
+        const float w6 = __uint_as_float(wb.w << 16), w7 = __uint_as_float(wb.w & 0xffff0000u);
+#pragma unroll
+        for (int k = 0; k < T; ++k)
+            acc[k] = gr906_dot4(w4f, w5, w6, w7, *reinterpret_cast<const float4*>(&lo_b[k][l_off_b]), acc[k]);
+    }
+
+    float mine = 0.0f;
+#pragma unroll
+    for (int k = 0; k < T; ++k) {
+        const float dot = gr906_dpp_sum8(acc[k]);
+        if (sub8 == k) mine = dot;
+    }
+    if (sub8 < T) {
+        g_out[sub8][sc][dd] = xn_val * sigmoidf_(mine);
+    }
+    __syncthreads();
+
+    if (tid < T * UP8_COLS) {
+        const int k = tid >> 3, col = tid & 7;
+        m.a[k].mixed[d0 + col] = (g_out[k][0][col] + g_out[k][1][col] + g_out[k][2][col] + g_out[k][3][col]) * (1.0f / float(HC));
+    }
+    if (m.a[0].q8_mixed != nullptr) gr_q8_tail_n<4>(m, d0);
+}
+
 static int gr_gfx906_bf16_mode() {
     static const int mode = [] {
         const char* v = std::getenv("STRATA_GR_GFX906_BF16");
-        if (v == nullptr || v[0] == '\0') return 2;   // default 2: 100% pure-FP32 down + up; 1: Stage 9.5 fdot2; 0: off
+        if (v == nullptr || v[0] == '\0') return 3;   // 3: Stage 10.3 Wave64 HCF; 2: Stage 9.7 pure-FP32; 1: fdot2; 0: off
         const int x = std::atoi(v);
-        return x <= 0 ? 0 : (x == 1 ? 1 : 2);
+        return x <= 0 ? 0 : (x >= 3 ? 3 : x);
     }();
     return mode;
 }
 
 template <int T>
 static void launch_bf16_gfx906_t(const GrMulti& m, float* scratch, cudaStream_t st, unsigned long long* stamp_buf, int stamp_i0) {
+    if constexpr (T >= 2) {
+        if (gr_gfx906_bf16_mode() == 3) {
+            gr_norm_bf16_hcf_gfx906_kernel<T><<<dim3((unsigned) T, HC), THREADS, 0, st>>>(m);
+            if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
+            const int total_rows = LR + (m.a[0].w_inject != nullptr ? HC : 0);
+            gr_down_lds_hcf_gfx906_kernel<T><<<dim3((unsigned) ((total_rows + 7) / 8), 4u), THREADS, 0, st>>>(m, total_rows);
+            if constexpr (T <= 2) {
+                if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+                gr_up_hcf_gfx906_kernel<T, true, 4><<<UP8_BLOCKS, THREADS, 0, st>>>(m);
+            } else {
+                gr_mid_hcf_ks_gfx906_kernel<T, 4><<<(unsigned) T, LR, 0, st>>>(m);
+                if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+                gr_up_hcf_gfx906_kernel<T, false, 4><<<UP8_BLOCKS, THREADS, 0, st>>>(m);
+            }
+            return;
+        }
+    }
     auto align16 = [](size_t x) { return (x + 15u) & ~size_t(15u); };
     uint8_t* base = reinterpret_cast<uint8_t*>(scratch);
     size_t off = 0;
@@ -6180,15 +6506,6 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     // contract); off by default for that reason.
     static const bool split_on = std::getenv("STRATA_GR_SPLIT") && std::string(std::getenv("STRATA_GR_SPLIT")) == "1";
     if (split_on && a[0].s_down == nullptr) {   // its K-split down reads bf16 rows (not STRATA_HC_REQ8)
-        if (gr_gfx906_bf16_mode() > 0 && (LR == 320) && (D % Q8_906_SL8 == 0) && (N % 512 == 0) && (HC == 4) && (N % UP8_COLS == 0)) {
-            launch_bf16_gfx906(m, xn_scratch, st, stamp_buf, stamp_i0);
-            const cudaError_t eb = cudaGetLastError();
-            if (eb != cudaSuccess) {
-                std::fprintf(stderr, "fused_gr_read_multi bf16_gfx906: %s\n", cudaGetErrorString(eb));
-                std::exit(1);
-            }
-            return q8;
-        }
         m.slot = [&]() -> int {
             static std::mutex mu;
             static std::vector<std::pair<int, cudaStream_t>> seen;
@@ -6200,6 +6517,15 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
             seen.emplace_back(dev, st);
             return n;
         }();
+        if (gr_gfx906_bf16_mode() > 0 && (LR == 320) && (D % Q8_906_SL8 == 0) && (N % 512 == 0) && (HC == 4) && (N % UP8_COLS == 0)) {
+            launch_bf16_gfx906(m, xn_scratch, st, stamp_buf, stamp_i0);
+            const cudaError_t eb = cudaGetLastError();
+            if (eb != cudaSuccess) {
+                std::fprintf(stderr, "fused_gr_read_multi bf16_gfx906: %s\n", cudaGetErrorString(eb));
+                std::exit(1);
+            }
+            return q8;
+        }
         const bool fast = gr_fast();
         static const int norm_v = std::getenv("STRATA_GR_SPLIT_NORM") ? std::atoi(std::getenv("STRATA_GR_SPLIT_NORM")) : 2;
         if (norm_v == 1) gr_norm_split_kernel<<<dim3((unsigned) n_tok, HC), THREADS, 0, st>>>(m);
