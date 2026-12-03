@@ -9,19 +9,21 @@
 #    ./strata-714-upstream.sh stop | status | logs [engine] | build | perf-max | dpm-high
 #
 #  常用环境变量覆盖:
-#    QUANT=iq3_s  CTX=262144  KV_TYPE=fp16|int8 (默认 fp16 零损 KV)  KV_RESIDENT=32768  PORT=8081  HOST=127.0.0.1
+#    QUANT=iq3_s  CTX=262144  KV_TYPE=fp16|int8|k8t4|turbo4 (默认 fp16 零损 KV; k8t4/turbo4 为显式 opt-in 4-bit FWHT+Lloyd-Max KV)  KV_RESIDENT=32768  PORT=8081  HOST=127.0.0.1
 #    DRAFTING=auto|dflash2|mtp (默认 auto: 优先 Strata 微调版 DFlash2 strata1 pack，其次原版 DFlash2，最后回退 MTP)
-#    SPEC=8 (strata1 默认 8 -> 124+ tok/s 贪婪 / 85-97 tok/s 采样)  DRAFT_CONF=0.50  SPEC_MIN_P=0.7
+#    SPEC=8 (strata1 默认 8 -> 107-127+ tok/s 编程 / 110.9 tok/s @ 38.5K / 85.0 tok/s @ 108.6K)  DRAFT_CONF=0.50  SPEC_MIN_P=0.7
 #    DF2_PROB=1 (选择器无损拒绝采样)  DF2_PROB_CONF=0.60  DF2_PROB_DT=1.0  DF2_MIN_T=2  DF2_LOOKUP_SKIP=8  DF2_HEAD=native (248K 全词表 + 省 213 MiB 显存 -> +109 专家槽)
 #    EXPERT_PROFILE_SAVE=1 (#477: 周期/退出保存自适应热点专家画像到 /work/run/learned-expert-profile.bin，下次重启直接热启动)
 #    POOL_WORKERS=18  AUX_CPUS=19,39  PLE_IO=ram  VRAM_RESERVE_MIB=656  CONV_CACHE_MIB=32768  CONV_CACHE_SLOTS=48  CONV_SPILL_MIB=204800  CONV_SPILL_PERSIST=1
 #    REASONING_CLOSE_RETRY=1 (#1053: 未闭合 </think> 吐 EOS 时自动补 </think> 续写答案)  EXACT_REPLY_CACHE=1 (多轮 Agent 精确复用生成 token IDs 防 GDN 重读)  DEFAULT_TEMP=0.6 (合并 qwen4exp 0.6/0.95/20; 设 none 用 1.0)
 #    VISION=cpu|off (默认 cpu: 0 显存占用, 20C Xeon 原生 AVX2 编码)  VISION_THREADS=18  VISION_MAX_TOKENS=1024  NR_HUGEPAGES=24200 (47.3 GiB 2MB 静态大页承载 CPU 专家池)
 #    MI50_OC_PROFILE=ultra|balanced|stock (perf-max 时默认 ultra: 1850/1175MHz 275W 1050mV + FCLK=1278MHz)
-#    Stage 9.7 默认零损解码 + 满速预填充档 (256K FP16-KV + 逐比特零损 FP16-KV QSA 解码核 + 纯 FP32 激活 BF16 HC + 1050-1220+ tok/s 预填充 + 多轮精确缓存):
-#      KV_TYPE=fp16 GFX906_ATTN_F16=1 GR_SPLIT=1 GR_GFX906_BF16=2 MMVQ_FAST=1 Q2_BITPLANE=1
+#    Stage 10 默认零损解码 + 满速预填充档 (256K FP16-KV + 逐比特零损解码核 + 零溢出 XOR-Swizzle BF16 HC + Verify 1:20 2:18 4:22 8:33 ms + 108.6K NIAH 1083/85 tok/s):
+#      KV_TYPE=fp16 GFX906_ATTN_F16=1 GR_SPLIT=1 GR_GFX906_BF16=3 FUSE_HEAD_GR=1 LFUSE=1 MMVQ_FAST=1 Q2_BITPLANE=1 TOPK_SPLIT=1
 #      PROMPT_F16=1 GFX906_PROMPT_ATTN=1 PA_FAST=0 I8_TM=0 HIP_SWIGLU_FUSED=1 DENSE_I8=1 DENSE_I8_BLK=128 GDN_CHUNKED=1
-#    纯 FP16 预填充可选: DENSE_I8=0 (~850-920 tok/s); 全链路参考回退: BIT_EXACT=1 (关闭全部近似与重排核)
+#      SHORT_READ=128 PREFILL_STAGE_GRP=256 PREFILL_STAGED_SPARSE_EV=1 MMQ_TIER_SORT=1 IDLE_ADAPT_DRAIN=1 ADAPT_KMISS=2,4 PROMPT_TAIL=1 ADAPT_EVERY=8 ADAPT_SWAPS=48
+#    显式 opt-in 开关: PREFILL_CPU_SHARE=auto (中短增量预填充 -18%~-31% TTFT 零损)  LOOKUP_CHAIN=8 (代码编辑 +1.6% 零损)  PA_FAST=1 (长文预填充 +4.8%)  KV_TYPE=k8t4 (省 61% KV RAM +241 槽, 108K NIAH PASS)  DETERMINISTIC=1
+#    纯 FP16 预填充可选: DENSE_I8=0 (~850-920 tok/s, KL=0.000161); 全链路参考回退: BIT_EXACT=1 (关闭全部近似与重排核)
 #    DECODE_TIMING=0  PREFILL_TIMING=0
 # =============================================================================
 set -euo pipefail

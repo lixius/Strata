@@ -7,22 +7,26 @@
 
 > **Fork note — this is the [`mi50`](https://github.com/lixius/Strata/tree/mi50) branch of
 > [lixius/Strata](https://github.com/lixius/Strata), based on upstream [Niko1221/Strata](https://github.com/Niko1221/Strata)
-> v0.2.23 (`0.1.71` / engine `0.1.70`).** It pushes a single **AMD Instinct MI50 32GB (`gfx906`) + Xeon E5-2673 v4** to
-> **Stage 9.7 zero-loss FP16-KV default (`256K --kv fp16`, `96/96 = 100.0%` Top-1 match & `0.000100` prefill KL vs `BIT_EXACT=1`)**:
-> **`1,055–1,138+ tok/s` (10K–17K) / `1,096–1,106 tok/s` (37.2K streaming NIAH) prefill** (optional INT8-KV peak `1,324.6–1,330.2 tok/s`),
-> **`112.2 tok/s` (`T=0`, FP16-KV; up to `130.1 tok/s` on INT8-KV) coding decode, `100.2–103.0 tok/s` (`124.2–125.6 tok/s` answer phase, `T=0.6` `0.6/0.95/20`) on 12K–17K real coding prompts, `80.2–85.8 tok/s` at 37.2K streaming context, and `11,422/11,423` (`254 ms` TTFT) multi-turn exact cache reuse**
-> (+102%–155% prefill and +70%–98% decode vs upstream defaults; **`13,119` VRAM expert slots (`779 MiB` free VRAM)** on FP16-KV / `13,306–13,535` on INT8-KV, **`591 ms` verify warm-up**, **`24,200×2 MiB` static `hugetlb` CPU expert arena**) via custom Vega 20 `gfx906` + Broadwell AVX2 algorithms:
-> **Stage 9.7 bit-exact FP16-KV QSA decode (`attn_chunk_f16_gfx906_kernel`, `STRATA_GFX906_ATTN_F16=1`, `0 diff / memcmp=0`, `1.46×–1.59×` @ 32K) + single-pass FP16-KV Flash QSA prompt (`PA_FAST=0`, `rel=9.38e-7`, `1.63×`) + 0-spill pure-FP32 BF16 `fused_gr` (`STRATA_GR_GFX906_BF16=2`, `HC_Q8=0`, `2.0×–2.5×`, `KL 3.2e-6`) + `STRATA_EXACT_REPLY_CACHE=1` multi-turn exact assistant token ID reuse**,
-> **single-pass `H128` MXINT8 block-scaled prefill (`STRATA_DENSE_I8_BLK=128`, `MIN_N=512`, `UPMIX=0`, 4.8× lower `ssm_out` outlier error)**,
-> **512-thread XOR-swizzled 0-`ds_bpermute` DPP `gfx906` MMVQ + heterogeneous `native_mmvq_pair2` (`1.69×–1.90×`) + `gfx906_small_640_tp` (`1.18×–1.65×`) + `QFUSE=1` + `NORM_ROPE=1` + multi-block 248K `argmax_rows`/`row_top_prob_split` (`3.0×–4.5×`) + `DF_PLE=1` + Wave64 `g_wave_off=false` deadlock guard**,
-> **Broadwell 16-YMM hybrid-gated `vpgatherdd` (`nt<=4`) + `2.45×` `Q2_0` bitplane (`Q2_BITPLANE=1`) + 47.3 GiB static 2 MiB `hugetlb` CPU expert arena (`vm.nr_hugepages=24200`) + `qwen4exp` precise-coding `0.6/0.95/20` sampling**,
-> **DFlash2 selector-backed lossless speculative rejection sampling (`STRATA_DF2_PROB=1`, 0% quality loss / `TV < 0.01`, `STRATA_DF2_HEAD=native` full 248K vocab + +109 expert slots, `STRATA_DF2_MIN_T=2`)**,
-> zero-VRAM bitwise-exact decode/prefill switch pack + `#477` persistent learned expert profile (`--expert-profile-save`),
-> WY Chunked GDN scan (`1.95×`, 0 extra VRAM), double-buffered bank-conflict-free Wave64 `i8b64_kernel` V4 (`26.8 TOPS`, 0 spills across all 13 formats),
-> `3.08×` DFlash2 `attn_part_gfx906`, `NT=8` fused routed decode experts, 0-VRAM CPU Vision (`strata-vision`, 18 threads), 32 GiB RAM + 200 GiB persistent NVMe 2-tier conversation cache, `#1053` `reasoning_close_retry`,
-> full-host PCIe ASPM-off / MRRS=4096 / IRQ+Core isolation / `mitigations=off`,
-> and safe runtime MI50 `pp_table` tuning (`SCLK 1850 / HBM2 1175 / FCLK 1278 MHz`, `1050 mV` undervolt, `877 GB/s` D2D, 0 ECC errors).
-> Full report, KL root-cause audit & setup guide: **[docs/MI50.md](docs/MI50.md)** & **[docs/MI50_TUNING_REPORT.md](docs/MI50_TUNING_REPORT.md)**. `main` stays identical to upstream.
+> v0.2.23+ (`0.1.71` / engine `0.1.70`, with selective v0.2.24 / `#7009` / `#7676` / `#7707` / `#7712` / `#7713` / `#5530` / `#5273` ports).** It pushes a single **AMD Instinct MI50 32GB (`gfx906`) + Xeon E5-2673 v4** to
+> **Stage 10 zero-loss FP16-KV default (`256K --kv fp16`, `21/21` parity tests PASS, deterministic FP16-prefill KL `0.000161` / default KL `0.000571` vs Stage 9.7 `0.001042` against `BIT_EXACT=1`, `0` RAS ECC errors)**:
+> **`1,083–1,138+ tok/s` (10K–108.6K FP16-KV prefill; short 103-tok TTFT `1,270 → 600 ms (-52.7%)`, opt-in `PREFILL_CPU_SHARE=auto` cuts 353–1,363-tok incremental TTFT `-18%..-31%` bit-identically)**,
+> **Verify warm-up `1:20 2:18 3:21 4:22 5:26 6:28 7:32 8:33 ms` (`554 ms` total, `T=8` `44 → 33 ms` `-25.0%` vs Stage 9.7, beating even Stage 9.5 INT8-KV's `38 ms`!)**,
+> **`127.0 tok/s` multi-turn Agent decode (100% exact cache reuse), `110.9 tok/s` at 38.5K streaming FP16-KV NIAH (`+12.4%` vs Stage 9.7, 100% exact recall), `85.0 tok/s` at 108.6K streaming FP16-KV NIAH (100% exact recall)**
+> (+108%–155% prefill and +70%–100%+ decode vs upstream defaults; **`13,119` VRAM expert slots (`53.4%`, `777 MiB` free VRAM)** on FP16-KV / `+0 MiB` permanent VRAM overhead, **`24,200×2 MiB` static `hugetlb` CPU expert arena**) via custom Vega 20 `gfx906` + Broadwell AVX2 algorithms:
+> **Stage 10 zero-loss kernel & architecture upgrades**:
+> XOR-swizzled bank-conflict-free pure-FP32 BF16 `fused_gr` (`STRATA_GR_GFX906_BF16=3`, `76.6 → 51.6 µs`, `-32.6%`, `38–54 VGPR / 0 spill`) + Layer 47 `STRATA_FUSE_HEAD_GR=1`;
+> bitwise `STRATA_LFUSE=1` unlocked on `dev_hits` partial residency (`-96` launches/win);
+> batched vectorized `kv_append_fp16_steps` (`-84` launches/win, `14 VGPR / 0 spill`);
+> Wave64 narrow-tile `i8b16/i8b32` MoE prefill (`-23%..-36%` incremental MoE) + `#7713` `PREFILL_STAGE_GRP=256` / `#7712` sparse events / `MMQ_TIER_SORT=1`;
+> 36-layer GDN `(wqkv, wg)` heterogeneous `native_mmvq_pair2_nm` (`-36` launches/win, `56–64 VGPR`) + 3-barrier double-buffered `gdn_step_norm_multi_kernel` (keeping 2-launch `STRATA_COMMIT_BATCH=1`);
+> QSA `wik+wiq` BF16 pair fusion (`-12` launches/win) + HIP multi-CTA `qsa_block_topk_split` (`2.22× @ 104K`, `3.14× @ 256K`) + `kv_stream` dedup & paired prefetch;
+> DFlash2 signed-nibble `gemm4_lds_kernel` (`v48/v49`, `60–78 VGPR / 0 spill`) + `0`-spill `select_kernel`;
+> `IQ4_NL` `native_down_multi_kernel<20>` (`49 VGPR`, 5 waves/SIMD) + `Q2_0` `addrspace(1)` `global_load`;
+> lossless `#7676` adaptive tier (`IDLE_ADAPT_DRAIN=1`, `ADAPT_KMISS=2,4`, `PROMPT_TAIL=1`, `--adapt-every 8 --adapt-swaps 48`);
+> Broadwell 16-YMM Mode 7 `Q2_0` `dep_task` + rewritten `IQ3_XXS` & vectorized `iq4nl_rows`/`act_quant_q8_1_avx2`;
+> plus opt-in `#7707` `--kv k8t4`/`turbo4` (`-61%..-74%` KV RAM, `+241..+292` expert slots) and `--deterministic`,
+> built atop **Stage 0–9.7** (bit-exact FP16-KV QSA decode `attn_chunk_f16_gfx906_kernel`, single-pass FP16-KV Flash QSA prompt, `STRATA_EXACT_REPLY_CACHE=1`, `H128` MXINT8 prefill, 512T XOR-swizzled 0-`ds_bpermute` MMVQ, `STRATA_DF2_PROB=1` + `STRATA_DF2_HEAD=native`, WY Chunked GDN, `i8b64` V4 `26.8 TOPS`, 47.3 GiB `hugetlb`, CPU Vision, 32G RAM + 200G NVMe cache, and safe runtime MI50 `pp_table` `1850/1175/1278 MHz`, `1050 mV`, `877 GB/s` D2D, 0 ECC errors).
+> Full report, KL root-cause audit, opt-in experiments & setup guide: **[docs/MI50.md](docs/MI50.md)** & **[docs/MI50_TUNING_REPORT.md](docs/MI50_TUNING_REPORT.md)**. `main` stays identical to upstream.
 
 <h3 align="center">Run powerful AI on your own computer.</h3>
 <p align="center">Chat, code and work with images, locally.</p>

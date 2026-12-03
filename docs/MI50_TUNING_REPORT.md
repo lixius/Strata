@@ -1,47 +1,46 @@
 # AMD Instinct MI50 32GB (`gfx906`) × Strata 0.1.70+ 全栈极限调优总结报告
 
 > **平台**：`192.168.98.111` — 单卡 AMD Instinct MI50 32GB (`gfx906`, VBIOS `113-D1631711-100`) + Intel Xeon E5-2673 v4 (20C/40T) + 128 GB 四通道 DDR4 ECC + Ubuntu 26.04.1 LTS (Kernel `7.0.0-44`) + ROCm 7.14 容器  
-> **模型**：`Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S`（256K 上下文，**`--kv fp16` 32K 显存驻留 + 6.00 GiB 锁页内存**，PLE 26.8 GiB 全驻内存，47.3 GiB 静态 2MB `hugetlb` 专家池，**`13,119` 常驻专家槽 / 53.4%**，`779 MiB` 空闲显存 + CPU 原生 AVX2 图像识别 + 32 GiB RAM / 200 GiB 持久化 NVMe 两级会话缓存 + `STRATA_EXACT_REPLY_CACHE=1` 多轮精确缓存）  
-> **代码分支与标签**：[`lixius/Strata@mi50`](https://github.com/lixius/Strata/tree/mi50) — 最新提交含 **Stage 9.7 零损 256K FP16-KV 专用解码/预填充核 + 纯 FP32 激活零溢出 BF16 `fused_gr` + `H128` MXINT8 满速预填充 + `STRATA_EXACT_REPLY_CACHE=1` 多轮精确缓存**（历史里程碑：`mi50-v0.2.23-algo` / `mi50-v0.2.23-ultra` / `mi50-v0.2.23-dflash2` / `mi50-v0.2.23-max` / `mi50-v0.2.23`）
+> **模型**：`Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S`（256K 上下文，**`--kv fp16` 32K 显存驻留 + 6.00 GiB 锁页内存**，PLE 26.8 GiB 全驻内存，47.3 GiB 静态 2MB `hugetlb` 专家池，**`13,119` 常驻专家槽 / 53.4%**，`777 MiB` 空闲显存 + CPU 原生 AVX2 图像识别 + 32 GiB RAM / 200 GiB 持久化 NVMe 两级会话缓存 + `STRATA_EXACT_REPLY_CACHE=1` 多轮精确缓存）  
+> **代码分支与标签**：[`lixius/Strata@mi50`](https://github.com/lixius/Strata/tree/mi50) — 最新提交含 **Stage 10 零损 FP16-KV 全栈底层重写 + 社区前沿无损吸收 (`S10.1`–`S10.13` + opt-in `EXP-A–D`)**（历史里程碑：`mi50-v0.2.23-algo` / `mi50-v0.2.23-ultra` / `mi50-v0.2.23-dflash2` / `mi50-v0.2.23-max` / `mi50-v0.2.23`）
 
 ---
 
 ## 一、最终成果总览
 
-在一张 **2018 年发布的单卡 MI50 32GB** 上，经过 **11 个阶段（Stage 0–9.7）、55 项软硬件、底层 GPU/CPU 算法、零损 FP16-KV 核与精度修复升级**，在彻底清零此前多轮/长上下文量化漂移（相对 `BIT_EXACT=1` 首词 KL 仅 `0.000100`，**Top-1 逐词 `96/96 = 100.0%` 一致**）的前提下，端到端推理性能相对上游 `0.1.70` 纯默认配置仍实现 **2.0× ～ 2.55× 预填充、1.7× ～ 1.98× 解码** 与 **100% 命中的多轮 Agent 精确缓存**：
+在一张 **2018 年发布的单卡 MI50 32GB** 上，经过 **12 个阶段（Stage 0–10）、68 项软硬件、底层 GPU/CPU 算子重写、社区前沿零损移植与精度修复升级**，在保持 **`--kv fp16` 零 KV 量化损、21/21 Parity 全通过、确定性 FP16 预填充 KL 仅 `0.000161`（默认档 `0.000571`，较 Stage 9.7 `0.001042` 再降 `-45.2%`）** 与 **+0 MiB 永久显存占用** 的前提下，Stage 10 将零损 FP16-KV 的 Verify 窗口 `T=8` 从 **`44 → 33 ms (-25.0%)`**（甚至反超 Stage 9.5 INT8-KV 的 `38 ms`！）、短提示词 TTFT 从 **`1,270 → 600 ms (-52.7%)`**、38.5K 跨流式长文解码推升至 **`110.9 tok/s (+12.4%)`**，并在 **108.6K 超长文 FP16-KV 跨流式 NIAH** 下稳跑 **`1,083.2 / 85.0 tok/s`（100% 精确召回）**：
 
-| 指标 | 上游 `0.1.70` 纯默认 | Stage 8 (`442102f`) | Stage 9.5 高吞吐档 (`KV=int8`) | Stage 9.6 参考档 (`BIT_EXACT`) | **Stage 9.7 零损默认版 (`mi50` 最新)** |
+| 指标 | 上游 `0.1.70` 纯默认 | Stage 8 (`442102f`) | Stage 9.5 (`KV=int8`) | Stage 9.7 零损默认 | **Stage 10 零损默认版 (`mi50` 最新)** |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Prefill（10K–17K 代码 / 16K）** | `519.4 tok/s` | `1,299–1,314` | `1,103–1,109` *(峰 `1,324.6`)* | `~550–565` | **`1,055–1,138+ tok/s`** *(较 S9.6 **>2.0×**!)* |
-| **32K–37K / 104K 跨流式 NIAH** | — | `1,330.2 / 79.6` (`104K: 1,307.6`) | `1,250+` | — | **37.2K `1,096–1,106` / 解码 `80.2–85.8`** *(精确召回)* |
-| **Fib1024 / 1024-tok 代码 (`T=0`)** | `65.6 tok/s` | `105.7–124.5` | **`121.1–130.1 tok/s`** (`7.68 ms/t`) | — | **`112.2 tok/s`** *(FP16-KV 零损)* |
-| **长上下文编程采样 (`T=0.6`, 0.6/0.95/20)** | — | `76.7–79.0` *(4 题)* | **`95.30 tok/s`** *(`T=1.0: 92.55`)* | `70.0–97.2` *(52K `62.4`)* | **12K–17K `100.2–103.0 tok/s`** *(作答段 **`124.2–125.6`**)* |
-| **多轮 Agent 缓存命中** | 模板规整触发重读 | 同左 | 同左 | 100% 命中 | **`11,422 / 11,423` (`254 ms` TTFT, `90.3 tok/s`)** |
-| **Verify 单窗口 (`T=1/2/4/8`, 热身)** | `31 / 33 / 43 / —` | `21 / 20 / 26 / 43` (`628 ms`) | **`19 / 20 / 25–26 / 38`** (`353 ms`) | `22 / 22 / 28 / 44` (`593 ms`) | **`23 / 21 / 26 / 44 ms` (`591 ms`, FP16-KV)** |
-| **整模型 KL 散度 / Top-1 (vs `BIT_EXACT`)** | `0` | 均 `0.00260` (峰 `0.0418`) | 均 `0.000809` (`191/192 = 99.5%`) | `0` (`100%`) | **`code_10k` 首词 `0.000100` / 48 步均 `0.001073` / Top-1 `96/96 (100.0%)`** |
-| **KV 精度 / 专家槽 / 空闲显存 / 大页** | `int8` / `12,888` | `int8` / `13,535` / `765 MiB` | `int8` / `13,306` / `779 MiB` / `hugetlb` | `fp16` / `13,119` / `779 MiB` | **`fp16 (6.0 GiB)` / `13,119` (53.4%) / `779 MiB` / `47.3 GiB hugetlb`** |
+| **短提示词 TTFT (`103 tok`)** | — | — | — | `1,270 ms` (`81.1 t/s`) | **`600 ms` (`171.6 t/s`, `-52.7%`!)** *(opt-in `CPU_SHARE=auto` 353–1363t 再降 `-18%～-31%`)* |
+| **Prefill（10K–17K 代码）** | `519.4 tok/s` | `1,299–1,314` | `1,103–1,109` *(峰 `1,324.6`)* | `1,055–1,138+` | **`1,057–1,138+ tok/s`** *(opt-in `PA_FAST=1`: `1,123–1,165`)* |
+| **38.5K / 108.6K FP16-KV NIAH** | — | `1,330.2 / 79.6` *(INT8)* | `1,250+` *(INT8)* | 38.5K `1,112 / 98.6` | **38.5K `1,106.0 / 110.9` (`+12.4%`!) · 108.6K `1,083.2 / 85.0` (100% PASS)** |
+| **长上下文 / 多轮编程解码** | `65.6 tok/s` | `105.7–124.5` | `121.1–130.1` *(INT8)* | `100.9 / 128.5` *(8K/多轮)* | **8K `101.5` · 多轮 `127.0` (`100%` 逐词一致) · 38.5K `110.9` · 1024t 代码 `107.7`** |
+| **Verify 单窗口 (`T=1/2/4/6/8`, 热身)** | `31 / 33 / 43 / —` | `21 / 20 / 26 / — / 43` (`628 ms`) | `19 / 20 / 26 / 31 / 38` (`353 ms`, INT8) | `23 / 21 / 26 / 35 / 44` (`591 ms`) | **`20 / 18 / 22 / 28 / 33 ms` (`554 ms`, `T=8 -25.0%`, 全零损 FP16-KV!)** |
+| **整模型 KL / Top-1 (vs `BIT_EXACT`)** | `0` | 均 `0.00260` | 均 `0.000809` | 默认 `0.001042` (`100%`) | **确定性 FP16 `0.000161` (`<=0.0002`) · 默认 `0.000571` (`-45.2%` vs S9.7, `100%` Top-1)** |
+| **KV 精度 / 专家槽 / 空闲显存 / 大页** | `int8` / `12,888` | `int8` / `13,535` | `int8` / `13,306` | `fp16` / `13,119` / `779 MiB` | **`fp16 (6.0 GiB)` / `13,119` (53.4%) / `777 MiB` (+0 MiB) / `47.3 GiB hugetlb`** |
 
 ### 端到端阶段演进图
 
 ```mermaid
 xychart-beta
-    title "16K/17K Prefill 吞吐演进 (tok/s)"
-    x-axis ["0.1.70默认", "Stage0", "Stage2+3", "Stage5c", "Stage6-8", "Stage9(I8)", "Stage9.6(纯F32)", "Stage9.7(FP16KV)"]
+    title "38.5K/16K 长文 Prefill 吞吐演进 (tok/s)"
+    x-axis ["0.1.70默认", "Stage0", "Stage2+3", "Stage5c", "Stage6-8(I8)", "Stage9.6(纯F32)", "Stage9.7(FP16KV)", "Stage10(FP16KV)"]
     y-axis "tok/s" 400 --> 1400
-    bar [519.4, 916.5, 1091.6, 1179.7, 1314.2, 1324.6, 565.0, 1138.4]
+    bar [519.4, 916.5, 1091.6, 1179.7, 1314.2, 565.0, 1112.4, 1106.0]
 ```
 
 ```mermaid
 xychart-beta
-    title "长文/代码 Decode 吞吐演进 (tok/s)"
-    x-axis ["0.1.70默认", "Stage1", "Stage4", "Stage5c", "Stage6", "Stage7", "Stage8", "Stage9.5(I8)", "Stage9.7(F16)"]
-    y-axis "tok/s" 55 --> 135
-    bar [65.6, 80.2, 91.4, 95.3, 105.3, 117.1, 124.5, 130.1, 112.2]
+    title "Verify T=8 窗口延迟演进 (ms，越低越快)"
+    x-axis ["0.1.70默认(T=6)", "Stage4(T=8)", "Stage5c", "Stage6-7", "Stage8(I8)", "Stage9.5(I8)", "Stage9.7(F16)", "Stage10(F16)"]
+    y-axis "ms" 25 --> 65
+    bar [58, 59, 57, 50, 43, 38, 44, 33]
 ```
 
 ---
 
-## 二、逐项调优明细与单项提升百分比（全 55 项）
+## 二、逐项调优明细与单项提升百分比（全 68 项）
 
 > 表格中**「单项微基准 / 阶段提升」**均来自同机受控 A/B 实测或隔离微基准；**「精度属性」**分为三档：
 > - **逐比特一致**：与参考核输出逐 bit 0 差异（通过 `mmvq_multi_parity` / `gdn_parity` / `gr_parity` / `native_grouped_parity` / `iq_avx2_parity` / `dflash2_gemm_bench` 校验）；
@@ -204,6 +203,39 @@ xychart-beta
 
 ---
 
+### Stage 10：社区前沿零损融合 + `gfx906`/Broadwell 底层算子全栈极限重构（`b1d09feca`..`16b85974c`，最新线上默认）
+
+*核心成果：在严格坚守 **`--kv fp16` 零 KV 量化损**、**纯 FP32 激活 × 原生 BF16 HC**、**+0 MiB 永久显存占用 (`13,119` 槽 / `777 MiB` 空闲)** 与 **禁止任何降智路由/丢专家黑名单开关** 的红线下，完成 13 轮零损提交（`S10.1`–`S10.13`）与 4 项严格 opt-in 对拍实验（`EXP-A–D`）。每 Verify 窗口净削减 **`>228` 次 kernel 启动**，将 FP16-KV 窗口热身压至 **`1:20 2:18 3:21 4:22 5:26 6:28 7:32 8:33 ms (554 ms)`**（`T=8` 直降 **`-25.0%`**，甚至快过 Stage 9.5 INT8-KV 的 `38 ms`！），短提示词 TTFT **`-52.7%`**（`1,270 → 600 ms`），38.5K 跨流式解码飙至 **`110.9 tok/s (+12.4%)`**，108.6K 跨流式 FP16-KV NIAH 稳跑 **`1,083.2 / 85.0 tok/s` (100% PASS)**！*
+
+| # | 优化 / 移植项目 | 涉及文件 / 参数 | 核心原理 | 单项实测提升 / 精度收益 | 精度属性 |
+| :-: | :--- | :--- | :--- | :--- | :---: |
+| 56 | **S10.1：尾层 `FUSE_HEAD_GR=1` + `SHORT_READ=128` + 上游稳定性/确定性移植** | `verify.cpp`, `ple_reader.cpp`, `conversation_cache.cpp`, `kv_stream.cu`, `verify_kernels.cu` | 打通 Layer 47 `w_inject==nullptr && apply==true` 融合（省独立 `gr_write_multi` + 320 KB `R_` 往返）；`vm.swappiness=1`；移植 `--deterministic`、`#5530` 原子 `ConversationCache::put`、`#5273` `kv_stream` 越界保护、`T-576` `gdn_gate` 覆盖修复 | 消除 Layer 47 尾层启动与宿主机换页抖动；`ple_reader_test`/`kv_stream_parity` 100% PASS | **100% 逐比特一致** |
+| 57 | **S10.2：Prefill 分块环调优 (`#7713` / `#7712` / `MMQ_TIER_SORT`)** | `prefill/prefill.cpp`, `copy_events.hpp` | 移植 `#7713` `PREFILL_STAGE_GRP=256`、`#7712` `PREFILL_STAGED_SPARSE_EV=1` 并扩展至 `i8_l`；为 OWN-I8 分块步进解锁 `MMQ_TIER_SORT=1` | 消除小粒度 PCIe 事件同步气泡，`copy_events_test` / `mmq_resident_sort_test` PASS | **100% 逐比特一致** |
+| 58 | **S10.3：零冲突 XOR-Swizzle 纯 FP32 BF16 `fused_gr` (`GR_GFX906_BF16=3`)** | `fused_gr.cu` | 借鉴 `#7709` 思想并适配 Vega 20：16 KB `j^4` XOR-swizzle 零 bank-conflict LDS + 双累加 `ds_read_b128` 向量化读（`38–54 VGPR, 0 spill`） | `T=8`: **`76.6 → 51.6 µs (-32.6%)`**（每窗抢回 `~2.4 ms`）；64/64 FP64 `gr_multi_parity` PASS | **纯 FP32 激活×原生 BF16** |
+| 59 | **S10.4：解锁部分驻留 `dev_hits` 下的逐比特 `STRATA_LFUSE=1`** | `verify.cpp`, `iq_kernels.cu` | 解除 `lfuse_on` 对 `ar_on()` 的死限制，扩展 `combine_k10_vec4_hits` 原生兼容 `sg_gated_` | 每窗口直省 **-96 次启动**（48× 门控投影 + 48× 缩放）；`native_multi_parity` PASS | **100% 逐比特一致** |
+| 60 | **S10.5：批量向量化 `kv_append_fp16_steps`** | `verify.cpp`, `qsa.cu` | 替代 `--kv fp16` 下 `for` 循环逐 token 启动 2-CTA 微核与标量写锁页 host 镜像；16B 合并写显存+锁页主机镜像（`14 VGPR, 0 spill`） | 每窗口直省 **-84 次启动**；`kv_steps_parity` 169/169 逐比特 PASS | **100% 逐比特一致** |
+| 61 | **S10.6：`gfx906` Wave64 窄 Tile `i8b16/i8b32` 增量 Prefill MoE (`#7009`)** | `i8_expert.cuh`, `iq_kernels.cu` | 针对 `64 <= B <= 256` 增量预填充设计 0-spill `BM=16/32` 窄列核（`tm=9/7`），消除 `BM=128` 大量空算 padding 0 | `448-tok` MoE **`-35.6%`**；103-tok 短提示词 TTFT **`1,270 → 600 ms (-52.7%)`**；`native_i8_parity` PASS | **100% 逐比特一致** |
+| 62 | **S10.7：QSA `wik+wiq` 融合 + 多 CTA `qsa_block_topk_split` + `kv_stream` 预取** | `native_bf16.cu`, `qsa_select.cu`, `kv_stream.cu` | 融合同输入 `wik+wiq` BF16 投影（**-12 launches/窗**）；重写 HIP 多 CTA `qsa_block_topk_split` (`TOPK_SPLIT=1`)；`kv_stream` 跨 token 印记去重与成对预取 | `qsa_block_topk_split` **`2.22×` @ 104K / `3.14×` @ 256K**；38.5K 解码推升至 **`110.9 tok/s (+12.4%)`** | **100% 逐比特一致** |
+| 63 | **S10.8：36 层 GDN `(wqkv, wg)` 异构双融合 + 3 屏障双缓冲 GDN 递归** | `native_mmvq.cu`, `verify_kernels.cu`, `verify.cpp` | 新增 `native_mmvq_pair2_nm` + `gfx906_hetero_pair_2560_512_tp_kernel<1..8>` 覆盖全 36 层 GDN（`56–64 VGPR, 0 spill`, **-36 launches/窗**）；双缓冲 `gdn_step_norm_multi_kernel` 保留 2-launch `COMMIT_BATCH=1` | GDN `(wqkv, wg)` **`1.15×`**（每窗 `-0.46 ms`）；`gdn_step_norm` `28.30 → 27.78 µs`；`gdn_parity` PASS | **100% 逐比特一致** |
+| 64 | **S10.9：精确移植 `#7676` 无损自适应专家套件（严拒降智开关）** | `idle_drain.hpp`, `kmiss_tier.hpp`, `prompt_tail.hpp`, `generate.cpp` | 移植 `IDLE_ADAPT_DRAIN=1`（避开 CPU 专家流争抢 DDR4）、`ADAPT_KMISS=2,4`（防冷专家冲刷热槽）、`PROMPT_TAIL=1`（尾 64-tok 预热显存槽），实机校准 `--adapt-every 8 --adapt-swaps 48` | 消除 PCIe 换槽与 CPU 专家争抢内存带宽 33%–43% 互拖；3 项独立单测全 PASS | **100% 数学无损** |
+| 65 | **S10.10：解锁 9 层 `Q2_0` 无屏障 `dep_task` + Broadwell 16-YMM 深度重写** | `pool.cpp`, `iq_avx2_rows.inl`, `iq_avx2.cpp` | 为全部 9 层 `Q2_0` down 解锁 Mode 7 无屏障 `dep_task`；重写 17 层 `IQ3_XXS` (`Fmt32<118>`) 并校准 `iq256_variant_for`；256b `vpshufb` 向量化 `iq4nl_rows` + 6.7× 预取修复 + `act_quant_q8_1_avx2` | `pool_tasks_test` / `iq_avx2_parity` / `q2_bitplane_parity` 全 PASS，消除 `Q2_0` 同步长尾 | **100% 逐比特一致** |
+| 66 | **S10.12：DFlash2 有符号 2-insn nibble 解码 + `v48/v49` LDS GEMM + 0-spill 选择器** | `dflash2.cu` | `df2_q4_to_s8` 2 指令有符号解码（清零 `xsum` dp4a）；`gemm4_lds_kernel` 分层调度 `v48` (`78 VGPR`, 3 CTAs/CU, `<=4096` 行) 与 `v49` (`60 VGPR`, 4 CTAs/CU, `>=6144` 行)，0 spill；`select_kernel` 溢出 `23 → 0` | `gate+up 77.5→63.0 µs`、`down 52.6→33.4 µs`、`fc 85.3→51.2 µs`；草稿 **`-0.17 ms/窗`**；`dflash2_q4_parity` 40/40 PASS | **100% 逐比特一致** |
+| 67 | **S10.13：`IQ4_NL` 5-wave `multi_down` 路由 + `Q2_0` `addrspace(1)` `global_load`** | `iq_kernels.cu` | 将 39/48 层 `IQ4_NL` (`d_type=20`) 从 `83-VGPR` LDS 核路由至 `49-VGPR` (5 waves/SIMD) `native_down_multi_kernel<20>`；9/48 层 `Q2_0` 权重指针显式强转 `addrspace(1)` 发射 `global_load` 替代 `flat_load` | `IQ4_NL T=1: 45.8→39.8 µs (-13%)`、`Q2_0 T=8: 73.0→71.0 µs`；受控 A/B 显存命中专家 **`-0.15 ms/窗`**，SHA-256 完全一致 | **100% 逐比特一致** |
+| 68 | **EXP-A（严格 opt-in）：移植 `#7707` `--kv k8t4` / `--kv turbo4` 到 `gfx906` HIP** | `kv_q4.cu`, `qsa_decode_attn.cu`, `kv_stream.cu` 等 16 文件 | Signed FWHT-256 + 128 维 Lloyd-Max 4-bit KV（含 Wave32 显式宽度与 HIP 提示词回退保护，**默认 `--kv fp16` 零改动**），HSACO 仅 `17–23 VGPR, 0 spill` | `k8t4` 省 **61% KV RAM (`6.0→2.32 GiB`) + +241 专家槽**，38.5K & 108.6K NIAH 全 PASS（详见下表） | 有损 KV（**严格 opt-in**） |
+
+#### 显式 Opt-In 对拍实验矩阵（`EXP-A`–`EXP-D`，默认主线均保持关闭）
+
+| 实验项 | 启用方式 | 实测速度 / 资源收益 | 精度 / 10K KL / 38.5K–108.6K NIAH | 最终定论 |
+| :--- | :--- | :--- | :--- | :--- |
+| **`EXP-A1` (`--kv k8t4`)** | `KV_TYPE=k8t4` | KV 锁页 RAM **`6.00 → 2.32 GiB (-61%)`**，专家槽 **`+241` (`13,316`)**；38.5K/108.6K 预填充 `-11%`（HIP 提示词核回退）、解码 `93.0 / 78.8 t/s` | 10K KL `0.00079` (`top1_ok=True`)；**38.5K & 108.6K NIAH 均 100% PASS** | **推荐作为 128K–256K 省内存极限档 opt-in** |
+| **`EXP-A2` (`--kv turbo4`)** | `KV_TYPE=turbo4` | KV RAM **`1.55 GiB (-74%)`**，专家槽 **`+292` (`13,367`)**；108.6K 解码 **`94.0 t/s (+10.6%)`** | 10K KL `0.00043`；**38.5K NIAH 失败 (`ok=False`)** | **严禁替代默认 `--kv fp16`**（4-bit K 存在长文召回风险） |
+| **`EXP-B1` (`LOOKUP_CHAIN=8`)** | `LOOKUP_CHAIN=8` | 自由代码持平（`93.6→93.4`）；**代码重构/编辑 (`edit_384`) `+1.7%` (`92.08 → 93.67 t/s`)** | **100% 相同 SHA-256（逐比特零损）** | **代码编辑场景可选 opt-in** |
+| **`EXP-B2`（激进宽窗口）** | `DF2_PROB_CONF=0.45 DF2_MIN_T=4` | **`code_256` 退化 `-9.1%` (`93.6→85.1`)、`algo_512` 退化 `-2.2%`**（多余废草稿额外触发 CPU 专家未命中） | 100% 相同 SHA-256 | **实测证伪，维持 `0.60 / MIN_T=2` 默认** |
+| **`EXP-C` (`PA_FAST=1 + MIN_N=256`)** | `PA_FAST=1` *(不建议配 `MIN_N=256`)* | 8.7K/10.8K/38.5K 预填充 **`+4.7%～+4.9%`**（`1,042→1,091`、`1,109→1,162 t/s`）；但 `MIN_N=256` 拖慢 353-tok 冷请求 `1,906→2,990 ms` | 10K KL `0.00024` (`top1_ok=True`)；38.5K NIAH PASS | 仅长文吞吐优先时单开 **`PA_FAST=1`** |
+| **`EXP-D` (`PREFILL_CPU_SHARE=auto`)** | `PREFILL_CPU_SHARE=auto` | **中短增量预填充暴涨**：`353t` `1,906→1,559 ms (-18.2%)`、**`521t` `2,001→1,378 ms (-31.1%, +45.2% t/s)`**、`1,363t` `2,782→2,219 ms (-20.2%)`；8.7K/38.5K 仅 `-0.4%/-0.7%` | **10K KL 与基线逐比特完全相同 (`0.00053275 == 0.00053275`)**；38.5K NIAH PASS | **强烈推荐给多轮 Agent 编程用户按需 opt-in！** |
+
+---
+
 ## 三、最终版功耗、温度与能效实测
 
 在终极版（`ultra` 频率 `1850 / 1175 / 1278 MHz`, `275 W`, `1050 mV`）下的平台功耗基线（200 ms 间隔实测）：
@@ -222,27 +254,28 @@ xychart-beta
 
 | 验证项 | 结果 | 实测指标 |
 | :--- | :---: | :--- |
+| **Stage 10 全套 21/21 Parity 单测套件** | **PASS** | `elementwise`, `ple_reader`, `copy_events`, `mmq_resident_sort`, `native_multi`, `kv_steps` (169/169), `native_i8`, `mmvf_rows`, `qsa_topk`, `kv_stream`, `gdn`, `idle_drain`, `kmiss_tier`, `prompt_tail`, `iq_avx2`, `q2_bitplane`, `pool_tasks`, `dflash2_q4` (40/40), `kv_q4` (8/8), `kv_hybrid` (6/6), `gr_multi` (`BF16=3`, 64/64) **21/21 全部 0 失败** |
+| **Stage 10 整模型 KL 门禁 (`DENSE_I8=0 DETERMINISTIC=1` & 默认档 vs `BIT_EXACT=1`)** | **PASS** | 确定性 FP16 预填充 10.8K 代码首词 KL **`0.000161 <= 0.0002`**（`top1_match=True`, `10k_exact=True`）；默认满速档 KL **`0.000571`**（较 Stage 9.7 同机基线 `0.001042` **再降 `-45.2%`**，`top1_match=True`） |
+| **Stage 10 Live HTTP 全量对拍 (`192.168.98.111:8081`, 256K FP16-KV)** | **PASS** | Verify 窗口 **`1:20 2:18 3:21 4:22 5:26 6:28 7:32 8:33 ms (554 ms, T=8 -25.0%)`**；短提示词 TTFT **`1,270→600 ms (-52.7%)`**；多轮缓存 `8,077` token 精确复用 **`100% 逐词一致`** (`127.0 tok/s`)；**38.5K NIAH `1,106.0 / 110.9 tok/s (+12.4%)` (`100% exact`, PASS)**；**108.6K NIAH `1,083.2 / 85.0 tok/s` (PASS)** |
 | **Stage 9.7 FP16-KV 零损解码核 & 提示词核 (`verify_attn_f16_exact` + `PROMPT_ATTN_FP16_KV`)** | **PASS** | `attn_chunk_f16_gfx906_kernel` (`43 VGPR / 0 spill`) **`0 diff / memcmp=0`**，32K 注意力 **`1.46×–1.59×`**；`prompt_attn_gfx906_kernel<..., KV_FP16=true>` (`69 VGPR / 0 spill`) **`rel = 9.38e-7`** (`1.63×`) |
-| **Stage 9.7 纯 FP32 BF16 `fused_gr` (`GR_GFX906_BF16=2`) + 整模型 KL 对拍 (`verify_s97_kl.py`)** | **PASS** | 全 `T=1..8` **`spill=0 / priv=0`**，`gr_multi_parity` **32/32**、`fused_gr_bench` **0 差异**；相对 `BIT_EXACT=1`：`ATTN_F16` **`0.000000000` KL**、完整 Stage 9.7 `code_10k` 首词 KL **`0.000100`**、48 步均 **`0.001073`**、**Top-1 `96/96 (100.0%)`** |
-| **Stage 9.7 Live HTTP + 多轮精确缓存 + 37.2K 跨流式 NIAH (`192.168.98.111:8081`)** | **PASS** | 17.3K 预填充 **`1,125.4 tok/s`** + 解码 **`103.0 tok/s`**（作答 **`124.2`**）；`T=0` 编码 **`112.2 tok/s`**；多轮缓存 **`11,422/11,423` (`254 ms` TTFT, `90.3 tok/s`)**；37.2K NIAH **`1,096.3 tok/s`** 精确召回 `COBALT-7429-VEGA` + 解码 **`80.2–85.8 tok/s`** |
-| **单轮 & 多轮端到端 KL 散度审计**（Stage 9/9.5 vs `BIT_EXACT=1`） | **PASS** | 4 题全均 KL **`0.00260 → 0.000809 (-68.9%)`**，Top-1 `191/192`；Turn 2 会话缓存首 token KL 降 **-90.9% (`0.00511 → 0.00046`)** |
 | `mmvq_multi_parity` + `shared_expert_parity` + `pair2`/`small_640` 审计 | **PASS** | 全异构对 `(8/12/13/14/23)` 与 `IQ4_NL`/`Q8_0` `small_640` **100% 逐比特 0 差异** |
 | `verify_parity --bench` + `rope_parity` + `verify_batch_parity` | **PASS** | `argmax_rows` / `row_top_prob_split` / `NORM_ROPE` (147,456/147,456) / `DF_PLE` 全部 **0 失败** |
-| `dflash2_q4_parity` + `native_expert_bench` + `iq_avx2_parity` (`Q2_BITPLANE=1`) | **PASS** | `40/40` + GPU 专家全格式逐比特一致 + CPU 全格式 `1..8` token **0 failures** |
 | **`spec_verify_parity` + 20K GPU 无损同分布统计校验** | **PASS** | `1,296/1,296 (0 mismatches)`；`T=0.6 TV=0.00992`、`T=1.0 TV=0.01009`（严格同分布） |
-| **32K & 104.4K 高多样性超长文 NIAH** | **PASS** | 32K 召回 `QUARTZ-9914-DELTA`（`1,330.2 / 79.6`）；104.4K 召回 `EIGER-9053-KAPA`（`1,307.6 / 72.9`） |
-| **全 6 组 RAS ECC 硬件计数** (`gfx/hdp/mmhub/pcie/sdma/umc`) | **PASS** | Stage 9.7 37K–104K 满载压测后全部 **`ue: 0, ce: 0, de: 0`**；日志 **0 Error / 0 NaN** |
+| **全 6 组 RAS ECC 硬件计数** (`gfx/hdp/mmhub/pcie/sdma/umc`) | **PASS** | Stage 10 全套 21/21 Parity + 38.5K–108.6K 满载压测后全部 **`ue: 0, ce: 0, de: 0`**；日志 **0 Error / 0 NaN** |
 
 ---
 
 ## 五、关键经验与踩坑避雷清单
 
-1. **多轮缓存与未量化 BF16 残差门控不可轻量化**：GSQ-RCO 原作者特意保持 96 个 Hyper-Connection 权重为 BF16；`HC_Q8=1` 与激活量化误差在多轮对话中会写入 GDN 状态 `S` 与 KV 缓存并放大 KL **3×–11×**；Stage 9.7 采用 `HC_Q8=0` + `GR_GFX906_BF16=2`（全程纯 FP32 激活 × 原生 BF16 权重）配 `256K --kv fp16` 与逐比特 `GFX906_ATTN_F16=1`，在零损精度下仍保持高速。
-2. **采样温度必须与 `qwen4exp` 模型卡参数合并（切勿丢掉 `top_p=0.95, top_k=20`）**：`Qwen3.8-Flash-Next` 官方提供两套思考采样——精准编程 `0.6/0.95/20`（当前 `IQ3_S` 写代码/Agent 工具调用默认，抑制 3-bit 长尾噪声）与通用推理 `1.0/0.95/20`（复杂排错/开放写作，启动时 `DEFAULT_TEMP="none"` 或请求内覆盖）。裸设 `0.6` 缺失 `top_p/top_k` 会诱发 `<think>` 死循环；务必保留 `"arch": "qwen4exp"` 让服务端自动合并。
-3. **128 GB 宿主机内存预算边界**：启用 `24,200×2 MiB` 静态 `hugetlb`（`47.3 GiB`）+ `PLE (26.8 GiB)` + `FP16 KV (6.0 GiB)` + 会话缓存（`32 GiB`）后总占用贴近 `112 / 123.4 GiB`，切勿继续调大 `CONV_CACHE_MIB`；启动日志里的 `MemAvailable` 警告源于内核将静态大页扣除，实际 arena 直接命中大页，可安全忽略。
-4. **Broadwell 16-YMM AVX2 的 `(type, nt)` 门控黄金法则**：8-lane `vpgatherdd` (`IQ3_S`) 在 `nt=1..4` 快 `1.17×–1.36×`，但 4-lane `vpgatherqq` 在 `nt=1..2` 更慢，且 **`nt >= 5` 时任何 `vpgather` 都会因 `2*nt + 7 > 16` 个 YMM 触发栈溢出（+9 ms/窗口）**——按 `(type, nt<=4)` 精确门控才能通吃全区间最优。
-5. **AMDGCN Wave64 DPP 操作码陷阱与死锁防护**：`0x111..0x11f` 是零填充移位 `row_shr`，跨行循环归约必须用 `0x121..0x12f` (`row_ror`: `0x128`=`ror:8`, `0x124`=`ror:4`) 配合 SGPR `v_readlane_b32`；同时 `gfx906` 上 `native_mmvq.cu` 已锁死 `g_wave_off=false`，避免 `WARP=32` 核在 Wave64 硬件死锁。
-6. **切勿开启已实测证伪的负收益开关**：`SM86_DOWN_WS=1`（Wave64 慢 `+18%～+63%`）、`FUSE_CONVAB=1`（`-1.3%`）、`ATTN_DOT2=3`（解码 `-2.8%`）、`PLE_COMPACT=1`（耗 45 MiB 显存）、`GDN_SPLIT=1`、`ADAPT_MID=0`、`SH_STREAM=1`（DFlash2 下 `+16 ms` 停顿）。
+1. **多轮缓存与未量化 BF16 残差门控不可轻量化**：GSQ-RCO 原作者特意保持 96 个 Hyper-Connection 权重为 BF16；`HC_Q8=1` 与激活量化误差在多轮对话中会写入 GDN 状态 `S` 与 KV 缓存并放大 KL **3×–11×**；Stage 10 采用 `HC_Q8=0` + `GR_GFX906_BF16=3`（XOR-swizzle 零冲突纯 FP32 激活 × 原生 BF16 权重，`51.6 µs @ T=8`）配 `256K --kv fp16` 与逐比特 `GFX906_ATTN_F16=1`，在零损精度下仍实现 **`T=8: 33 ms`** 反超旧 INT8-KV 档。
+2. **`gfx906` 4-VGPR 精确占用率台阶铁律（Stage 10 多次实机验证）**：MI50 每 SIMD 256 VGPR，悬崖在 **`40 (6w) / 51 (5w) / 64 (4w) / 84 (3w) / 128 (2w)`**。S10.12 给 DFlash2 `gemm4_lds_kernel` 加双缓冲仅多出 7 VGPR（`78 → 85`）即跌破 84 线掉 1/3 占用率反慢 `65 → 85 µs`；S10.13 给 `native_down_lds_kernel` 做 SOA Split-LDS 涨至 `125 VGPR` 同样跌破 84 线退化；反之将 `IQ4_NL` 切至 `49 VGPR` (5w/SIMD) `native_down_multi_kernel<20>` 立刻获得稳定净加速。
+3. **单卡 MI50 4 MiB L2 下联内预取 (`HIP_L2PF`) 无效**：实测 `S10.11` 在 `waitCPU` 期间向 4 MiB L2 预取下层 Dense 权重在冻结画像上完全持平（`2806/6015` vs `2814/6013 ms`, `±0.1%`），因紧随其后的 `combine+gr_write` 冲刷小容量 L2 且 `876.7 GB/s` HBM2 已能消化冷读；已干净回退。
+4. **128 GB 宿主机内存预算与 `vm.swappiness=1`**：启用 `24,200×2 MiB` 静态 `hugetlb`（`47.3 GiB`）+ `PLE (26.8 GiB)` + `FP16 KV (6.0 GiB)` + 会话缓存（`32 GiB`）后总占用贴近 `112 / 123.4 GiB`，切勿继续调大 `CONV_CACHE_MIB`，Stage 10 默认设置 `vm.swappiness=1` 抑制换页毛刺。
+5. **Broadwell 16-YMM AVX2 的 `(type, nt)` 门控黄金法则**：`IQ3_S` `nt=1..8`、`IQ3_XXS` `nt=1..4` 跑 gather，其余回退标量避开 `2*nt + 7 > 16` YMM 栈溢出；同时为 9 层 `Q2_0` 解锁 Mode 7 无屏障 `dep_task` 消除尾核同步。
+6. **严拒社区“降智刺客”与实测负收益开关**：
+   - 严禁启用 `#7676` 的 `STRATA_VERIFY_ECAP` / `STRATA_VERIFY_DEFER_CPU`、`ZeroWait` 的 `STRATA_ROUTE_RESIDENT` / `ROUTE_TAIL_SKIP` / `EH_CARS_DELTA` / `ROUTE_PRIOR`；
+   - 严禁以 `--kv turbo4`（4-bit K，38.5K NIAH 召回失败）替代默认 `--kv fp16`；
+   - 切勿开启 `EXP-B2` 激进宽窗口（`DF2_PROB_CONF=0.45 MIN_T=4` 致 `code_256 -9.1%`）、`SM86_DOWN_WS=1`、`FUSE_CONVAB=1`、`ATTN_DOT2=3`、`PLE_COMPACT=1`、`GDN_SPLIT=1`、`ADAPT_MID=0`、`SH_STREAM=1`（DFlash2 下 `+16 ms` 停顿）。
 
 ---
 
@@ -254,14 +287,18 @@ xychart-beta
   # 查看状态（GPU 频率、CPU 调频、2MB 静态大页、HBM2 ECC 与服务健康）
   ~/mi50-rocm/Strata/deploy/mi50/strata-714-upstream.sh status
 
-  # 启动 Stage 9.7 零损 FP16-KV + 满速预填充默认版（0.0.0.0:8081, KV=fp16, GFX906_ATTN_F16=1, GR_GFX906_BF16=2, H128 MXINT8, EXACT_REPLY_CACHE=1, 2MB hugetlb, T=0.6 精准编程）
+  # 启动 Stage 10 零损 FP16-KV + 满速预填充默认版（0.0.0.0:8081, KV=fp16, GR_GFX906_BF16=3, LFUSE=1, FUSE_HEAD_GR=1, TOPK_SPLIT=1, IDLE_ADAPT_DRAIN=1, EXACT_REPLY_CACHE=1, 2MB hugetlb, T=0.6 精准编程）
   ~/mi50-rocm/Strata/deploy/mi50/strata-714-upstream.sh -H 0.0.0.0 -d
 
-  # 可选：纯 FP16 预填充（关闭 H128 MXINT8，~850-920 tok/s）或沿用官方通用思考默认温度 1.0
-  DENSE_I8=0 ~/mi50-rocm/Strata/deploy/mi50/strata-714-upstream.sh -H 0.0.0.0 -d
-  DEFAULT_TEMP="none" ~/mi50-rocm/Strata/deploy/mi50/strata-714-upstream.sh -H 0.0.0.0 -d
-
-  # 一键回退全链路 100% 参考模式（关闭全部近似与重排核，强制 --kv fp16）
+  # 显式 opt-in 加速项（按场景组合，均独立可开关）：
+  # 1) 多轮 Agent 中短增量预填充再提速 18%-31%（100% 逐比特相同 KL）：
+  PREFILL_CPU_SHARE=auto ~/mi50-rocm/Strata/deploy/mi50/strata-714-upstream.sh -H 0.0.0.0 -d
+  # 2) 代码重构编辑加速 +1.7%（100% 逐比特无损）：
+  LOOKUP_CHAIN=8 ~/mi50-rocm/Strata/deploy/mi50/strata-714-upstream.sh -H 0.0.0.0 -d
+  # 3) 128K-256K 省内存极限档（KV 锁页 RAM 6.0->2.32 GiB, +241 专家槽, 38.5K/108.6K NIAH PASS）：
+  KV_TYPE=k8t4 ~/mi50-rocm/Strata/deploy/mi50/strata-714-upstream.sh -H 0.0.0.0 -d
+  # 4) 纯 FP16 预填充（KL=0.000161）或全链路 100% 逐比特参考回退：
+  DENSE_I8=0 DETERMINISTIC=1 ~/mi50-rocm/Strata/deploy/mi50/strata-714-upstream.sh -H 0.0.0.0 -d
   BIT_EXACT=1 ~/mi50-rocm/Strata/deploy/mi50/strata-714-upstream.sh -H 0.0.0.0 -d
 
   # 切换低温均衡档（1800 / 1150 MHz, 260W）或恢复原厂频率（1725 / 1000 MHz, 225W）
