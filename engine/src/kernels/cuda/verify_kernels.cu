@@ -353,7 +353,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
         n_keep = grp.keep[gi];
     }
     __shared__ float sk[2][S], sq[2][S];
-    __shared__ float red_kv[RG][S];
+    __shared__ float red_kv[2][RG][S];
     __shared__ float red_o[RG][S];
     __shared__ float wsum[S / 32];
     const int head = blockIdx.x;
@@ -373,24 +373,24 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
     const size_t row_stride = (size_t) h_v * S;
 #pragma unroll
     for (int r = 0; r < RPG; ++r) s[r] = ALL_OUT ? __ldg(&base[r * row_stride]) : base[r * row_stride];
+    __syncthreads();
     for (int t = 0; t < n; ++t) {
         const int cur = t & 1, nxt = (t + 1) & 1;
         const float* ht = hbuf + (size_t) t * C;
         const bool need_out = ALL_OUT || (t >= t_out_begin);
-        __syncthreads();
+        const float g = __expf(gate[(size_t) t * h_v + head]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[cur][rg * RPG + r], kv);
+        red_kv[cur][rg][col] = kv;
         if (t + 1 < n) {
             const float* ht_next = ht + C;
             const bool need_next = ALL_OUT || (t + 1 >= t_out_begin);
             if (rg == 0) sk[nxt][col] = ht_next[qk + qh * S + col];
             else if (rg == 1 && need_next) sq[nxt][col] = ht_next[qh * S + col];
         }
-        const float g = __expf(gate[(size_t) t * h_v + head]);
-        float kv = 0.0f;
-#pragma unroll
-        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[cur][rg * RPG + r], kv);
-        red_kv[rg][col] = kv;
         __syncthreads();
-        const float kv_col = red_kv[0][col] + red_kv[1][col] + red_kv[2][col] + red_kv[3][col];
+        const float kv_col = red_kv[cur][0][col] + red_kv[cur][1][col] + red_kv[cur][2][col] + red_kv[cur][3][col];
         const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
         if (!need_out) {
 #pragma unroll
@@ -448,8 +448,9 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_step_split_kernel(float* __r
                                                                       float* __restrict__ y, int h_k, int h_v, int T,
                                                                       const int32_t* __restrict__ n_keep,
                                                                       int t_out_begin) {
-    __shared__ float sk[S], sq[S];
-    __shared__ float red[RG][GS_COLS];
+    // S10.8: double-buffered sk/sq + double-buffered red_kv + red_o cut barriers per token from 5 down to 2 (OUT) / 1 (!OUT), bit-exact.
+    __shared__ float sk[2][S], sq[2][S];
+    __shared__ float red_kv[2][RG][GS_COLS], red_o[RG][GS_COLS];
     const int head = blockIdx.x;
     const int c0 = blockIdx.y * GS_COLS;
     const int lc = threadIdx.x;                 // local column
@@ -460,37 +461,48 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_step_split_kernel(float* __r
     const int qk = S * h_k;
     const int value_dim = S * h_v;
     const int n = n_keep ? *n_keep : T;
+    if (n > 0 && tid < S) {
+        sk[0][tid] = hbuf[qk + qh * S + tid];
+        if constexpr (OUT) sq[0][tid] = hbuf[qh * S + tid];
+    }
     float s[RPG];
     float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
     const size_t row_stride = (size_t) h_v * S;
 #pragma unroll
-    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+    for (int r = 0; r < RPG; ++r) s[r] = (n_keep == nullptr) ? __ldg(&base[r * row_stride]) : base[r * row_stride];
+    __syncthreads();
     for (int t = 0; t < n; ++t) {
+        const int cur = t & 1, nxt = (t + 1) & 1;
         const float* ht = hbuf + (size_t) t * C;
-        __syncthreads();
-        if (tid < S) { sk[tid] = ht[qk + qh * S + tid]; sq[tid] = ht[qh * S + tid]; }
-        __syncthreads();
         const float g = __expf(gate[(size_t) t * h_v + head]);
         float kv = 0.0f;
 #pragma unroll
-        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
-        red[rg][lc] = kv;
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[cur][rg * RPG + r], kv);
+        red_kv[cur][rg][lc] = kv;
+        if (t + 1 < n && tid < S) {
+            const float* ht_next = ht + C;
+            sk[nxt][tid] = ht_next[qk + qh * S + tid];
+            if constexpr (OUT) sq[nxt][tid] = ht_next[qh * S + tid];
+        }
         __syncthreads();
-        const float kv_col = red[0][lc] + red[1][lc] + red[2][lc] + red[3][lc];
+        const float kv_col = red_kv[cur][0][lc] + red_kv[cur][1][lc] + red_kv[cur][2][lc] + red_kv[cur][3][lc];
         const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
+        if constexpr (!OUT) {
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) s[r] = fmaf(g, s[r], sk[cur][rg * RPG + r] * delta);
+            continue;
+        }
         float o = 0.0f;
 #pragma unroll
         for (int r = 0; r < RPG; ++r) {
-            s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
-            o = fmaf(s[r], sq[rg * RPG + r], o);
+            s[r] = fmaf(g, s[r], sk[cur][rg * RPG + r] * delta);
+            o = fmaf(s[r], sq[cur][rg * RPG + r], o);
         }
-        if (!OUT) continue;
-        __syncthreads();
-        red[rg][lc] = o;
+        red_o[rg][lc] = o;
         __syncthreads();
         if (rg == 0 && t >= t_out_begin)
             y[(size_t) t * value_dim + head * S + col] =
-                (red[0][lc] + red[1][lc] + red[2][lc] + red[3][lc]) * rsqrtf((float) S);
+                (red_o[0][lc] + red_o[1][lc] + red_o[2][lc] + red_o[3][lc]) * rsqrtf((float) S);
     }
     if (n_keep != nullptr && n > 0) {
 #pragma unroll
@@ -1358,6 +1370,9 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     // n_tok: up to kVerifyLongT (a long window's second token group replays the state from its first token); the
     // default kernels loop over the tokens, the STRATA_GDN_SPLIT ones hold kVerifyMaxT per thread
     static const bool split = [] { const char* v = std::getenv("STRATA_GDN_SPLIT"); return v && v[0] == '1'; }();
+    // S10.8: STRATA_GDN_VERIFY_SPLIT splits ONLY the verify pass (192 CTAs filling all 60 CUs + 2 barriers/tok),
+    // strictly preserving 2-launch STRATA_COMMIT_BATCH=1 on commit!
+    static const bool verify_split = [] { const char* v = std::getenv("STRATA_GDN_VERIFY_SPLIT"); return v && v[0] == '1'; }();
     if (!state || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k || n_tok < 1 ||
         n_tok > (split ? kVerifyMaxT : kVerifyLongT)) {
         std::fprintf(stderr, "gdn_step_norm_multi: invalid arguments\n");
@@ -1365,7 +1380,8 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     }
     // S26: the split runs where it is faster (gfx1151 harness, h_v 48: the commit 8-19% per call; a window of 2+ rows
     // 3-13%; one row: no gain, the old kernel stays) - bitwise equal in every case
-    if (split && (t_out_begin >= n_tok || n_tok - t_out_begin >= 2)) {
+    if ((split && (t_out_begin >= n_tok || n_tok - t_out_begin >= 2)) ||
+        (verify_split && t_out_begin < n_tok && n_tok - t_out_begin >= 2 && n_tok <= kVerifyMaxT)) {
         const dim3 grid((unsigned) h_v, S / GS_COLS), block(GS_COLS, RG);
         if (t_out_begin >= n_tok) {   // no outputs (the commit): the state only
             if (n_tok > kVerifyNarrowT)

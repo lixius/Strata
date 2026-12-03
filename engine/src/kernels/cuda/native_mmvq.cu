@@ -3202,6 +3202,33 @@ __global__ void gfx906_hetero_pair_2560_tp_kernel(int type1, const void* __restr
     }
 }
 
+// S10.8: Mismatched-n_out heterogeneous pair launch for n_in == 2560, n_out1/n_out2 >= 1024 (all 36 GDN wqkv+wg layers!)
+template<int NCOLS>
+__launch_bounds__(512, 2)
+__global__ void gfx906_hetero_pair_2560_512_tp_kernel(int type1, const void* __restrict__ w1, int n_out1,
+                                                      int type2, const void* __restrict__ w2, int n_out2,
+                                                      const Q81Block* __restrict__ x,
+                                                      float* __restrict__ y1, float* __restrict__ y2,
+                                                      int blocks1) {
+    __shared__ Gfx906TpSmem<NCOLS> sm;
+    const bool second = (int(blockIdx.x) >= blocks1);
+    const int blk_x = second ? (int(blockIdx.x) - blocks1) : int(blockIdx.x);
+    const int my_type = second ? type2 : type1;
+    const void* w_raw = second ? w2 : w1;
+    float* y = second ? y2 : y1;
+    const int n_out = second ? n_out2 : n_out1;
+
+    if (my_type == 14) {
+        gfx906_q6k_2560_tp_dev<NCOLS, 512, true>(static_cast<const Q6KBlock*>(w_raw), x, y, n_out, blk_x, sm);
+    } else if (my_type == 12) {
+        gfx906_kquant_2560_tp_dev<4, NCOLS, 512, true>(w_raw, x, y, n_out, blk_x, sm);
+    } else if (my_type == 13) {
+        gfx906_kquant_2560_tp_dev<5, NCOLS, 512, false>(w_raw, x, y, n_out, blk_x, sm);
+    } else {
+        gfx906_kquant_2560_tp_dev<23, NCOLS, 512, (NCOLS <= 4)>(w_raw, x, y, n_out, blk_x, sm);
+    }
+}
+
 template<int KIND, int NCOLS, bool R2>
 __launch_bounds__(512, 2)
 __global__ void gfx906_kquant_k8_kernel(const void* __restrict__ w_raw,
@@ -4847,6 +4874,45 @@ bool native_mmvq_pair2(int type1, const void* w1, int type2, const void* w2, con
     }
 #endif
     if (type1 == type2) return native_mmvq_pair(type1, w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream);
+    return false;
+}
+
+bool native_mmvq_pair2_nm(int type1, const void* w1, int n_out1, int type2, const void* w2, int n_out2,
+                          const void* x_q8_1, float* y1, float* y2, int n_in, int ncols, void* stream) {
+#if defined(STRATA_HIP_GFX906)
+    auto ok_type = [](int t) { return t == 12 || t == 13 || t == 14 || t == 23; };
+    if (!g_wave_off && g_mmvq_fast && ok_type(type1) && ok_type(type2) && n_in == 2560 &&
+        n_out1 >= 1024 && n_out2 >= 1024 && ncols >= 1 && ncols <= 8 && w1 && w2 && x_q8_1 && y1 && y2 && stream) {
+        if ((type1 == 14 || type2 == 14) && !q6_packed_registry().empty() &&
+            (q6_packed_registry().count(w1) || q6_packed_registry().count(w2)))
+            return false;
+        validate_pointer(w1);
+        validate_pointer(w2);
+        validate_pointer(x_q8_1);
+        validate_pointer(y1);
+        validate_pointer(y2);
+        validate_stream(stream);
+        const auto* x = static_cast<const Q81Block*>(x_q8_1);
+        const auto s = static_cast<cudaStream_t>(stream);
+        const int blocks1 = (n_out1 + 31) / 32;
+        const int blocks2 = (n_out2 + 31) / 32;
+        const unsigned grid = unsigned(blocks1 + blocks2);
+        strata::dispatch::kernel(strata::dispatch::kDense, 0, type1, n_in, n_out1 + n_out2, ncols);
+        switch (ncols) {
+            case 1: gfx906_hetero_pair_2560_512_tp_kernel<1><<<grid, 512, 0, s>>>(type1, w1, n_out1, type2, w2, n_out2, x, y1, y2, blocks1); break;
+            case 2: gfx906_hetero_pair_2560_512_tp_kernel<2><<<grid, 512, 0, s>>>(type1, w1, n_out1, type2, w2, n_out2, x, y1, y2, blocks1); break;
+            case 3: gfx906_hetero_pair_2560_512_tp_kernel<3><<<grid, 512, 0, s>>>(type1, w1, n_out1, type2, w2, n_out2, x, y1, y2, blocks1); break;
+            case 4: gfx906_hetero_pair_2560_512_tp_kernel<4><<<grid, 512, 0, s>>>(type1, w1, n_out1, type2, w2, n_out2, x, y1, y2, blocks1); break;
+            case 5: gfx906_hetero_pair_2560_512_tp_kernel<5><<<grid, 512, 0, s>>>(type1, w1, n_out1, type2, w2, n_out2, x, y1, y2, blocks1); break;
+            case 6: gfx906_hetero_pair_2560_512_tp_kernel<6><<<grid, 512, 0, s>>>(type1, w1, n_out1, type2, w2, n_out2, x, y1, y2, blocks1); break;
+            case 7: gfx906_hetero_pair_2560_512_tp_kernel<7><<<grid, 512, 0, s>>>(type1, w1, n_out1, type2, w2, n_out2, x, y1, y2, blocks1); break;
+            default: gfx906_hetero_pair_2560_512_tp_kernel<8><<<grid, 512, 0, s>>>(type1, w1, n_out1, type2, w2, n_out2, x, y1, y2, blocks1); break;
+        }
+        launch_check();
+        return true;
+    }
+#endif
+    if (n_out1 == n_out2) return native_mmvq_pair2(type1, w1, type2, w2, x_q8_1, y1, y2, n_in, n_out1, ncols, stream);
     return false;
 }
 

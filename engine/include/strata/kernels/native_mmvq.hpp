@@ -162,6 +162,10 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
 /// launches w1 (type1) -> y1 and w2 (type2) -> y2 in ONE kernel when supported, else returns false.
 bool native_mmvq_pair2(int type1, const void* w1, int type2, const void* w2, const void* x_q8_1, float* y1, float* y2,
                        int n_in, int n_out, int ncols, void* stream);
+/// S10.8: mismatched-n_out heterogeneous pair variant (e.g. 36 GDN layers wqkv 10240 + wg 6144 sharing x_q8_1):
+/// launches w1 (type1, n_out1) -> y1 and w2 (type2, n_out2) -> y2 in ONE kernel when supported, else returns false.
+bool native_mmvq_pair2_nm(int type1, const void* w1, int n_out1, int type2, const void* w2, int n_out2,
+                          const void* x_q8_1, float* y1, float* y2, int n_in, int ncols, void* stream);
 
 // Fork F4 (Eddoursul): 2..4 columns also INTERLEAVED, so one 16-byte load reads a position of every column: CP = 2 (2
 // columns) or 4 (3-4), zero-padded; nb = n_in / 32 blocks; int32 bm[nb][8][CP] (block-major), int32 pm[8][nb][CP]
