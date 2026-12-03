@@ -370,4 +370,10 @@ void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tabl
                     const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
                     const KvHostPools* host = nullptr);
 
+/// Batched `kv_append_step` for `n_tok` tokens in a single capturable launch (16-byte coalesced writes to VRAM and
+/// pinned host mirror). `steps` is `[n_tok][step_stride]`, `kcur`/`vcur` are `[n_tok][row_stride]` floats.
+void kv_append_fp16_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* steps,
+                          int step_stride, const float* kcur, const float* vcur, int row_stride, int n_tok,
+                          const QsaShapes& s, void* stream, const KvHostPools* host = nullptr);
+
 }  // namespace strata::kernels

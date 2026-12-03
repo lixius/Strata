@@ -142,6 +142,75 @@ __global__ void kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __rest
     }
 }
 
+__launch_bounds__(64)
+__global__ void kv_append_fp16_steps_vec8_kernel(uint16_t* __restrict__ k_pool, uint16_t* __restrict__ v_pool,
+                                                 const int32_t* __restrict__ table,
+                                                 const int32_t* __restrict__ steps, int step_stride,
+                                                 const float* __restrict__ kcur, const float* __restrict__ vcur,
+                                                 int row_stride, int kv_heads, int head_dim, int page_size,
+                                                 KvHostPools host) {
+    const int hd8 = head_dim >> 3;
+    const int i8 = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    if (i8 >= kv_heads * hd8) return;
+    const int t = (int) blockIdx.y;
+    const int is_v = (int) blockIdx.z;
+    const long long pos = (long long) __ldg(steps + (long long) t * step_stride + kStepPos);
+    const long long blk = pos / page_size;
+    const long long off = pos - blk * page_size;
+    const long long page = (long long) __ldg(table + blk);
+    uint16_t* const dst_host = is_v ? host.v_pool : host.k_pool;
+    if (page < 0 && dst_host == nullptr) return;
+
+    const float* const src = (is_v ? vcur : kcur) + (long long) t * row_stride + (long long) i8 * 8;
+    const float4 a = *reinterpret_cast<const float4*>(src);
+    const float4 b = *reinterpret_cast<const float4*>(src + 4);
+    uint4 out;
+    out.x = (uint32_t) f16_from_f32(a.x) | ((uint32_t) f16_from_f32(a.y) << 16);
+    out.y = (uint32_t) f16_from_f32(a.z) | ((uint32_t) f16_from_f32(a.w) << 16);
+    out.z = (uint32_t) f16_from_f32(b.x) | ((uint32_t) f16_from_f32(b.y) << 16);
+    out.w = (uint32_t) f16_from_f32(b.z) | ((uint32_t) f16_from_f32(b.w) << 16);
+
+    const int h = i8 / hd8;
+    const int d8 = i8 - h * hd8;
+    if (page >= 0) {
+        const long long row = (page * kv_heads + h) * page_size + off;
+        uint16_t* const dst_dev = is_v ? v_pool : k_pool;
+        reinterpret_cast<uint4*>(dst_dev + row * head_dim)[d8] = out;
+    }
+    if (dst_host != nullptr) {
+        const long long row = (blk * kv_heads + h) * page_size + off;
+        reinterpret_cast<uint4*>(dst_host + row * head_dim)[d8] = out;
+    }
+}
+
+__global__ void kv_append_fp16_steps_scalar_kernel(uint16_t* __restrict__ k_pool, uint16_t* __restrict__ v_pool,
+                                                   const int32_t* __restrict__ table,
+                                                   const int32_t* __restrict__ steps, int step_stride,
+                                                   const float* __restrict__ kcur, const float* __restrict__ vcur,
+                                                   int row_stride, int kv_heads, int head_dim, int page_size,
+                                                   KvHostPools host) {
+    const int i = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    if (i >= kv_heads * head_dim) return;
+    const int t = (int) blockIdx.y;
+    const long long pos = (long long) __ldg(steps + (long long) t * step_stride + kStepPos);
+    const long long blk = pos / page_size;
+    const long long off = pos - blk * page_size;
+    const long long page = (long long) __ldg(table + blk);
+    const int h = i / head_dim, d = i - h * head_dim;
+    const uint16_t kh = f16_from_f32(kcur[(long long) t * row_stride + i]);
+    const uint16_t vh = f16_from_f32(vcur[(long long) t * row_stride + i]);
+    if (page >= 0) {
+        const long long row = (page * kv_heads + h) * page_size + off;
+        k_pool[row * head_dim + d] = kh;
+        v_pool[row * head_dim + d] = vh;
+    }
+    if (host.k_pool != nullptr) {
+        const long long row = (blk * kv_heads + h) * page_size + off;
+        host.k_pool[row * head_dim + d] = kh;
+        host.v_pool[row * head_dim + d] = vh;
+    }
+}
+
 // ================= 2. indexer_key_append =================
 
 /// Appends the raw key, and on a block completion pools AND ROTATES the pooled row.  One thread per indexer
@@ -603,6 +672,33 @@ void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tabl
         host ? *host : KvHostPools{});
     check_launch("kv_append");
     if (stream == nullptr) check_sync("kv_append");
+}
+
+void kv_append_fp16_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* steps,
+                          int step_stride, const float* kcur, const float* vcur, int row_stride, int n_tok,
+                          const QsaShapes& s, void* stream, const KvHostPools* host) {
+    validate(s, "kv_append_fp16_steps");
+    if (n_tok <= 0) return;
+    if (steps == nullptr) fail("kv_append_fp16_steps: steps is null");
+    const KvHostPools h = host ? *host : KvHostPools{};
+    const uintptr_t align_mask = (uintptr_t) k_pool | (uintptr_t) v_pool | (uintptr_t) kcur | (uintptr_t) vcur |
+                                 (uintptr_t) h.k_pool | (uintptr_t) h.v_pool;
+    const bool vec8_ok = ((s.head_dim & 7) == 0) && ((row_stride & 3) == 0) && ((align_mask & 15) == 0);
+    if (vec8_ok) {
+        const long long n8 = s.n_head_kv * (s.head_dim >> 3);
+        const dim3 grid((unsigned) grid_for(n8, 64), (unsigned) n_tok, 2u);
+        kv_append_fp16_steps_vec8_kernel<<<grid, 64, 0, (cudaStream_t) stream>>>(
+            k_pool, v_pool, page_table, steps, step_stride, kcur, vcur, row_stride, (int) s.n_head_kv,
+            (int) s.head_dim, (int) s.page_size, h);
+    } else {
+        const long long n = s.n_head_kv * s.head_dim;
+        const dim3 grid((unsigned) grid_for(n, THREADS), (unsigned) n_tok, 1u);
+        kv_append_fp16_steps_scalar_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(
+            k_pool, v_pool, page_table, steps, step_stride, kcur, vcur, row_stride, (int) s.n_head_kv,
+            (int) s.head_dim, (int) s.page_size, h);
+    }
+    check_launch("kv_append_fp16_steps");
+    if (stream == nullptr) check_sync("kv_append_fp16_steps");
 }
 
 void qsa_index_step(const float* pooled, const float* q_idx, const float* bias, const QsaShapes& s,

@@ -166,6 +166,7 @@ MI50_OC_PROFILE="${MI50_OC_PROFILE:-ultra}"
 AMDGPU_IRQ_CPUS="${AMDGPU_IRQ_CPUS:-19,39}"
 DECODE_TIMING="${DECODE_TIMING:-0}"
 PREFILL_TIMING="${PREFILL_TIMING:-0}"
+DETERMINISTIC="${DETERMINISTIC:-0}"
 ROCBLAS_TABLE="${ROCBLAS_TABLE:-/work/Strata/terminal/tools/hip/gfx906-rocblas-5.5.0.cd957402309.txt}"
 
 if [[ "$BIT_EXACT" == "1" ]]; then
@@ -247,7 +248,7 @@ cfg = {
     "--pool-workers", "${POOL_WORKERS}",
     "--aux-cpus", "${AUX_CPUS}",
     "--ple-io", "${PLE_IO}",
-    "--pcie-frac", "0",
+    "--pcie-frac", "1" if "${DETERMINISTIC}" == "1" else "0",
     "--vram-reserve-mib", "${VRAM_RESERVE_MIB}",
     "--conversation-cache-mib", "${CONV_CACHE_MIB}",
     "--conversation-cache-slots", "${CONV_CACHE_SLOTS}",
@@ -376,6 +377,10 @@ if "${DECODE_TIMING}" == "1":
   cfg["env"]["STRATA_VERIFY_PROFILE"] = "1"
 if "${PREFILL_TIMING}" == "1":
   cfg["env"]["STRATA_PREFILL_TIMING"] = "1"
+if "${DETERMINISTIC}" == "1":
+  cfg["args"].append("--deterministic")
+  cfg["env"]["STRATA_DETERMINISTIC"] = "1"
+  cfg["env"]["STRATA_SPEC_FIXED"] = "1"
 if "${API_KEY}":
   cfg["api_key"] = "${API_KEY}"
 json.dump(cfg, open(sys.argv[1], "w"), indent=2)

@@ -1278,6 +1278,9 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         else if (!no_batch_kv && st_.kv_int8)
             kv_append_q8_steps(st_.k_q, st_.v_q, st_.k_scale, st_.v_scale, st_.page_table, step, 4, kcur_, vcur_,
                                (int) (NKV * HD), T, s, cs, &st_.host);
+        else if (!no_batch_kv)
+            kv_append_fp16_steps(st_.k_pool, st_.v_pool, st_.page_table, step, 4, kcur_, vcur_,
+                                 (int) (NKV * HD), T, s, cs, &st_.host);
         else
             for (int t = 0; t < T; ++t) {
                 if (st_.kv_q4)
