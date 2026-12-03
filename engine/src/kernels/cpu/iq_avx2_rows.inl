@@ -614,8 +614,8 @@ void dot_type(int type, int nt, const uint8_t* w, size_t row_bytes, int n, const
 template <int NT> STRATA_ROWS_FN
 void iq4nl_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* const* y, float* const* out,
                 int r0, int r1) {
-    const __m128i values = _mm_loadu_si128((const __m128i*) kvalues_iq4nl);
-    const __m128i m4b = _mm_set1_epi8(0x0f);
+    const __m256i values256 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kvalues_iq4nl));
+    const __m256i m4b256 = _mm256_set1_epi8(0x0f);
     const int nb = n / QK4_NL;
     const int pf = prefetch_distance();
     // Hoist per-block FP16->FP32 activation scales once outside the row loop (bit-exact).
@@ -632,16 +632,27 @@ void iq4nl_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* con
         for (int ib = 0; ib < nb; ++ib) dy_ptr[t][ib] = h2f(y[t][ib].d);
     for (int r = r0; r < r1; ++r) {
         const uint8_t* row = w + (size_t) r * row_bytes;
+        if (pf > 0) {
+            const char* p = (const char*) row + pf;
+            if (row_bytes == 360) {   // Flash-Next n_ff=640 (20 x 18B = 360B): 6 cache lines, zero loop overhead
+                _mm_prefetch(p, _MM_HINT_T0);
+                _mm_prefetch(p + 64, _MM_HINT_T0);
+                _mm_prefetch(p + 128, _MM_HINT_T0);
+                _mm_prefetch(p + 192, _MM_HINT_T0);
+                _mm_prefetch(p + 256, _MM_HINT_T0);
+                _mm_prefetch(p + 320, _MM_HINT_T0);
+            } else {
+                for (size_t off = 0; off < row_bytes; off += 64) _mm_prefetch(p + off, _MM_HINT_T0);
+            }
+        }
         __m256 accf[NT];
         for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
         for (int ib = 0; ib < nb; ++ib) {
             const uint8_t* blk = row + (size_t) ib * sizeof(block_iq4_nl);
-            rows_ahead(blk, pf);
             const __m128i bits = _mm_loadu_si128((const __m128i*) (blk + 2));
-            const __m128i lo = _mm_and_si128(bits, m4b);                      // values 0..15
-            const __m128i hi = _mm_and_si128(_mm_srli_epi16(bits, 4), m4b);    // values 16..31
-            const __m256i q4 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_shuffle_epi8(values, lo)),
-                                                       _mm_shuffle_epi8(values, hi), 1);
+            // Single 256-bit vpshufb + vpand instead of 2x 128-bit vpshufb + 2x vpand (saves 1 Port-5 shuffle/block).
+            const __m256i raw = _mm256_inserti128_si256(_mm256_castsi128_si256(bits), _mm_srli_epi16(bits, 4), 1);
+            const __m256i q4 = _mm256_shuffle_epi8(values256, _mm256_and_si256(raw, m4b256));
             const __m256i aq = _mm256_sign_epi8(q4, q4);   // |w|: the unsigned operand of maddubs
             const float dx = h2f(u16(blk));
             for (int t = 0; t < NT; ++t) {

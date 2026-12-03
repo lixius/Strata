@@ -253,7 +253,7 @@ template <> struct Fmt32<18> {   // IQ3_XXS: d, qs[64] grid bytes, 8 x u32 (4 x 
         const uint32_t w = u32(b + 2 + 64 + 8 * j + 4 * half);
         sgn = _mm256_set_epi64x((long long) even_signs.v[(w >> 21) & 127], (long long) even_signs.v[(w >> 14) & 127],
                                 (long long) even_signs.v[(w >> 7) & 127], (long long) even_signs.v[w & 127]);
-        sc = sc32(2 * (int) (w >> 28) + 1);
+        sc = scale_vec(scale_vecs.s32[w >> 28]);
     }
 };
 
@@ -307,12 +307,12 @@ template <> struct Fmt32<121> {
         g = _mm256_i32gather_epi32((const int*) iq3s_grid, _mm256_or_si256(lo, hb), 4);
         sgn = sgn_half(b + 74 + 8 * j, half);
         const uint8_t s = b[106 + j];
-        sc = sc32(half ? 2 * (s >> 4) + 1 : 2 * (s & 15) + 1);
+        sc = scale_vec(scale_vecs.s32[half ? s >> 4 : s & 15]);
     }
 };
 
-// IQ3_XXS: the grid entries and the four even-sign masks each by one gather.  P-core gate/up rows at three tokens:
-// 0.26 -> 0.24 ms.
+// IQ3_XXS: gather only the 8 grid words (vpgatherdd); direct memory loadl_epi64/loadh_pd for the 4 even-sign
+// qwords and scale vector (frees integer ALU/GPR ports while vpgatherdd executes; -21..-25% at nt=3..4 on Broadwell).
 template <> struct Fmt32<118> {
     static constexpr int bytes = 98;
     static constexpr float K = 0.25f;
@@ -320,8 +320,12 @@ template <> struct Fmt32<118> {
         const uint8_t* q = b + 2 + 16 * j + 8 * half;
         g = _mm256_i32gather_epi32((const int*) iq3xxs_grid, _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) q)), 4);
         const uint32_t w = u32(b + 2 + 64 + 8 * j + 4 * half);
-        sgn = even_signs4(w);
-        sc = sc32(2 * (int) (w >> 28) + 1);
+        const __m128d slo = _mm_loadh_pd(_mm_castsi128_pd(_mm_loadl_epi64((const __m128i*) (even_signs.v + (w & 127)))),
+                                         (const double*) (even_signs.v + ((w >> 7) & 127)));
+        const __m128d shi = _mm_loadh_pd(_mm_castsi128_pd(_mm_loadl_epi64((const __m128i*) (even_signs.v + ((w >> 14) & 127)))),
+                                         (const double*) (even_signs.v + ((w >> 21) & 127)));
+        sgn = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_castpd_si128(slo)), _mm_castpd_si128(shi), 1);
+        sc = scale_vec(scale_vecs.s32[w >> 28]);
     }
 };
 
@@ -498,12 +502,12 @@ int iq256_variant() noexcept {
 inline int iq256_variant_for(int type, int nt) noexcept {
     int v = iq256_variant();
     if ((v & kIq256Gather) != 0) {
-        // On 16-YMM AVX2 (no AVX-512), nt >= 5 holds 2*nt >= 10 accumulators and spills YMMs in vpgather.
-        // At nt <= 4: 8-lane vpgatherdd (IQ3_S=21) wins at nt=1..4; 4-lane vpgatherqq wins at nt=3..4 (IQ3_XXS=18) and nt=4 (IQ2_S=22).
-#if !defined(__AVX512F__)
-        if (nt > 4) v &= ~kIq256Gather;
-#endif
-        if ((type == 18 && nt < 3) || (type == 22 && nt < 4)) v &= ~kIq256Gather;
+        // Empirically calibrated on 16-YMM AVX2 (Broadwell E5-2673 v4, iq_avx2_parity --bench):
+        // - IQ3_S (21): vpgatherdd wins across ALL nt=1..8 (-3..-25%).
+        // - IQ3_XXS (18): grid-only vpgatherdd + direct even_signs wins at nt=1..4 (-2..-25%); scalar wins at nt>=5.
+        // - IQ2_S (22): 4-lane vpgatherqq loses to scalar at nt=1..6 and only edges out at nt>=7.
+        if (type == 18 && nt > 4) v &= ~kIq256Gather;
+        if (type == 22 && nt < 7) v &= ~kIq256Gather;
     }
     return v;
 }
