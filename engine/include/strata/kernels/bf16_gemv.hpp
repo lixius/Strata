@@ -66,5 +66,10 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
 bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
                                    int64_t ldy_aux, void* stream);
+/// S10.7: fused pair of two BF16/F32 GEMVs sharing the same input `x` (e.g. QSA indexer `wik` + `wiq`) in ONE launch,
+/// every output bit-identical to two separate `bf16_gemv_fp32_mmvf_multi` calls.
+bool bf16_gemv_fp32_mmvf_multi_pair(const float* x, int64_t ldx, const uint16_t* w1, float* y1, int64_t ldy1,
+                                    int64_t n_out1, const uint16_t* w2, float* y2, int64_t ldy2, int64_t n_out2,
+                                    int64_t n_in, int n_tok, void* stream);
 
 }  // namespace strata::kernels

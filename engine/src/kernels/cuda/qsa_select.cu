@@ -2542,14 +2542,13 @@ bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t n
 #endif
 }
 
-#if !defined(__HIPCC__)
-// ---- the decode top-k split over many CTAs, for cards without thread-block clusters (Turing: a decode window's 1-6
-// queries ran block_topk_wide_kernel on 1-6 SMs, ~230 us a call at 420K cells, RTX 2080 Ti).  A query's blocks are
+// ---- the decode top-k split over many CTAs, for cards without thread-block clusters (Turing & AMD HIP: a decode window's 1-8
+// queries otherwise ran block_topk_wide_kernel on 1-8 CUs/SMs).  A query's blocks are
 // cut into chunks of SP_CH; six launches: four radix passes (each chunk adds its 8-bit histogram to the query's global
 // one), a count of each chunk's cells above / at the threshold, and the emit.  Each pass's CTAs take the previous
 // digit from the complete histogram with block_topk_kernel's rule (the largest digit whose cells at or above it reach
 // the width; 0 when none) - pure functions of integer counts, so every CTA finds the same digit, and the threshold,
-// `above` and the emitted cells are block_topk_kernel's: identical ids.  STRATA_TOPK_SPLIT=0 keeps the wide kernel.
+// `above` and the emitted cells are block_topk_kernel's: identical ids.  STRATA_TOPK_SPLIT=0/1 forces off/on.
 constexpr int SP_T = 256, SP_W = SP_T / 32, SP_CH = 2048, SP_MAXQ = 16, SP_MAXCH = 512;
 __device__ int g_sp_hist[SP_MAXQ][4][256];
 __device__ int g_sp_state[5][SP_MAXQ][2];          // after p digits: prefix, above
@@ -2765,10 +2764,16 @@ bool topk_split_device() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
     if (ok[dev] == 0) {
+#if defined(STRATA_HIP_GFX906)
+        ok[dev] = (env == 0) ? 2 : 1;
+#elif defined(__HIPCC__)
+        ok[dev] = (env == 1) ? 1 : 2;
+#else
         int major = 0, minor = 0;
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
         ok[dev] = (env == 1 || strata::sm75_default(major, minor)) ? 1 : 2;   // Turing, STRATA_SM75_PERF=1
+#endif
     }
     return ok[dev] == 1;
 }
@@ -2780,7 +2785,11 @@ bool qsa_block_topk_split(const float* scores, const int32_t* steps, int64_t nq,
     static void* hist_ptr[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+#if defined(__HIPCC__)
+    if (hist_ptr[dev] == nullptr && hipGetSymbolAddress(&hist_ptr[dev], HIP_SYMBOL(g_sp_hist)) != hipSuccess) {
+#else
     if (hist_ptr[dev] == nullptr && cudaGetSymbolAddress(&hist_ptr[dev], g_sp_hist) != cudaSuccess) {
+#endif
         cudaGetLastError();
         hist_ptr[dev] = nullptr;
         return false;
@@ -2795,7 +2804,6 @@ bool qsa_block_topk_split(const float* scores, const int32_t* steps, int64_t nq,
     topk_split_emit_kernel<<<grid, SP_T, 0, s>>>(scores, steps, max_blocks, cap, ids);
     return true;
 }
-#endif
 
 #if !defined(__HIPCC__)
 // ---- the prompt path's top-k with one full read of the scores (Turing).  block_topk_wide_kernel reads a query's scores
@@ -3029,8 +3037,7 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     if (cluster && !old && nq <= CL_MAXQ && qsa_block_topk_cluster(scores, steps, nq, max_blocks, cap, s, ids, stream))
         return;
 #endif
-#if !defined(__HIPCC__)
-    // Turing decode (a window's few queries, no block count): the split kernels above; the same ids
+    // Multi-CTA split decode top-k (Turing & opt-in HIP STRATA_TOPK_SPLIT=1): the same ids
     if (!old && active_blocks <= 0 && max_blocks >= 16384 && s.idx_block == R &&
         cap >= qsa_selection_width(kTopkMaxCells, s) && topk_split_device() &&
         qsa_block_topk_split(scores, steps, nq, max_blocks, cap, ids, (cudaStream_t) stream)) {
@@ -3038,7 +3045,6 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk (split): %s\n", cudaGetErrorString(e)); std::exit(1); }
         return;
     }
-#endif
     // the blocks a query can have: the call's active count when the caller knows it (the prompt path), else the capacity.
     // Decode (no count) keeps the capacity rule and the original register width: nothing changes there.
 #if defined(__HIPCC__)

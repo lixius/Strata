@@ -66,6 +66,15 @@ int main() {
                                                           dw+(size_t)no*ni,aux,3,s);
         if (fused) { ck(cudaStreamSynchronize(s)); compare(ref,got,count); compare(aref,aux,(size_t)nt*3); }
         if (fused != (nt >= 2 && no >= 64)) { std::printf("FAIL eligibility\n"); ++mismatches; }
+        if (nt >= 2 && no >= 64) {
+            // S10.7: fused pair check (w1=no rows, w2=no rows -> both bitwise identical to single-row calls)
+            float* got2 = alloc<float>(count);
+            ck(cudaMemset(got,0xff,count*4)); ck(cudaMemset(got2,0xff,count*4));
+            const bool pf = k::bf16_gemv_fp32_mmvf_multi_pair(dx,ldx,dw,got,ldy,no,dw,got2,ldy,no,ni,nt,s);
+            if (!pf) { std::printf("FAIL pair eligibility\n"); ++mismatches; }
+            else { ck(cudaStreamSynchronize(s)); compare(ref,got,count); compare(ref,got2,count); }
+            ck(cudaFree(got2));
+        }
         ck(cudaGraphExecDestroy(exec)); ck(cudaGraphDestroy(graph));
         ck(cudaFree(dx)); ck(cudaFree(dw)); ck(cudaFree(ref)); ck(cudaFree(got)); ck(cudaFree(aux)); ck(cudaFree(aref));
         ++cases;

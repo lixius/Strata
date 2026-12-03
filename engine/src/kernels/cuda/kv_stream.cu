@@ -104,8 +104,10 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
             ++lookups;
             const int sl = m.page_table[b];
             if (sl >= 0) {
-                m.slot_stamp[sl] = epoch;
-                m.slot_ref[sl] = 1;
+                if (m.slot_stamp[sl] != epoch) {
+                    m.slot_stamp[sl] = epoch;
+                    m.slot_ref[sl] = 1;
+                }
             } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
                 // #5273: guard miss_block write against overflowing m.n_slots
                 const int miss = atomicAdd(&s_nmiss, 1);
@@ -214,10 +216,23 @@ __global__ void copy_groups_kernel(KvCopyGroups cg) {
     const Runs r = cg.runs[g];
     for (int k = blockIdx.x; k < need; k += gridDim.x) {
         const long long b = miss_block[k], sl = miss_slot[k];
-        for (int a = 0; a < r.n; ++a) {
-            const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
-            uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
-            for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
+        if (r.n == 2 && r.len[0] == r.len[1]) {
+            const int n4 = (int) (r.len[0] / 16);
+            const uint4* s0 = reinterpret_cast<const uint4*>(r.src[0] + b * r.len[0]);
+            const uint4* s1 = reinterpret_cast<const uint4*>(r.src[1] + b * r.len[1]);
+            uint4* d0 = reinterpret_cast<uint4*>(r.dst[0] + sl * r.len[0]);
+            uint4* d1 = reinterpret_cast<uint4*>(r.dst[1] + sl * r.len[1]);
+            for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+                const uint4 v0 = s0[i], v1 = s1[i];
+                d0[i] = v0;
+                d1[i] = v1;
+            }
+        } else {
+            for (int a = 0; a < r.n; ++a) {
+                const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
+                uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
+                for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
+            }
         }
     }
 }
@@ -227,10 +242,23 @@ __global__ void copy_kernel(KvStreamMap m, Runs r) {
     const int need = m.ctl[2];
     for (int k = blockIdx.x; k < need; k += gridDim.x) {
         const long long b = m.miss_block[k], sl = m.miss_slot[k];
-        for (int a = 0; a < r.n; ++a) {
-            const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
-            uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
-            for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
+        if (r.n == 2 && r.len[0] == r.len[1]) {
+            const int n4 = (int) (r.len[0] / 16);
+            const uint4* s0 = reinterpret_cast<const uint4*>(r.src[0] + b * r.len[0]);
+            const uint4* s1 = reinterpret_cast<const uint4*>(r.src[1] + b * r.len[1]);
+            uint4* d0 = reinterpret_cast<uint4*>(r.dst[0] + sl * r.len[0]);
+            uint4* d1 = reinterpret_cast<uint4*>(r.dst[1] + sl * r.len[1]);
+            for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+                const uint4 v0 = s0[i], v1 = s1[i];
+                d0[i] = v0;
+                d1[i] = v1;
+            }
+        } else {
+            for (int a = 0; a < r.n; ++a) {
+                const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
+                uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
+                for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
+            }
         }
     }
 }
@@ -287,7 +315,11 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     }
     resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
     check("resolve");
+#if defined(STRATA_HIP_GFX906)
+    copy_kernel<<<120, 256, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
+#else
     copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
+#endif
     check("copy");
 }
 
