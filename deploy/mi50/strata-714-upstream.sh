@@ -155,6 +155,11 @@ PREFILL_STAGE_GRP="${PREFILL_STAGE_GRP:-256}"
 PREFILL_STAGED_SPARSE_EV="${PREFILL_STAGED_SPARSE_EV:-1}"
 MMQ_TIER_SORT="${MMQ_TIER_SORT:-1}"
 PREFILL_CPU_SHARE="${PREFILL_CPU_SHARE:-0}"
+IDLE_ADAPT_DRAIN="${IDLE_ADAPT_DRAIN:-1}"
+ADAPT_KMISS="${ADAPT_KMISS:-2,4}"
+PROMPT_TAIL="${PROMPT_TAIL:-1}"
+ADAPT_EVERY="${ADAPT_EVERY:-8}"
+ADAPT_SWAPS="${ADAPT_SWAPS:-48}"
 DF2_FORK="${DF2_FORK:-0}"
 DF2_PRIO="${DF2_PRIO:-0}"
 DF2_PROB="${DF2_PROB:-1}"
@@ -316,6 +321,8 @@ cfg = {
     "STRATA_PREFILL_STAGE_GRP": "${PREFILL_STAGE_GRP}",
     "STRATA_PREFILL_STAGED_SPARSE_EV": "${PREFILL_STAGED_SPARSE_EV}",
     "STRATA_MMQ_TIER_SORT": "${MMQ_TIER_SORT}",
+    "STRATA_IDLE_ADAPT_DRAIN": "${IDLE_ADAPT_DRAIN}",
+    "STRATA_PROMPT_TAIL": "${PROMPT_TAIL}",
     "STRATA_DF2_FORK": "${DF2_FORK}",
     "STRATA_DF2_PRIO": "${DF2_PRIO}",
     "STRATA_DF2_PROB": "${DF2_PROB}",
@@ -384,6 +391,12 @@ if "${DETERMINISTIC}" == "1":
   cfg["args"].append("--deterministic")
   cfg["env"]["STRATA_DETERMINISTIC"] = "1"
   cfg["env"]["STRATA_SPEC_FIXED"] = "1"
+if "${ADAPT_KMISS}":
+  cfg["env"]["STRATA_ADAPT_KMISS"] = "${ADAPT_KMISS}"
+if "${ADAPT_EVERY}":
+  cfg["args"].extend(["--adapt-every", "${ADAPT_EVERY}"])
+if "${ADAPT_SWAPS}":
+  cfg["args"].extend(["--adapt-swaps", "${ADAPT_SWAPS}"])
 if "${API_KEY}":
   cfg["api_key"] = "${API_KEY}"
 json.dump(cfg, open(sys.argv[1], "w"), indent=2)

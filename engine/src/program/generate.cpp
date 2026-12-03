@@ -44,6 +44,9 @@
 #include "strata/core/batch_telemetry.hpp"
 #include "strata/core/dma_batch.hpp"
 #include "strata/program/adaptive_range.hpp"
+#include "strata/program/idle_drain.hpp"
+#include "strata/program/kmiss_tier.hpp"
+#include "strata/program/prompt_tail.hpp"
 #include "strata/core/run_manifest.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/remote_expert_opt.hpp"
@@ -15376,21 +15379,33 @@ int main(int argc, char** argv) {
         // --pipeline-windows: set while the tier adapts beside windows in flight (see its use in adapt)
         std::function<void()> adapt_fence;
         int64_t adapt_nswaps = 0;   // the blocking tier's swaps chosen, cumulative (the decode timing line's swaps/window)
+        // S10.9 (#7676 lossless): K-miss sliding window filter & prompt-tail preheat (placement only, zero loss)
+        strata::program::KMissTier kmiss = strata::program::KMissTier::from_env();
+        if (kmiss.on())
+            std::fprintf(stderr, "strata serve: adaptive tier K-miss filter ON (STRATA_ADAPT_KMISS=%d,%d)\n", kmiss.k(), kmiss.w());
+        strata::program::PromptTail ptail(g.n_layers, g.n_expert, g.n_expert_used, strata::program::PromptTail::from_env());
+        if (ptail.on())
+            std::fprintf(stderr, "strata serve: prompt-tail VRAM preheat ON (STRATA_PROMPT_TAIL: ranks=%d w=%.1f min_tok=%lld)\n",
+                         ptail.config().ranks, ptail.config().w, (long long) ptail.config().min_tokens);
         // #6560: request thread owns drive.d.usage exclusively (no race with expert_pool_dispatch_multi's += 1.0f
         // under --pipeline-windows 2); snapshot + heat + decay run on the request thread before spawning adapt().
         auto snapshot_usage = [&]() -> std::vector<float> {
             std::vector<float> snap = drive.d.usage;
+            if (kmiss.on()) kmiss.observe(snap, host_res.data());
             for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) snap[i];
             for (float& v : drive.d.usage) v *= o.adapt_decay;
+            if (kmiss.on()) kmiss.end_round(drive.d.usage);
             return snap;
         };
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
-        auto adapt = [&](const std::vector<float>& usage_snap) -> bool {
+        auto adapt = [&](const std::vector<float>& usage_snap, int swap_cap_override = -1, bool ignore_kmiss = false) -> bool {
             if (!pending.empty()) return true;   // the previous swaps are still in flight
-            if (remote_opt && !remote_opt->adapt(usage_snap, host_res, pending, o.adapt_swaps, *srcp)) return false;
+            const int swap_cap = swap_cap_override >= 0 ? swap_cap_override : o.adapt_swaps;
+            if (remote_opt && !remote_opt->adapt(usage_snap, host_res, pending, swap_cap, *srcp)) return false;
             struct Swap { float gain; int32_t layer, in, out; };
             std::vector<Swap> swaps;
             std::vector<std::pair<float, int32_t>> cand, vict;
+            const bool use_kmiss = kmiss.on() && !ignore_kmiss;
             for (int64_t l = 0; l < g.n_layers; ++l) {
                 // STRATA_ADAPT_FETCH=2: where the PCIe share fetched since the last round, its fetchable experts are
                 // the admission's; the tier keeps the rest (no share there, or not pinned)
@@ -15400,6 +15415,22 @@ int main(int argc, char** argv) {
                 vict.clear();
                 const float* u = usage_snap.data() + l * g.n_expert;
                 const int32_t* r = host_res.data() + l * g.n_expert;
+                if (use_kmiss) {
+                    auto allowed = [&](int32_t e) {
+                        return !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) &&
+                               !helper_holds(l, e) && !(fetched && srcp->pinned(l, e));
+                    };
+                    kmiss.select(l, g.n_expert, u, r, allowed, cand, vict);
+                    if (!pinned_pair.empty()) {
+                        vict.erase(std::remove_if(vict.begin(), vict.end(), [&](const auto& p) {
+                            return pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) p.second] != 0;
+                        }), vict.end());
+                    }
+                    const size_t nc = std::min(cand.size(), vict.size());
+                    for (size_t i = 0; i < nc; ++i)
+                        swaps.push_back({cand[i].first + vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
+                    continue;
+                }
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                     if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
                     else if (pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) vict.emplace_back(u[e], e);
@@ -15415,7 +15446,7 @@ int main(int argc, char** argv) {
                 }
             }
             std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
-            if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
+            if ((int) swaps.size() > swap_cap) swaps.resize((size_t) swap_cap);
             if (aov) {   // 0.1.43: the copies go in layer order and each layer's landing is told to the verify window
                 std::stable_sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.layer < b.layer; });
                 agate.landed.store(-1, std::memory_order_release);
@@ -15677,6 +15708,13 @@ int main(int argc, char** argv) {
                 vict.clear();
                 const float* u = a_usage.data() + l * g.n_expert;
                 const int32_t* r = a_res.data() + l * g.n_expert;
+                if (kmiss.on()) {
+                    kmiss.select(l, g.n_expert, u, r, [&](int32_t e) { return !helper_holds(l, e); }, cand, vict);
+                    const size_t nc = std::min(cand.size(), vict.size());
+                    for (size_t i = 0; i < nc; ++i)
+                        all.push_back({cand[i].first + vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
+                    continue;
+                }
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                     if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e)) cand.emplace_back(u[e], e); }
                     else vict.emplace_back(u[e], e);
@@ -15842,9 +15880,11 @@ int main(int argc, char** argv) {
                     a_t0 = Clock::now();
                     a_usage = drive.d.usage;
                     a_res = host_res;
+                    if (kmiss.on()) kmiss.observe(a_usage, a_res.data());
                     // #477: the routing counted, as adapt() counts it (--expert-profile-save; else `heat` is empty)
                     for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) drive.d.usage[i];
                     for (float& v : drive.d.usage) v *= o.adapt_decay;
+                    if (kmiss.on()) kmiss.end_round(drive.d.usage);
                     if (a_inline) {   // the arena: choose here (no copy back to wait for), then straight on to step 2
                         const Clock::time_point tp0 = Clock::now();
                         a_pick();
@@ -16095,14 +16135,18 @@ int main(int argc, char** argv) {
         // 149-prefetch STRATA_RAM_ADAPT2: the prompt's routing seeds the RAM policy with a limited weight
         // (STRATA_RAM_ADAPT_PROMPT_W, default 0.25: an expert every prompt token routes to counts like ~5 decode routings),
         // fading by 5% a decode window; the decode's own counts and the GPU tier are untouched
-        if (ram_adapt2.on && ram_adapt2.prompt_w > 0.0f) {
-            ram_adapt2.seed.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+        if ((ram_adapt2.on && ram_adapt2.prompt_w > 0.0f) || ptail.on()) {
+            if (ram_adapt2.on && ram_adapt2.prompt_w > 0.0f)
+                ram_adapt2.seed.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
             sp.on_routes = [&](int64_t l, const int32_t* ids, int64_t n) {
                 if (l < 0 || l >= g.n_layers || n <= 0) return;
-                const float per = ram_adapt2.prompt_w * 20.0f * (float) g.n_expert_used / (float) n;   // = w x 20 / tokens
-                float* sd = ram_adapt2.seed.data() + l * g.n_expert;
-                for (int64_t i = 0; i < n; ++i)
-                    if (ids[i] >= 0 && ids[i] < g.n_expert) sd[ids[i]] += per;
+                if (ptail.on()) ptail.record(l, ids, n);
+                if (ram_adapt2.on && ram_adapt2.prompt_w > 0.0f) {
+                    const float per = ram_adapt2.prompt_w * 20.0f * (float) g.n_expert_used / (float) n;   // = w x 20 / tokens
+                    float* sd = ram_adapt2.seed.data() + l * g.n_expert;
+                    for (int64_t i = 0; i < n; ++i)
+                        if (ids[i] >= 0 && ids[i] < g.n_expert) sd[ids[i]] += per;
+                }
             };
         }
         // STRATA_TRACE=1: one stderr line per step of a request (the log shows where a request stops)
@@ -18445,6 +18489,20 @@ int main(int argc, char** argv) {
             if (!batch_on() && !(piped && pipe_inflight()) && !strata::core::progress().busy.load()) {
                 pool_topup();
                 segpool_kick();
+            }
+            // S10.9 (#7676 lossless): STRATA_IDLE_ADAPT_DRAIN=1 finishes any in-flight adaptive round while idle
+            // between requests instead of charging it to the next request's TTFT.
+            {
+                bool line_waiting = false;
+                { std::lock_guard<std::mutex> lk(in_mu); line_waiting = !in_lines.empty(); }
+                if (strata::program::idle_drain_now(strata::program::idle_drain_env(), (bool) ajob,
+                                                    batch_on() || (piped && pipe_inflight()),
+                                                    strata::core::progress().busy.load(), line_waiting)) {
+                    if (!adapt_tick(true)) {
+                        std::printf("ERR an adaptive refill failed\n");
+                        return 1;
+                    }
+                }
             }
             if (batch_on() || (piped && pipe_inflight())) {
                 if (!try_next_line(line)) {
@@ -21454,6 +21512,7 @@ int main(int argc, char** argv) {
                 std::printf("ERR an adaptive refill failed\n");
                 return 1;
             }
+            if (ptail.on()) ptail.reset();
             // per-request sampling for the verify window's head (greedy when temperature is absent)
             strata::kernels::SamplerParams req_sp = request_sampling();
             if (!ver.set_logit_bias(req_bias, err) || (pipe && !ver_b.set_logit_bias(req_bias, err))) {
@@ -21671,6 +21730,20 @@ int main(int argc, char** argv) {
             if (mtp_room_open && room_close("prompt done") != 0) return 1;
             if (head_restore() != 0) return 1;
             tr("prompt done (slots refilled)");
+            // S10.9 (#7676 lossless): STRATA_PROMPT_TAIL=1 preheats VRAM slots from the last prompt chunk's routes
+            // once lent slots are back, before the first decode window starts (placement only, zero loss).
+            if (!cancelled && ptail.on() && (at - resume) >= ptail.config().min_tokens && ptail.layers_seen() > 0 &&
+                !drive.d.usage.empty() && o.adapt_every > 0 && o.adapt_swaps > 0) {
+                const double added = ptail.apply(drive.d.usage);
+                if (added > 0.0) {
+                    const int tail_cap = ptail.config().cap == std::numeric_limits<int>::max() ? o.adapt_swaps : ptail.config().cap;
+                    if (!adapt(drive.d.usage, tail_cap, true)) {
+                        std::printf("ERR a prompt-tail adaptive refill failed\n");
+                        return 1;
+                    }
+                    apply_pending(true);
+                }
+            }
             if (il_parts > 0)
                 std::fprintf(stderr, "strata batch: the prompt was read in %lld parts, the slots decoding %.0f ms between "
                                      "them\n", (long long) il_parts + 1, il_ms);
