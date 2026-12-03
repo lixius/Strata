@@ -148,6 +148,9 @@ ARENA_RAM_WAIT_S="${ARENA_RAM_WAIT_S:-0}"
 NR_HUGEPAGES="${NR_HUGEPAGES:-24200}"
 FUSE_HITS="${FUSE_HITS:-1}"
 FUSE_WAIT="${FUSE_WAIT:-1}"
+FUSE_HEAD_GR="${FUSE_HEAD_GR:-1}"
+SHORT_READ="${SHORT_READ:-128}"
+PREFILL_CPU_SHARE="${PREFILL_CPU_SHARE:-0}"
 DF2_FORK="${DF2_FORK:-0}"
 DF2_PRIO="${DF2_PRIO:-0}"
 DF2_PROB="${DF2_PROB:-1}"
@@ -177,6 +180,7 @@ if [[ "$BIT_EXACT" == "1" ]]; then
   GR_SPLIT=0
   GR_GFX906_BF16=0
   GR_DOWN_ROWS=0
+  FUSE_HEAD_GR=0
   Q2_BITPLANE=0
   ATTN_DOT2=0
 fi
@@ -242,6 +246,7 @@ cfg = {
     "--conversation-cache-mib", "${CONV_CACHE_MIB}",
     "--conversation-cache-slots", "${CONV_CACHE_SLOTS}",
     "--conversation-spill-mib", "${CONV_SPILL_MIB}",
+    "--short-read", "${SHORT_READ}",
   ],
   "cwd": "/work/Strata",
   "tokenizer": "/work/Strata-data/packs/${QUANT}/tokenizer",
@@ -252,7 +257,7 @@ cfg = {
   "port": int("${PORT}"),
   "backend": "hip",
   "env": {
-    "STRATA_PREFILL_CPU_SHARE": "0",
+    "STRATA_PREFILL_CPU_SHARE": "${PREFILL_CPU_SHARE}",
     "STRATA_ROUTE_TAIL_SKIP": "0",
     "STRATA_ADAPT_OVERLAP": "0",
     "STRATA_NAN_GUARD": "1",
@@ -297,6 +302,7 @@ cfg = {
     "STRATA_Q2_BITPLANE": "${Q2_BITPLANE}",
     "STRATA_FUSE_HITS": "${FUSE_HITS}",
     "STRATA_FUSE_WAIT": "${FUSE_WAIT}",
+    "STRATA_FUSE_HEAD_GR": "${FUSE_HEAD_GR}",
     "STRATA_DF2_FORK": "${DF2_FORK}",
     "STRATA_DF2_PRIO": "${DF2_PRIO}",
     "STRATA_DF2_PROB": "${DF2_PROB}",
@@ -455,6 +461,7 @@ case "$CMD" in
     if [[ "${NR_HUGEPAGES:-0}" -gt 0 ]]; then
       $SUDO sysctl -w vm.nr_hugepages="$NR_HUGEPAGES" >/dev/null 2>&1 || true
     fi
+    $SUDO sysctl -w vm.swappiness=1 >/dev/null 2>&1 || true
     echo always | $SUDO tee /sys/kernel/mm/transparent_hugepage/enabled >/dev/null 2>&1 || true
     echo advise | $SUDO tee /sys/kernel/mm/transparent_hugepage/shmem_enabled >/dev/null 2>&1 || true
     # 5. Apply MI50 runtime pp_table profile (ultra=1850/1175MHz 275W 1050mV; balanced=1800/1150MHz; stock=factory)
