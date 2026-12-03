@@ -148,6 +148,47 @@ int main() {
         check(caught, "the model finds the stale-event race in the rule 'idx >= ring'");
     }
 
+    // STRATA_PREFILL_STAGED_SPARSE_EV (staged_batch_events): fz_staged & OWN-I8 fixed 16-expert groups
+    {
+        auto staged_by_walk = [](const std::vector<bool>& st, size_t max_batch, int group) {
+            std::vector<char> need(st.size(), 0);
+            size_t b0 = 0;
+            std::vector<size_t> slots;
+            for (size_t j = 0; j < st.size(); ++j) {
+                if (st[j]) slots.push_back(j);
+                if (j + 1 - b0 < max_batch && (int) slots.size() < group && j + 1 < st.size()) continue;
+                if (!slots.empty()) need[slots.back()] = 1;
+                slots.clear();
+                b0 = j + 1;
+            }
+            return need;
+        };
+        auto run_ev = [](const std::vector<bool>& st, size_t max_batch, int group) {
+            std::vector<char> need;
+            staged_batch_events(st.size(), max_batch, group, [&](size_t j) { return (bool) st[j]; }, need);
+            return need;
+        };
+        check(run_ev({true, true, false, false, true, false, false, false, false, true}, 4, 16) ==
+                  std::vector<char>({0, 1, 0, 0, 1, 0, 0, 0, 0, 1}),
+              "a batch closed by max_batch waits on its last staged entry");
+        // OWN-I8 exact check: max_batch=16, group=16 -> closes at j%16==15 or j==n-1, waits on last staged in [16*g, 16*(g+1))
+        unsigned s = 12345;
+        bool same = true;
+        for (int it = 0; it < 2000 && same; ++it) {
+            s = s * 1103515245u + 12345u;
+            const size_t n = (s >> 8) % 300;
+            const size_t mb = (it < 500) ? 16 : (1 + (s >> 4) % 140);
+            const int group = (it < 500) ? 16 : (1 + (int) ((s >> 12) % 20));
+            std::vector<bool> st(n);
+            for (size_t j = 0; j < n; ++j) {
+                s = s * 1103515245u + 12345u;
+                st[j] = ((s >> 16) % 4) != 0;
+            }
+            same = run_ev(st, mb, group) == staged_by_walk(st, mb, group);
+        }
+        check(same, "staged_batch_events matches walk on 2,000 random layers (incl. OWN-I8)");
+    }
+
     if (g_fail == 0) std::printf("copy_events_test: all checks passed\n");
     return g_fail == 0 ? 0 : 1;
 }

@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace strata::prefill {
 
@@ -39,6 +40,28 @@ inline size_t copy_event_entry(size_t k, size_t recorded, IsRecorded is_recorded
 /// re-record the event right after the previous slot's wait.
 inline bool copy_wait_dedupe_ok(size_t idx, int ring, int group, int rel, int prev_rel) {
     return ring > group && idx > (size_t) ring && rel == prev_rel;
+}
+
+/// STRATA_PREFILL_STAGED_SPARSE_EV (#7712, extended to OWN-I8 groups): which entries of a staged layer record their
+/// "copied" event.  A batch closes at `max_batch` entries, at `group` staged entries, or at the layer's last entry;
+/// the compute stream waits once per batch, on the event of its last staged entry (copy stream is in-order).
+template <class Staged>
+inline void staged_batch_events(size_t n, size_t max_batch, int group, Staged staged, std::vector<char>& need) {
+    need.assign(n, 0);
+    size_t b0 = 0;
+    int nst = 0;
+    int64_t last_st = -1;
+    for (size_t j = 0; j < n; ++j) {
+        if (staged(j)) {
+            ++nst;
+            last_st = (int64_t) j;
+        }
+        if (j + 1 - b0 < max_batch && nst < group && j + 1 < n) continue;
+        if (last_st >= 0) need[(size_t) last_st] = 1;
+        b0 = j + 1;
+        nst = 0;
+        last_st = -1;
+    }
 }
 
 }  // namespace strata::prefill
