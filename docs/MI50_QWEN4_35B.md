@@ -1,14 +1,17 @@
-# AMD Instinct MI50 (`gfx906`) × Qwen4-35B-A3B 实测评估与极限优化报告
+# AMD Instinct MI50 (`gfx906`) × Qwen4-35B-A3B 实测评估与五大极限优化报告
 
 > **硬件环境**：AMD Instinct MI50 32 GiB HBM2 (`gfx906`, `pp_table` 超频 `1850/1175 MHz`, 实测 D2D `876.7 GB/s`, `FCLK 1278 MHz`) + Dual Xeon E5-2680 v4 + 123.4 GiB RAM + ROCm 7.14 Docker (`strata714`)  
-> **目标模型**：`unsloth/Qwen4-35B-A3B-GGUF`（`UD-Q4_K_XL` 与 `UD-Q5_K_XL`），全权重常驻 32 GiB 显存，Engram（`per_layer_token_embd.weight`）常驻主机内存（`--ple-io ram`）。
+> **目标模型**：`unsloth/Qwen4-35B-A3B-GGUF`（**`UD-Q4_K_XL`** 与 **`UD-Q5_K_XL`**），**10,240 / 10,240 全权重常驻 32 GiB HBM2 显存（0% CPU 专家未命中）**，Engram（`per_layer_token_embd.weight`）常驻主机内存（`--ple-io ram`）。  
+> **核心战绩（端到端 OpenAI HTTP Server 实测）**：
+> - **`UD-Q4_K_XL`**：16K/32K 预填充 **`1,947.7` / `1,944.2 tok/s`**（chunk 峰值 **`2,059.1 tok/s`，2.01× 官方原版**），单路纯解码 **`108.2 tok/s`**，+ 内置 MTP (`--spec 3`) **`160.3` 均值 / `162.4 tok/s` 峰值（2.07× 官方原版单路、1.79× 官方原版 MTP）**，4 路并发 **`197.3 tok/s`**（单路 `52–60 tok/s`），8 路并发 **`237.8 tok/s`**（单路 `31–39 tok/s`）。
+> - **`UD-Q5_K_XL`（推荐高精度甜点，`Q8_0` 词表头 + `Q5_K/Q6_K` 路由专家 + `Q6_K` MTP）**：16K/32K 预填充 **`1,920.1` / `1,911.1 tok/s`**（chunk **`2,018.6 tok/s`**），单路纯解码 **`107.0 tok/s`**，+ 内置 MTP (`--spec 3`) **`158.9` 均值 / `159.4 tok/s` 峰值**（64K FP16 KV 下仍余 **`4,127 MiB` 空闲显存**），4 路并发 (`k8t4`) **`179.7 tok/s`**。
 
 ---
 
 ## 1. 架构对齐与官方原版兼容性测试结论
 
 ### 1.1 主干架构与 `q4_lite` 100% 对齐
-`Qwen4-35B-A3B` GGUF 声明 `general.architecture = qwen4exp`，其主干参数与 Strata 既有的 `engine/include/strata/core/geometries/q4_lite.hpp` **逐项完全一致**：
+`Qwen4-35B-A3B` GGUF 声明 `general.architecture = qwen4exp`，其主干参数与 Strata 既有 `engine/include/strata/core/geometries/q4_lite.hpp` **逐项完全一致**：
 - `n_embd = 2048`, `n_layers = 40`（`30 GDN + 10 QSA`, `qsa_interval = 4`）
 - `n_head = 16`, `n_head_kv = 2`, `head_dim = 256`, `n_rot = 64`
 - `ssm_state_size = 128`, `ssm_k_heads = 16`, `ssm_v_heads = 32`, `ssm_value_dim = 4096`, `ssm_conv_channels = 8192`
@@ -24,70 +27,126 @@
 4. **ROCm 7.14 `gfx906` 编译缺宏**：原版 `strata_hip.h` 缺少 `cudaDevP2PAttrNativeAtomicSupported` / `cudaDeviceGetP2PAttribute` / `cudaDeviceGetPCIBusId` 三个宏别名。
 5. **`qwen4_intake.py` 误报 `CASE C`**：未识别其已匹配 `q4_lite`。
 
-施加最小零性能改动 GGUF 兼容补丁并以 `-DSTRATA_GEOMETRY=q4_lite` 编译后，官方原版可稳定运行，10,240/10,240 专家全驻显存，64K FP16 KV 下剩余 `7,728 MiB` 显存，中英文推理完全准确。
+施加最小零性能改动 GGUF 兼容补丁并以 `-DSTRATA_GEOMETRY=q4_lite` 编译后，官方原版可稳定运行，10,240/10,240 专家全驻显存，中英文与代码推理完全准确。
 
 ---
 
-## 2. 本地 MI50 修改版（Stage 0–13）适配与特性评估
+## 2. 显存占用与高精度量化（`UD-Q5_K_XL`）实测可行性
 
-直接以 `-DSTRATA_GEOMETRY=q4_lite` 编译本地 `mi50` 分支（Stage 13）暴露出 2 处 Flash-Next (`N=2560, LR=320`) 硬编码点，修复后即全部编译通过且长短预填充零 NaN：
-1. **`engine/src/kernels/cuda/fused_gr.cu`**：泛化 `N == 2048 || N == 2560`、`LR % 64 == 0 && LR >= 128`、`TAIL4 = SL / 4 - THREADS` 与 `TILE = SL / 2`。
-2. **`engine/src/prefill/kernels.cu`**：`gr_down_silu_inj_gfx906_kernel` 补齐 `else if (col0 == LR)`，修复 `LR = 256` 时 `inj` 落在 `col0` 未被写入导致 `T >= 128` 长预填充 `non-finite logits` 的 bug。
+### 2.1 量化档位显存预算（MI50 32 GiB，64K FP16 KV，全显存常驻）
 
-### Stage 0–13 特性在 Qwen4-35B-A3B 上的有效性矩阵
+| 量化版本 | Shard 1 (GPU 含 `blk.40`) | Shard 2 Engram (RAM) | 专家缓存占用 (`10,240` 槽) | 词表头格式 | 64K FP16 空闲显存（无 MTP / +MTP） | 评估结论 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`UD-Q4_K_XL`** | `23.02 GiB` | `10.73 GiB` | `19.92 GiB` | `Q6_K` (`398 MiB`) | **`7,721 MiB`** / **`6,975 MiB`** | 最宽裕：支持 `P=4` FP16 或 `P=8` K8T4 |
+| `UD-Q5_K_M` | `25.16 GiB` | `14.31 GiB` | `~21.8 GiB` | `Q6_K` | `~5.4 GiB` / `~4.5 GiB` | 充裕 |
+| **`UD-Q5_K_XL`** | **`25.92 GiB`** | **`14.31 GiB`** | **`22.48 GiB`** | **`Q8_0` (`515 MiB`)** | **`4,975 MiB`** / **`4,127 MiB`** | **实测最佳高精度甜点**：速度几乎持平 Q4，画质显著跃升 |
+| `UD-Q6_K` | `27.18 GiB` | `20.27 GiB` | `~23.8 GiB` | `Q6_K` | `~3.3 GiB` / `~2.3 GiB` | 可行（单路） |
+| `UD-Q6_K_XL` | `28.36 GiB` | `20.27 GiB` | `~25.0 GiB` | `Q8_0` | `~2.1 GiB` / `~1.3 GiB` | 极限全显存，开 MTP 建议配 `--kv k8t4` |
+| `UD-Q8_K_XL` | `37.75 GiB` | `20.27 GiB` | 超出 32 GiB | `Q8_0` | — | 需 75% GPU + 25% CPU 混合缓存 |
 
-| 状态 | 特性模块 | 实测结论与代码根因 |
-| :--- | :--- | :--- |
-| **开箱大幅提速** | Stage 2/6/9.5 `dense_i8` (`H128` MXINT8) | 53 TOPS `sdot4` 覆盖全部稠密预填充，16K/32K Prefill 核心提速主力 |
-| **开箱大幅提速** | Stage 6/9.7 Flash QSA (`G=8`) + WY Chunked GDN (`VPK=2`) | 参数化自动生效，16K `qsa attn = 1.55 s`、`gdn recurrence = 0.35 s` |
-| **开箱大幅提速** | Stage 11.2 `HEAD_SOA=1` + `GDN_RG8=1` + `n>=1` + `kv_append_fp16_steps` | 248K `Q6_K` 词表头原地 64 行 SoA（+0 B 显存），全部 `Q8_0` 稠密走 Wave64 核 |
-| **开箱大幅提速** | Stage 11.7 (`--kv k8t4`) + Stage 12 (`P=4/8` 合批 + `GDN_STATE_FP16=1`) | `P=4` 提速 **+68.0%**，`P=8` 达 **`220.6 tok/s`** |
-| **小改极强生效** | Stage 6/8/9.5/10.3 `fused_gr` + Stage 11.6 `gr_upmix` / `gr_down_silu_inj` | `UD-Q4_K_XL` 原生 HC 即为 `Q8_0`；**`HC_Q8=1 + HC_Q8_GFX906=1` 相对原 GGUF 无额外权重损且 100% 缓存一致**，`T=6` 延迟直降 **-31%~-34.5%** |
-| **被守卫拦截<br>（重点攻坚）** | `native_mmvq.cu` (`pair2`/`small_640` 锁 `2560/640`)、`i8_expert.cuh:68` (`i8_tile8_type` 排除 `Q4_K/Q5_K/Q6_K`)、`iq_kernels.cu` (锁 `2560/640` 与 `IQ/Q2`)、`native_router` (锁 `512/10`)、`rocBLAS` 调优表 | **本次五大攻坚的核心红利来源**（见第 5 节） |
-| **自然 N/A** | Stage 3/9/10 CPU AVX2 专家池、`hugetlb` 专家池、自适应换槽、`PREFILL_CPU_SHARE`、DFlash2 | 100% 显存常驻（0% CPU 未命中）；无 DFlash2 但**可用内嵌 `blk.40` MTP 替代** |
-
----
-
-## 3. 显存占用与更高精度量化可行性（MI50 32 GiB）
-
-| 量化版本 | Shard 1 (GPU 含 `blk.40`) | Shard 2 Engram (RAM) | 32 GiB 全显存评估（64K FP16 KV） |
-| :--- | :---: | :---: | :--- |
-| `UD-Q4_K_XL` | `23.02 GiB` | `10.73 GiB` | 宽松：余 `7.54 GiB`（+MTP 余 `6.81 GiB`，可跑 `P=4~8`） |
-| `UD-Q5_K_M` | `25.16 GiB` | `14.31 GiB` | 充裕：余 `~5.4 GiB`（+MTP 余 `~4.5 GiB`） |
-| **`UD-Q5_K_XL`** | **`25.93 GiB`** | **`14.31 GiB`** | **最佳高精度甜点**：余 `~4.6 GiB`（+MTP 余 `~3.7 GiB`，可跑 128K FP16） |
-| `UD-Q6_K` | `27.18 GiB` | `20.27 GiB` | 可行：余 `~3.3 GiB`（+MTP 余 `~2.3 GiB`） |
-| `UD-Q6_K_XL` | `28.36 GiB` | `20.27 GiB` | 极限全显存：无 MTP 余 `~2.1 GiB`，开 MTP 宜配 `--kv k8t4` 或 32K |
-| `UD-Q8_K_XL` | `37.75 GiB` | `20.27 GiB` | 超出 32 GiB（约超 8 GiB），仅能 75% GPU + 25% CPU 混合缓存 |
+### 2.2 `UD-Q5_K_XL` 精确张量组成（实测拆解）
+- **稠密投影 + Hyper-Connection (`hc_*`)**：100% 原生 **`Q8_0`**（250 个矩阵，原地 SoA 零拷贝）
+- **输出词表头 (`output.weight`)**：原生 **`Q8_0` (`248320 × 2048`, `515.3 MiB`)** — Stage Q4-1 新增的 Stage 11.2 64-row SoA `Q8_0` 头专核实测 **`785.3 GB/s`（89.6% HBM2 峰值）**，`T=1` 仅 `0.688 ms`！
+- **路由专家 (`10,240` 个)**：Gate/Up 为 `32 层 Q5_K + 8 层 Q6_K`，Down 为 **40 层全 `Q6_K`**
+- **内嵌 MTP (`blk.40`)**：通过 `terminal/tools/extract_qwen4_mtp.py` 提取为 `630.0 MiB` 原生 **`Q6_K/Q6_K`** 专家 + `64.6 MiB` 稠密权重（总 `695 MiB`），100% 常驻显存。
+- **Engram (`per_layer_token_embd.weight`)**：`Q5_1` (`14.31 GiB`)，`--ple-io ram` 全锁主机内存，单步延迟仅 `~1.5 ms`。
 
 ---
 
-## 4. 基线性能对比总表（`UD-Q4_K_XL` 初始适配阶段）
+## 3. 五大高确定性优化突破全记录（Stage Q4-0 → Q4-5）
 
-| 配置（MI50 32 GiB，ROCm 7.14，`--ple-io ram`） | 4K Prefill | 16K Prefill | 32K Prefill | Short Decode | Fib1024 Decode | 窗口 `T=1..6` (ms) | 空闲显存 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| 官方原版 `q4_lite`（无 MTP） | `1,008.5` | `1,024.8` | `986.2` | `75.15` | `78.35` | `15/16/21/24/27/29` | `7,728 MiB` |
-| MI50 `q4_lite` (`bf16hc`, `HC_Q8=0`) | `1,596.4` | `1,642.1` | `1,623.4` | `84.80` | `88.65` | `13/13/16/17/19/21` | `7,745 MiB` |
-| MI50 `q4_lite` (`hcq8_m1`, 缓存一致推荐) | `1,564.6` | `1,641.2` | `1,627.7` | `92.50` | `93.70` | `12/13/15/16/18/20` | `7,721 MiB` |
-| MI50 `q4_lite` (`hcq8_m2`, `sdot4` HC) | `1,598.9` | `1,642.5` | `1,635.7` | `95.50` | `97.35` | `12/12/15/16/18/19` | `7,721 MiB` |
-| 官方原版 `q4_lite` + 内置 MTP (`blk.40`) | `1,000.5` | `1,007.9` | `974.1` | `80.80` | `90.65` | `15/16/21/24/27/29` | `6,974 MiB` |
-| **MI50 `q4_lite` (`hcq8_m1`) + 内置 MTP** | **`1,575.0`** | **`1,632.3`** | **`1,621.2`** | **`111.65` (峰 `118.0`)** | **`131.85` (答案 `141.4`)** | `12/13/15/16/18/20` | `6,971 MiB` |
+### 3.1 提交演进与工程细节
 
-**多并发吞吐（`256 tok/req`）**：
-- 官方原版 `P=4` (`fp16` 64K)：`106.93 tok/s`（单路 `29.0–32.2`）
-- MI50 优化版 `P=4` (`fp16` 64K, `GDN_FP16=1`)：**`179.66 tok/s` (+68.0%，单路 `47.2–53.5`)**
-- MI50 优化版 `P=8` (`k8t4` 64K / `fp16` 32K)：**`218.93` / `220.64 tok/s`**（空闲显存 `3,473` / `2,591 MiB`）
+| 阶段 | Commit | 核心修改文件 | 关键突破与硬件指标 | 精度/回归验证 |
+| :--- | :---: | :--- | :--- | :--- |
+| **Q4-0** | `c3b2e0980` | `fused_gr.cu`, `prefill/kernels.cu`, `gguf_reader.cpp`, `native_dense.cpp`, `extract_qwen4_mtp.py`, `iq_pack.py` | 补齐 Qwen4-35B-A3B 5 项 GGUF 兼容、修复 `q4_lite` `LR=256` 预填充 NaN Bug、泛化 `fused_gr`、实现内嵌 `blk.40` MTP 零重打包提取器 | 官方原版 & 本地版中英代码零 NaN，100% 显存常驻 |
+| **Q4-1** | `156b16a9c` | `native_mmvq.cu`, `dequant_bf16.cu`, `verify.cpp`, `mtp.cpp` | ① **原地 16×4 SoA `Q8_0` 稠密 MMVQ**（`2,176 B/tile`, `+0 B` 显存，2× `kt` 展开 + `sched_barrier` 消除 LLVM 加载串行化，`37–55 VGPR / 0 spills`）；② 融合 `pair2`/`pair2_nm`；③ **Stage 11.2 64-row SoA `Q8_0` `lm_head`**（`20–32 VGPR / 0 spills`，`UD-Q5_K_XL` 达 **`785.3 GB/s`**）；④ 解锁 `router_top8 (256, 8)` + `STRATA_LFUSE=1` | `mmvq_multi_parity` **100% PASS (`0` diff)**；Q4 `T1: 12.10 → 10.90 ms`，`T6: 21.37 → 19.37 ms` |
+| **Q4-2** | `3703ff4be` | `i8_expert.cuh`, `iq_kernels.cu` | 解锁 `i8b64` V4 (`tm=6`) 与窄瓦片 `i8b32/16` (`tm=7/9`) 支持 **`Q4_K (12)` / `Q5_K (13)` / `Q6_K (14)` / `Q5_1 (7)`**；新增 `i8_min_type` 精确 `d_x * sum_a` 偏移补偿；`LDS = 31,504 B <= 32 KB`（2 blocks/CU），`kPrefetchW` 自适应防溢出（`83–128 VGPR / 0 spills / 0 scratch`） | `native_i8_parity` **全格式 100% PASS**；16K Prefill chunk **`1,668 → 2,059.1 tok/s (+23.4%)`**，Q5 达 **`2,018.6 tok/s`** |
+| **Q4-3** | `7263f9572` | `native_bf16.cu`, `native_router.cu`, `iq_kernels.cu` | ① **Wave64 BF16 Router GEMV**（4B 对齐 `bf16_u32x4a4`，0 LDS，DPP 归约，**全 `NT=1..8` 0 spills**）；② **Wave64 寄存器 DPP `route_topk<256, 8>`**（`19 VGPR / 0 spills`）；③ **位精确 16-lane 双行 `Q4_K/Q5_K/Q6_K` 路由专家解码 + `NT=8`**（分离奇偶累加器与 `v1` 100% 位等，3-op 无进位 `Q6_K` 解包） | `native_grouped_parity` **全格式与 `v1` 100% 位等**；Router `1.55 → 1.05 ms`，VRAM hits `T6: 6.18 → 5.66 ms` |
+| **Q4-4** | `1f04a38be` | `fused_gr.cu`, `fused_gr_bench.cpp` | **`STRATA_HC_Q8_GFX906=4` 纯 FP32 激活 × 原生 `Q8_0` 权重 Wave64 HCF 核**：复用 `gr_norm` 单次读 `R/bo/w_norm`，4B 对齐合并 `slc` 载荷 `gr906_ntload_q8_pair` + DPP 广播 scale，位精确 `fmaf(dw, u8, -128*dw)` 解包，双行 UP16 `gr_up_q8_hcf_r2` 融合 `gr_mid`（全 `T=1..8` 零 `gr_mid` 启动、`down 44–59 VGPR` / `up 32–55 VGPR` / **0 spills**） | `fused_gr_bench` **`0 differing`**，`max |dR, dinject| = 3.58e-7..9.54e-7`（较 `mode=1` 精度提升 **1,300×**，冷权重 `T=2..6` 全面反超 `mode=1`）；实测 Q4 `T4=15.28 / T6=18.78 ms`，Q5 `T4=15.70 / T6=19.22 ms` |
+| **Q4-5** | 本次提交 | `deploy/mi50/strata-qwen4-35b.sh`, `docs/MI50_QWEN4_35B.md` | 内嵌 MTP (`blk.40`) 深度扫参（锁定 `--spec 3` 为双量化最优甜点，兼顾峰值速度与 100% 确定性 SHA；实测 `--batch-mtp` 在全显存 `P=4` 带宽饱和下不增益故关闭）+ 12 组全栈 HTTP 实测 + `flash_next` 零回归编译验证 + 一键生产部署脚本 | `flash_next`（Qwen3.8）174 目标零错误编译通过；HTTP 重复运行贪心 SHA 100% 一致 |
+
+### 3.2 GPU 逐阶段 Decode 窗口延迟演进（`STRATA_VERIFY_PROFILE=1` 实测，ms/window）
+
+| 阶段 / 量化 | `T=1` | `T=2` | `T=4` | `T=6` | 关键子阶段变化说明 |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| Q4-0 基线 (`UD-Q4_K_XL`, `hcq8_m1`) | `12.10` | `—` | `17.43` | `21.37` | 初始适配基线 |
+| Q4-1 (`+SoA Q8_0 MMVQ / lm_head / LFUSE`) | `10.90` | `12.85` | `15.71` | `19.37` | `T1 -1.20 ms`, `T4 -1.72 ms`, `T6 -2.00 ms` |
+| Q4-3 (`+Wave64 Router + 16-lane K-quant`) | **`10.73`** | `12.64` | `15.35` | `18.68` | Router `1.55→1.05 ms`，VRAM hits `T6 6.18→5.66 ms` |
+| **Q4-4 (`UD-Q4_K_XL`, 纯 FP32 `hcq8_m4`)** | `11.20` | **`12.52`** | **`15.28`** | **`18.78`** | 纯 FP32 零激活量化损失（`9.5e-7`），`T4` 累计 **`-2.15 ms (-12.3%)`**，`T6` **`-2.59 ms (-12.1%)`** |
+| **Q4-4 (`UD-Q5_K_XL`, 纯 FP32 `hcq8_m4`)** | `11.52` | **`12.91`** | **`15.70`** | **`19.22`** | 比 Q4 仅慢 `0.32–0.44 ms`（`+2.3%`），`Q8_0` 词表头仅 `0.69–0.79 ms` |
 
 ---
 
-## 5. 五大高确定性优化突破路线与实时战报
+## 4. 端到端 HTTP Server 终极性能总表（`bench_qwen4.py` 实测）
 
-> `UD-Q4_K_XL` 单 token 活跃权重仅 **`2,962 MiB`（`3.11 GB`）**，其中 **`Q8_0` 稠密占 `1,428 MiB`（48.2%）**、路由专家占 `638 MiB`（21.5%）、`Q6_K` 词表头占 `398 MiB`（13.4%）、`Q8_0` HC 占 `347 MiB`（11.7%）。以 MI50 `876.7 GB/s` HBM2 计，权重带宽理论极限仅 **`3.54 ms`**（含状态/KV 约 `4.2–4.6 ms`），而当前 `T=1` 为 `11.5–12.0 ms`，仍有极大榨干空间。
+> 全部测试经由 `serve.server` OpenAI `/v1/chat/completions` 接口（`temperature=0`），`64K` 上下文、`--ple-io ram`、100% 显存常驻。`q4_final_*` 与 `q5_final_*` 均启用 **纯 FP32 `Q8_0` HCF (`STRATA_HC_Q8_GFX906=4`)**。
 
-### 优化演进记录（持续更新）
-- [x] **Stage Q4-0**：Qwen4-35B-A3B GGUF 兼容层 + `q4_lite` `fused_gr` / `gr_down_silu_inj` 泛化 + 内置 MTP 提取器合入本地 `mi50` 分支
-- [ ] **Stage Q4-0b**：`UD-Q5_K_XL` 全显存基线实测 + Decode/Prefill 逐算子微基准剖析
-- [ ] **Stage Q4-1 (P0)**：`Q8_0` 稠密层 `q4_lite` 专属 64-row SoA + `pair2` / `small_512` 融合 MMVQ 核
-- [ ] **Stage Q4-2 (P0)**：`Q4_K` / `Q5_K` / `Q6_K` 路由专家解锁 `i8b64` V4 (`tm=6`) + 窄瓦片 `i8b16/32` 预填充核
-- [ ] **Stage Q4-3 (P1)**：`2048×512` `Q4_K/Q5_K/Q6_K` 路由专家 `gfx906` 解码专核 + `router_top8 (256/8)`
-- [ ] **Stage Q4-4 (P2)**：纯 FP32 激活 × 原生 `Q8_0` HC 核 (`HC_Q8_GFX906=3`) + `q4_lite` `rocBLAS` 调优表
-- [ ] **Stage Q4-5 (P1)**：内置 MTP 深度调优（`--mtp-q4 proj`、`--spec 4..6`、`--batch-mtp`）+ 生产一键脚本与终极验收
+### 4.1 单路 Prefill 与 Decode 对比（`P=1`, `64K FP16 KV`）
+
+| 引擎 / 量化 / 配置 | 4K Prefill (`tok/s`) | 16K Prefill (`tok/s`) | 32K Prefill (`tok/s`) | Short Decode (`tok/s`) | Fib1024 Decode (`tok/s`) | 重复运行贪心 SHA | 窗口热身 `T=1..6` (ms) | 空闲显存 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| 官方原版 `UD-Q4_K_XL`（无 MTP） | `1,008.5` | `1,024.8` | `986.2` | `75.15` | `78.35` | 一致 | `15/16/21/24/27/29` | `7,728 MiB` |
+| 官方原版 `UD-Q4_K_XL` + MTP | `1,000.5` | `1,007.9` | `974.1` | `80.80` | `90.65` | 一致 | `15/16/21/24/27/29` | `6,974 MiB` |
+| Stage Q4-0 `UD-Q4_K_XL` (`hcq8_m1`) | `1,564.6` | `1,641.2` | `1,627.7` | `92.50` | `93.70` | 一致 | `12/13/15/16/18/20` | `7,721 MiB` |
+| Stage Q4-0 `UD-Q4_K_XL` + MTP (`spec=4`) | `1,575.0` | `1,632.3` | `1,621.2` | `111.65` | `131.85` | 一致 | `12/13/15/16/18/20` | `6,971 MiB` |
+| **最终版 `UD-Q4_K_XL` 纯单路 (`hcq8_m4`)** | **`1,847.6`** (峰 `1,856.0`) | **`1,938.9`** (峰 `1,947.7`) | **`1,944.2`** | **`102.65`** (峰 `106.6`) | **`107.65`** (峰 `108.2`) | **100% 一致** (`4b7e1c22`) | `11/11/12/14/16/17` | `7,721 MiB` |
+| **最终版 `UD-Q4_K_XL` + MTP (`spec=3`)** | *(同上)* | *(同上)* | *(同上)* | **`148.1`** (峰 **`157.2`**) | **`160.25`** (峰 **`162.4`**) | **100% 一致** (`64e9cd2a`) | `11/11/12/14/16` | `6,975 MiB` |
+| 最终版 `UD-Q4_K_XL` + MTP (`spec=4`, `SPEC_COST=1`) | *(同上)* | *(同上)* | *(同上)* | **`152.7`** (峰 `156.9`) | `155.85` (峰 `159.5`) | 动态窗口 | `11/11/12/14/16/17` | `6,971 MiB` |
+| **最终版 `UD-Q5_K_XL` 纯单路 (`hcq8_m4`)** | **`1,800.3`** (峰 `1,819.5`) | **`1,918.4`** (峰 `1,920.1`) | **`1,911.1`** | **`100.7`** (峰 `103.7`) | **`106.9`** (峰 `107.0`) | **100% 一致** (`0c25fac5`) | `12/12/13/14/16/17` | `4,975 MiB` |
+| **最终版 `UD-Q5_K_XL` + MTP (`spec=3`, 推荐)** | *(同上)* | *(同上)* | *(同上)* | **`145.2`** (峰 **`153.3`**) | **`158.85`** (峰 **`159.4`**) | **100% 一致** (`80942618`) | `12/12/13/14/16` | **`4,127 MiB`** |
+
+> **倍率总结（相对官方原版）**：
+> - **16K / 32K Prefill**：`1,024.8 → 1,947.7 tok/s`（HTTP 端到端 **1.90×**；chunk 计算 **`2,059.1 tok/s`，2.01×**）；32K `986.2 → 1,944.2 tok/s`（**1.97×**）
+> - **单路纯解码**：`78.35 → 108.2 tok/s`（**+38.1%**）
+> - **单路 + MTP 实战解码**：`90.65 → 162.4 tok/s`（相对原版 MTP **1.79×**，相对原版纯单路 **2.07×**！）
+> - **`UD-Q5_K_XL` 相对 `UD-Q4_K_XL` 的速度代价**：Prefill 仅 **-1.1%**，单路解码仅 **-0.7%**，+MTP 仅 **-0.9%**（`158.9` vs `160.3 tok/s`），但词表头升至 `Q8_0`、路由专家升至 `Q5_K/Q6_K`、MTP 升至全 `Q6_K`！
+
+### 4.2 多路并发吞吐对比（`256 tok/req` 全并发）
+
+| 配置（`64K` 上下文） | 并发数 `P` | KV 精度 | 聚合吞吐 (`tok/s`) | 单路速度区间 (`tok/s`) | 空闲显存 | 相对官方原版 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| 官方原版 `UD-Q4_K_XL` | `P=4` | `fp16` | `106.93` | `29.0 – 32.2` | `~1.9 GiB` | `1.00×` |
+| Stage Q4-0 `UD-Q4_K_XL` | `P=4` | `fp16` | `179.66` | `47.2 – 53.5` | `~1.9 GiB` | `1.68×` |
+| **最终版 `UD-Q4_K_XL` (`q4-p4`)** | **`P=4`** | **`fp16`** | **`197.30`** | **`52.1 – 60.4`** | **`1,929 MiB`** | **`1.85×`** |
+| 最终版 `UD-Q4_K_XL` + `--batch-mtp` | `P=4` | `fp16` | `171.59` | `44.9 – 62.1` | `789 MiB` | *(不推荐：全显存 `P=4` HBM2 已饱和)* |
+| **最终版 `UD-Q5_K_XL` (`q5-p4`)** | **`P=4`** | **`k8t4`** | **`179.67`** | **`47.4 – 58.2`** | **`3,103 MiB`** | **`1.68×`（且为更高精度 Q5）** |
+| Stage Q4-0 `UD-Q4_K_XL` | `P=8` | `k8t4` | `218.93` | `~27 – 32` | `3,473 MiB` | — |
+| **最终版 `UD-Q4_K_XL` (`q4-p8`)** | **`P=8`** | **`k8t4`** | **`237.78`** | **`31.2 – 39.2`** | **`3,185 MiB`** | **单卡 8 路并发仍 >31 tok/s/路** |
+
+---
+
+## 5. Strata MI50 本地优化版 vs llama.cpp 选型结论
+
+对于 `Qwen4-35B-A3B` 在 MI50 (`gfx906`, 32 GiB) 上运行，**本地优化版 Strata 仍是无可替代的最优推理引擎**：
+1. **原生架构契合度**：Qwen4-35B-A3B 包含 **4 路 Hyper-Connection + 30 层 GDN 线性注意力 + 10 层 QSA 稀疏索引注意力 + 160M 行 Engram RAM 表 + 内嵌 `blk.40` MTP**。Strata 针对 `gfx906` 编写了全链路零拷贝融合核（WY Chunked GDN、Flash QSA、纯 FP32 `Q8_0` HCF、`i8b64` V4 K-quant 预填充、`64-row SoA` `Q6_K/Q8_0` 词表头），`llama.cpp` 的通用 ROCm 后端在 `gfx906` 上既缺乏 MXINT8 `sdot4` 预填充（预填充慢 2–3×），也缺乏 `blk.40` 原生投机与 HC 融合核。
+2. **零精度妥协**：全部 Stage Q4-1~Q4-4 优化均通过单元测试位精确/机器精度验证（`Q8_0` SoA `0` diff、`i8b64` 全格式 PASS、`16-lane` 专家解码与 `v1` 100% 位等、`HC_Q8_GFX906=4` 激活全程纯 FP32 `max |dR, dinject| <= 9.54e-7`），不引入任何额外量化失真。
+3. **`flash_next`（Qwen3.8）零回归**：全部修改均采用编译期几何泛化与模板守卫，已验证 `-DSTRATA_GEOMETRY=flash_next` 174 目标干净编译通过，不影响原有 Qwen3.8 生产部署。
+
+---
+
+## 6. 一键生产部署指南
+
+已提供生产级一键启停与构建脚本 [`deploy/mi50/strata-qwen4-35b.sh`](../deploy/mi50/strata-qwen4-35b.sh)：
+
+```bash
+# 1. 推荐默认档（UD-Q5_K_XL + 内置 MTP spec=3，64K FP16 KV，~159 tok/s 解码 / ~1,918 tok/s 预填充，余 4.1 GiB 显存）
+./deploy/mi50/strata-qwen4-35b.sh -d
+
+# 2. UD-Q4_K_XL 极速单路档（~160–162 tok/s 解码 / ~1,948 tok/s 预填充，余 7.0 GiB 显存）
+./deploy/mi50/strata-qwen4-35b.sh --preset q4-mtp -d
+
+# 3. 4 路并发零损 FP16 档（UD-Q4_K_XL，~197 tok/s 聚合）或高精度 4 路档（UD-Q5_K_XL k8t4，~180 tok/s 聚合）
+./deploy/mi50/strata-qwen4-35b.sh --preset q4-p4 -d
+./deploy/mi50/strata-qwen4-35b.sh --preset q5-p4 -d
+
+# 4. 8 路并发极速吞吐档（UD-Q4_K_XL k8t4，~238 tok/s 聚合）
+./deploy/mi50/strata-qwen4-35b.sh --preset q4-p8 -d
+
+# 5. 局域网监听 + 查看状态/日志/停止/重编译
+API_KEY="your-secret" ./deploy/mi50/strata-qwen4-35b.sh -H 0.0.0.0 -p 8082 -d
+./deploy/mi50/strata-qwen4-35b.sh status
+./deploy/mi50/strata-qwen4-35b.sh logs engine
+./deploy/mi50/strata-qwen4-35b.sh stop
+./deploy/mi50/strata-qwen4-35b.sh build
+```

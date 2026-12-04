@@ -1,0 +1,333 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  strata-qwen4-35b.sh — AMD Instinct MI50 (gfx906) Qwen4-35B-A3B 生产级部署脚本
+#  支持 UD-Q5_K_XL / UD-Q4_K_XL 全显存常驻 + Engram 内存常驻 (--ple-io ram)
+#  完整启用 Stage Q4-0 ~ Q4-5 全部 gfx906 专核（纯 FP32 Q8_0 HCF、SoA Q8_0/Q6_K、
+#  i8b64 V4 K-quant 预填充、Wave64 BF16 Router + DPP Top-8、16-lane 双行专家解包）
+#
+#  用法:
+#    ./strata-qwen4-35b.sh                          # 前台启动默认档 (q5-mtp: UD-Q5_K_XL + 内置MTP, 64K FP16 KV)
+#    ./strata-qwen4-35b.sh -d                       # 后台启动并等待 /health 就绪
+#    ./strata-qwen4-35b.sh --preset q4-mtp -d       # UD-Q4_K_XL + 内置 MTP 极速单路档 (余 7.0 GiB 显存)
+#    ./strata-qwen4-35b.sh --preset q5-solo -d      # UD-Q5_K_XL 纯单路零投机档 (余 5.0 GiB 显存, 可扩 128K FP16)
+#    ./strata-qwen4-35b.sh --preset q4-p4 -d        # UD-Q4_K_XL 4路并发零损 FP16 KV 档 (~197 tok/s 聚合)
+#    ./strata-qwen4-35b.sh --preset q5-p4 -d        # UD-Q5_K_XL 4路并发高精度 K8T4 档 (~180 tok/s 聚合)
+#    ./strata-qwen4-35b.sh --preset q4-p8 -d        # UD-Q4_K_XL 8路并发吞吐档 (~238 tok/s 聚合)
+#    ./strata-qwen4-35b.sh -H 0.0.0.0 -p 8082 -d    # 局域网监听（推荐设 API_KEY）
+#    ./strata-qwen4-35b.sh stop | status | logs [engine] | build
+#
+#  常用环境变量覆盖:
+#    PRESET=q5-mtp|q4-mtp|q5-solo|q4-solo|q4-p4|q5-p4|q4-p8
+#    CTX=65536  KV_TYPE=fp16|k8t4  SPEC=3  SPEC_COST=0|1  HC_Q8_MODE=4|1|2
+#    HOST=127.0.0.1  PORT=8082  API_KEY=""  CTR_NAME=strata714
+#    WORK_ROOT=$HOME/mi50-rocm  REPO_CTR=/work/Strata-mi50-q4  BUILD_DIR=$REPO_CTR/build-q4lite-mi50
+# =============================================================================
+set -euo pipefail
+
+WORK_ROOT="${WORK_ROOT:-$HOME/mi50-rocm}"
+CTR_NAME="${CTR_NAME:-strata714}"
+REPO_CTR="${REPO_CTR:-/work/Strata-mi50-q4}"
+BUILD_DIR="${BUILD_DIR:-$REPO_CTR/build-q4lite-mi50}"
+VENV_PY="${VENV_PY:-/work/Strata/.venv-714/bin/python}"
+
+PRESET="${PRESET:-q5-mtp}"
+HOST="${HOST:-127.0.0.1}"
+PORT="${PORT:-8082}"
+API_KEY="${API_KEY:-}"
+DAEMON=0
+ACTION="start"
+LOG_KIND="server"
+
+# Pre-parse flags
+ARGS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    start|stop|status|build) ACTION="$1"; shift ;;
+    logs) ACTION="logs"; shift; if [[ $# -gt 0 && "$1" != -* ]]; then LOG_KIND="$1"; shift; fi ;;
+    --preset) PRESET="$2"; shift 2 ;;
+    --preset=*) PRESET="${1#*=}"; shift ;;
+    -H|--host) HOST="$2"; shift 2 ;;
+    -p|--port) PORT="$2"; shift 2 ;;
+    -d|--daemon) DAEMON=1; shift ;;
+    -h|--help)
+      sed -n '2,28p' "$0"
+      exit 0 ;;
+    *) ARGS+=("$1"); shift ;;
+  esac
+done
+
+# Preset defaults (overridable via environment)
+QUANT_SET=0; [[ -n "${QUANT:-}" ]] && QUANT_SET=1
+PARALLEL_SET=0; [[ -n "${PARALLEL:-}" ]] && PARALLEL_SET=1
+KV_TYPE_SET=0; [[ -n "${KV_TYPE:-}" ]] && KV_TYPE_SET=1
+CTX_SET=0; [[ -n "${CTX:-}" ]] && CTX_SET=1
+USE_MTP_SET=0; [[ -n "${USE_MTP:-}" ]] && USE_MTP_SET=1
+SPEC_SET=0; [[ -n "${SPEC:-}" ]] && SPEC_SET=1
+SPEC_COST_SET=0; [[ -n "${SPEC_COST:-}" ]] && SPEC_COST_SET=1
+
+case "$PRESET" in
+  q5-mtp|q5|default)
+    [[ "$QUANT_SET" == "0" ]] && QUANT="q5_k_xl"
+    [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=1
+    [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="fp16"
+    [[ "$CTX_SET" == "0" ]] && CTX=65536
+    [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=1
+    [[ "$SPEC_SET" == "0" ]] && SPEC=3
+    [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
+    ;;
+  q4-mtp|q4)
+    [[ "$QUANT_SET" == "0" ]] && QUANT="q4_k_xl"
+    [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=1
+    [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="fp16"
+    [[ "$CTX_SET" == "0" ]] && CTX=65536
+    [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=1
+    [[ "$SPEC_SET" == "0" ]] && SPEC=3
+    [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
+    ;;
+  q5-solo)
+    [[ "$QUANT_SET" == "0" ]] && QUANT="q5_k_xl"
+    [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=1
+    [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="fp16"
+    [[ "$CTX_SET" == "0" ]] && CTX=65536
+    [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=0
+    [[ "$SPEC_SET" == "0" ]] && SPEC=4
+    [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
+    ;;
+  q4-solo)
+    [[ "$QUANT_SET" == "0" ]] && QUANT="q4_k_xl"
+    [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=1
+    [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="fp16"
+    [[ "$CTX_SET" == "0" ]] && CTX=65536
+    [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=0
+    [[ "$SPEC_SET" == "0" ]] && SPEC=4
+    [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
+    ;;
+  q4-p4)
+    [[ "$QUANT_SET" == "0" ]] && QUANT="q4_k_xl"
+    [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=4
+    [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="fp16"
+    [[ "$CTX_SET" == "0" ]] && CTX=65536
+    [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=0
+    [[ "$SPEC_SET" == "0" ]] && SPEC=4
+    [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
+    ;;
+  q5-p4)
+    [[ "$QUANT_SET" == "0" ]] && QUANT="q5_k_xl"
+    [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=4
+    [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="k8t4"
+    [[ "$CTX_SET" == "0" ]] && CTX=65536
+    [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=0
+    [[ "$SPEC_SET" == "0" ]] && SPEC=4
+    [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
+    ;;
+  q4-p8)
+    [[ "$QUANT_SET" == "0" ]] && QUANT="q4_k_xl"
+    [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=8
+    [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="k8t4"
+    [[ "$CTX_SET" == "0" ]] && CTX=65536
+    [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=0
+    [[ "$SPEC_SET" == "0" ]] && SPEC=4
+    [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
+    ;;
+  *)
+    echo "Unknown PRESET: $PRESET (valid: q5-mtp, q4-mtp, q5-solo, q4-solo, q4-p4, q5-p4, q4-p8)" >&2
+    exit 1 ;;
+esac
+
+HC_Q8_MODE="${HC_Q8_MODE:-4}"
+POOL_WORKERS="${POOL_WORKERS:-18}"
+AUX_CPUS="${AUX_CPUS:-19,39}"
+VRAM_RESERVE_MIB="${VRAM_RESERVE_MIB:-656}"
+EXPERT_PROFILE="${EXPERT_PROFILE:-/work/run/qwen4-all-experts.bin}"
+
+if [[ "$QUANT" == "q5_k_xl" ]]; then
+  PACK_CTR="${PACK_CTR:-/work/Strata-data/packs/qwen4_q5kxl}"
+  G1_CTR="${G1_CTR:-/models/Qwen4-35B-A3B-GGUF/UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf}"
+  G2_CTR="${G2_CTR:-/models/Qwen4-35B-A3B-GGUF/UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf}"
+  MTP_CTR="${MTP_CTR:-/work/Strata-data/mtp/qwen4_q5kxl_rt}"
+  MODEL_NAME="${MODEL_NAME:-qwen4-35b-a3b-q5}"
+else
+  PACK_CTR="${PACK_CTR:-/work/Strata-data/packs/qwen4_q4kxl}"
+  G1_CTR="${G1_CTR:-/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf}"
+  G2_CTR="${G2_CTR:-/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf}"
+  MTP_CTR="${MTP_CTR:-/work/Strata-data/mtp/qwen4_rt}"
+  MODEL_NAME="${MODEL_NAME:-qwen4-35b-a3b-q4}"
+fi
+
+RUN_HOST="$WORK_ROOT/run"
+CFG_HOST="$RUN_HOST/qwen4-35b-prod.cfg.json"
+CFG_CTR="/work/run/qwen4-35b-prod.cfg.json"
+ENG_LOG_HOST="$RUN_HOST/qwen4-35b-prod-engine.log"
+ENG_LOG_CTR="/work/run/qwen4-35b-prod-engine.log"
+SRV_LOG_HOST="$RUN_HOST/qwen4-35b-prod-server.log"
+
+case "$ACTION" in
+  stop)
+    docker exec "$CTR_NAME" pkill -TERM -f "serve\.server.*qwen4-35b-prod" 2>/dev/null || true
+    docker exec "$CTR_NAME" pkill -TERM -f "build-q4lite-mi50/strata" 2>/dev/null || true
+    sleep 1
+    echo "Stopped Qwen4-35B-A3B server."
+    exit 0 ;;
+  status)
+    docker exec "$CTR_NAME" pgrep -af "(serve\.server.*qwen4|build-q4lite-mi50/strata)" || echo "Not running."
+    curl -fsS "http://127.0.0.1:${PORT}/health" 2>/dev/null && echo "" || true
+    exit 0 ;;
+  logs)
+    if [[ "$LOG_KIND" == "engine" ]]; then
+      tail -n 80 -f "$ENG_LOG_HOST"
+    else
+      tail -n 80 -f "$SRV_LOG_HOST"
+    fi
+    exit 0 ;;
+  build)
+    docker exec "$CTR_NAME" bash -lc "
+      set -e
+      export ROCM_PATH=/opt/rocm
+      cmake -S $REPO_CTR/engine -B $BUILD_DIR -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DSTRATA_HIP_GFX906=ON -DCMAKE_HIP_ARCHITECTURES=gfx906 \
+        -DSTRATA_BUILD_INKLING=OFF \
+        -DSTRATA_GEOMETRY=q4_lite \
+        -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang \
+        -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++
+      cmake --build $BUILD_DIR --target strata -j16
+    "
+    echo "Built $BUILD_DIR/strata (q4_lite, gfx906)."
+    exit 0 ;;
+esac
+
+mkdir -p "$RUN_HOST"
+
+# Generate server JSON config cleanly
+python3 - << PY
+import json
+args = [
+    "--pack", "$PACK_CTR",
+    "--native", "$G1_CTR",
+    "--ple-gguf", "$G2_CTR",
+    "--expert-profile", "$EXPERT_PROFILE",
+    "--ple-io", "ram",
+    "--expert-cache", "auto",
+    "--prefill", "auto",
+    "--spec", "$SPEC",
+    "--max-context", "$CTX",
+    "--kv", "$KV_TYPE",
+    "--vram-reserve-mib", "$VRAM_RESERVE_MIB",
+    "--pool-workers", "$POOL_WORKERS",
+    "--aux-cpus", "$AUX_CPUS",
+    "--pcie-frac", "0",
+]
+if "$USE_MTP" == "1":
+    args += ["--mtp", "$MTP_CTR", "--mtp-hnorm", "stream"]
+
+env = {
+    "STRATA_HEAD_SOA": "1",
+    "STRATA_GDN_RG8": "1",
+    "STRATA_HC_UPMIX": "1",
+    "STRATA_HC_DOWN_FUSE": "1",
+    "STRATA_GDN_STATE_FP16": "0",
+    "STRATA_NAN_GUARD": "1",
+    "STRATA_ARENA_RAM_WAIT_S": "0",
+    "STRATA_SH_STREAM": "0",
+    "STRATA_HIP_PROMPT_F16": "1",
+    "STRATA_GFX906_PROMPT_ATTN": "1",
+    "STRATA_GFX906_ATTN_QUERY_SWIZZLE": "1",
+    "STRATA_GFX906_ATTN_REDUCE12": "1",
+    "STRATA_GFX906_ATTN_F16": "1",
+    "STRATA_GFX906_ATTN_DOT2": "2",
+    "STRATA_GDN_HEAD": "1",
+    "STRATA_GDN_PP": "2",
+    "STRATA_SELECT_SIMT": "2",
+    "STRATA_HIP_SWIGLU_FUSED": "1",
+    "STRATA_HC_Q8": "1",
+    "STRATA_HC_Q8_GFX906": "$HC_Q8_MODE",
+    "STRATA_GR_GFX906_BF16": "3",
+    "STRATA_QFUSE": "1",
+    "STRATA_NORM_ROPE": "1",
+    "STRATA_DF_PLE": "1",
+    "STRATA_MMVQ_FAST": "1",
+    "STRATA_PA_FAST": "0",
+    "STRATA_GDN_CHUNKED": "1",
+    "STRATA_GR_SPLIT": "1",
+    "STRATA_GR_DOWN_ROWS": "1",
+    "STRATA_LFUSE": "1",
+    "STRATA_VERIFY_QDEDUP": "1",
+    "STRATA_HEAD_MIX_MULTI": "1",
+    "STRATA_TSUM": "1",
+    "STRATA_SMALL_UNR": "3",
+    "STRATA_SCORES_THREAD": "1",
+    "STRATA_TOPK_SAMPLE": "1",
+    "STRATA_TOPK_SPLIT": "1",
+    "STRATA_GDN_CONVL2": "1",
+    "STRATA_GDN_NOY": "1",
+    "STRATA_CVEC_FUSE": "1",
+    "STRATA_PLE_BATCH": "1",
+    "STRATA_ATTN_MERGE_V2": "1",
+    "STRATA_FUSE_HITS": "1",
+    "STRATA_FUSE_WAIT": "1",
+    "STRATA_FUSE_HEAD_GR": "1",
+    "STRATA_DENSE_I8": "1",
+    "STRATA_DENSE_I8_BLK": "128",
+    "STRATA_DENSE_I8_ROT": "1",
+    "STRATA_DENSE_I8_QV2": "1",
+    "STRATA_DENSE_I8_ROT64": "0",
+    "STRATA_DENSE_I8_ROT_BLOCK": "256",
+    "STRATA_DENSE_I8_F32O": "1",
+    "STRATA_DENSE_I8_UPMIX": "0",
+    "STRATA_DENSE_I8_MIN_N": "512",
+    "STRATA_DENSE_I8_SLICE_MIB": "64",
+    "STRATA_MTP_FULL_HEAD": "1",
+}
+if "$SPEC_COST" == "1":
+    env["STRATA_SPEC_COST"] = "1"
+
+cfg = {
+    "exe": "$BUILD_DIR/strata",
+    "args": args,
+    "cwd": "$REPO_CTR",
+    "tokenizer": "$PACK_CTR/tokenizer",
+    "model_name": "$MODEL_NAME",
+    "arch": "qwen4exp",
+    "log": "$ENG_LOG_CTR",
+    "host": "$HOST",
+    "port": int("$PORT"),
+    "backend": "hip",
+    "env": env,
+}
+with open("$CFG_HOST", "w") as f:
+    json.dump(cfg, f, indent=2)
+PY
+
+# Stop any prior qwen4 prod instance cleanly
+docker exec "$CTR_NAME" pkill -TERM -f "serve\.server.*qwen4-35b-prod" 2>/dev/null || true
+docker exec "$CTR_NAME" pkill -TERM -f "build-q4lite-mi50/strata" 2>/dev/null || true
+sleep 1
+
+SRV_CMD=(
+  docker exec -u "$(id -u):$(id -g)" -e HOME=/tmp
+  -e "PYTHONPATH=${REPO_CTR}/terminal" -w "$REPO_CTR" "$CTR_NAME"
+  "$VENV_PY" -m serve.server
+  --engine strata --config "$CFG_CTR"
+  --host "$HOST" --port "$PORT"
+  --parallel "$PARALLEL"
+)
+if [[ -n "$API_KEY" ]]; then
+  SRV_CMD+=(--api-key "$API_KEY")
+fi
+
+echo "Starting Qwen4-35B-A3B [preset=$PRESET quant=$QUANT P=$PARALLEL ctx=$CTX kv=$KV_TYPE mtp=$USE_MTP spec=$SPEC hc_q8_mode=$HC_Q8_MODE] on http://${HOST}:${PORT}"
+if [[ "$DAEMON" == "1" ]]; then
+  nohup "${SRV_CMD[@]}" > "$SRV_LOG_HOST" 2>&1 < /dev/null &
+  for _ in $(seq 1 180); do
+    if curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+      echo "Ready on http://${HOST}:${PORT} (logs: $SRV_LOG_HOST / $ENG_LOG_HOST)"
+      exit 0
+    fi
+    sleep 1
+  done
+  echo "Timed out waiting for /health; tailing logs:" >&2
+  tail -n 30 "$SRV_LOG_HOST" >&2
+  exit 1
+else
+  exec "${SRV_CMD[@]}"
+fi
