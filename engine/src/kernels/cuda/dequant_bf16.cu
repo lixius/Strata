@@ -328,6 +328,42 @@ __global__ void dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, int64_t 
     for (int k = 0; k < (int) (8 * sizeof(T) / 16); ++k) o[k] = ((const uint4*) v)[k];
 }
 
+#if defined(STRATA_HIP_GFX906)
+template <typename T, bool VEC_OUT>
+__global__ void dequant_q8_0_soa16_kernel(const uint8_t* __restrict__ base,
+                                          int64_t row0, int64_t rows, int64_t groups_per_row,
+                                          int64_t ld, T* __restrict__ out) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * groups_per_row * 4) return;
+    const int64_t g = i >> 2, r = g / groups_per_row, gi = g % groups_per_row;
+    const int piece = (int) (i & 3);
+    const int64_t row = row0 + r;
+    const int64_t rt = row >> 4, rl = row & 15;
+    const int64_t kt = gi >> 2, k4 = gi & 3;
+    const int64_t l = (k4 << 4) | rl;
+    const int64_t n_kt = groups_per_row >> 2;
+    const uint8_t* tp = base + (rt * n_kt + kt) * 2176ll;
+    const float d = __half2float(reinterpret_cast<const __half*>(tp)[l]);
+    const uint8_t* qp = tp + ((piece < 2) ? (128ll + l * 16ll + piece * 8ll) : (1152ll + l * 16ll + (piece - 2) * 8ll));
+    const int2 qw = *reinterpret_cast<const int2*>(qp);
+    __align__(16) T v[8];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        put(v, k, (float) (int8_t) ((qw.x >> (8 * k)) & 0xFF) * d);
+        put(v, k + 4, (float) (int8_t) ((qw.y >> (8 * k)) & 0xFF) * d);
+    }
+    T* dst = out + r * ld + gi * 32 + 8 * piece;
+    if constexpr (VEC_OUT) {
+        uint4* o = reinterpret_cast<uint4*>(dst);
+#pragma unroll
+        for (int k = 0; k < (int) (8 * sizeof(T) / 16); ++k) o[k] = reinterpret_cast<const uint4*>(v)[k];
+    } else {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) dst[k] = v[k];
+    }
+}
+#endif
+
 template <typename T, bool VEC_OUT>
 __global__ void dequant_q8_0_packed_kernel(const int8_t* __restrict__ qs, const __half* __restrict__ dpl,
                                            int64_t row0, int64_t rows, int64_t cols, int64_t groups_per_row,
@@ -401,6 +437,15 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
             const bool vec_out = (reinterpret_cast<uintptr_t>(out) & 15) == 0 &&
                                  (((size_t) ld * sizeof(T)) % 16) == 0;
             const unsigned qgrid = (unsigned) ((4 * total + 255) / 256);
+#if defined(STRATA_HIP_GFX906)
+            if (pn_in >= 128 && (pn_in % 128) == 0 && (pn_out % 16) == 0) {
+                const auto* base = reinterpret_cast<const uint8_t*>(pqs);
+                if (vec_out)
+                    dequant_q8_0_soa16_kernel<T, true><<<qgrid, 256, 0, st>>>(base, row0, rows, gpr, ld, out);
+                else
+                    dequant_q8_0_soa16_kernel<T, false><<<qgrid, 256, 0, st>>>(base, row0, rows, gpr, ld, out);
+            } else
+#endif
             if (vec_out)
                 dequant_q8_0_packed_kernel<T, true><<<qgrid, 256, 0, st>>>(
                     pqs, reinterpret_cast<const __half*>(pd), row0, rows, cols, gpr, ld, out);
