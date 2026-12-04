@@ -1524,7 +1524,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // at most kVerifyMaxT, what the per-group kernels and the CPU experts take)
     const int G = ((split_ && T >= 2) || T > kVerifyMaxT) && !batch_rec_ ? 2 : 1;
     // Pipelined windows must wait for the host verdict/snapshot fence before mutating state.
-    const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && !g_qfuse() && one_token_self_commit();   // see Verifier::commit
+    const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && one_token_self_commit();   // see Verifier::commit
     static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     // A batch window's rows that belong to one slot (its token, then its proposals: --batch-mtp, the pipelined groups'
     // drafts) take the solo window's launches over that run: the K/V and indexer appends, the block scores, the top-k,
@@ -2967,7 +2967,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // S26 STRATA_LFUSE=1: the shared expert's gate row rides in the router GEMV launch, its sigmoid + row scale
         // move into the combine, gate + up share one launch (all bitwise; resident combine path, 2-8 rows only)
         const WeightRef* w_sgi = lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
+        static const bool fused_route_plan = [] {
+            const char* v = std::getenv("STRATA_FUSED_ROUTE_PLAN");
+            return v == nullptr || v[0] == '\0' || v[0] != '0';
+        }();
         bool sg_ready = false;
+        bool plan_fused = false;
         if (dec_batch && n >= 1 && w_router != nullptr && native_router_enabled() && native_router_topk_supported((int) NE, (int) K)) {
             try {
                 if (w_sgi != nullptr)
@@ -2977,7 +2982,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!sg_ready)
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
-                native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n, cs);
+                if (fused_route_plan && ar_on() && NE == 256 && K == 8 && n <= 8 && !rs_on_ && hits_.d_res != nullptr) {
+                    route_and_plan_256x8(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
+                                         hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_,
+                                         (long long) hits_.blob, plan_ + (size_t) grp * (size_t) (plan_i32_ + 16),
+                                         (long long) max_t_ * K, cs, m_plan_err_);
+                    plan_fused = true;
+                } else {
+                    native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n, cs);
+                }
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
         } else if (dec_batch && route_window_on()) {
             // a router the native one does not take (it is 512 x 10 only: the Coder's 256 experts) for the whole
@@ -3019,6 +3032,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                               strata::core::tail_skip_rank(), cs);
         }
         if (ar_on()) {
+            if (!plan_fused)
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);
@@ -4891,9 +4905,8 @@ bool Verifier::commit(int n_keep, std::string& err) {
     h_commit_[0] = n_keep;
     h_commit_[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
-    if (last_t_ == 1 && !always_publish_ && one_token_self_commit() && !g_qfuse()) {
-        // a one-token window has advanced the state itself (record_window): no commit graph. (Not with STRATA_QFUSE: its windows
-        // do not self-commit, see `self_commit` there - skipping the commit here left the GDN state and the indexer tail one token behind.)
+    if (last_t_ == 1 && !always_publish_ && one_token_self_commit()) {
+        // a one-token window has advanced the state itself (record_window): no commit graph.
     } else {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         // STRATA_COMMIT_TIMING=1 (measurement only): the commit graph's GPU time, from an event pair around it (read at the
@@ -4946,7 +4959,7 @@ bool Verifier::commit_deferred() const {
     return false;   // the Metal window keeps its own bookkeeping: never dropped
 #else
     if (last_t_ < 1) return false;
-    const bool self = last_t_ == 1 && !always_publish_ && one_token_self_commit() && !g_qfuse();   // as commit() above
+    const bool self = last_t_ == 1 && !always_publish_ && one_token_self_commit();   // as commit() above
     return !self && (next_ == nullptr || next_->commit_deferred());
 #endif
 }

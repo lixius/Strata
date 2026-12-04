@@ -201,6 +201,11 @@ void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t*
 /// weights so their sum equals the row's original router weight sum.
 void route_tail_renorm(const int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, int k, int n_expert,
                        int tail_rank, void* stream);
+/// Stage Q4-6: Fused router top-8 (256 experts) + all-resident plan in one launch (n_tok in 1..8).
+void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int n_tok,
+                          const int32_t* res_layer, const uint8_t* cache_base,
+                          const unsigned long long* slot_off, long long blob, int32_t* plan,
+                          long long capx, void* stream, uint32_t* plan_err = nullptr);
 /// wait_flag_ge that also returns when *skip == value (device memory).
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream);
 /// copy_i32_from_mapped unless *skip == value.

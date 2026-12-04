@@ -323,7 +323,8 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
 from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_END, ChatTemplate, Event, OutputParser,  # noqa: E402
                             parser_for_template, anthropic_to_messages, anthropic_tools,
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
-                            tool_arguments, tool_choice_of, unmark_think_literals)
+                            tool_arguments, tool_choice_of, unmark_think_literals,
+                            _qwen4_template_kwargs, _qwen4_thinking_enabled)
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
 from serve import runconfig  # noqa: E402
@@ -5665,6 +5666,11 @@ class Service:
                 "ram": {"used_gib": scaled(hw.get("ram_used"), 2 ** 30, 1),
                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
 
+    def _thinking_enabled(self, kwargs: dict) -> bool:
+        if getattr(self.template, "_is_qwen4", False):
+            return _qwen4_thinking_enabled(kwargs, strict_effort=getattr(self.template, "_qwen4_strict_effort", True))
+        return kwargs.get("enable_thinking", True) is not False
+
     def render_prompt(self, messages, tools, kwargs) -> str:
         """The template rendered.  #458: with `effort_end`, a request with a non-default effort (low, medium or no
         thinking) is rendered as a default one up to the answer - the same prompt start, so the conversation cache
@@ -5685,7 +5691,20 @@ class Service:
             rendered = self.template.render(inkling_dialect.prepare_messages(messages, has_tools=bool(tools), thinking=on), tools=tools, **tk)
             return inkling_dialect.finish_prompt(rendered + tail, has_tools=bool(tools), thinking=on)
         effort = kwargs.get("reasoning_effort")
-        off = kwargs.get("enable_thinking") is False
+        off = not self._thinking_enabled(kwargs)
+        if getattr(self.template, "_is_qwen4", False):
+            qkw = _qwen4_template_kwargs(kwargs, strict_effort=getattr(self.template, "_qwen4_strict_effort", True))
+            q_effort = qkw.get("reasoning_effort")
+            if not self.effort_end or (not off and q_effort in (None, "", "high")):
+                return self.template.render(messages, tools=tools, **kwargs)
+            base = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking", "thinking_mode")}
+            history = self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
+            full = self.template.render(messages, tools=tools, add_generation_prompt=True, **kwargs)
+            mine = self.template.render(messages, tools=tools, add_generation_prompt=False, **kwargs)
+            if not full.startswith(mine):
+                return full
+            tail = "" if off else EFFORT_TURN.format(f"Reasoning effort is set to {q_effort}.")
+            return history + tail + full[len(mine):]
         if not self.effort_end or (not off and effort in (None, "", "xhigh", "high")):
             return self.template.render(messages, tools=tools, **kwargs)
         base = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
@@ -5909,7 +5928,7 @@ class Service:
                         part["source"] = str(image)
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
-        if force and (kwargs.get("enable_thinking", True) is False or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
+        if force and (not self._thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
         self.embeddings.path = None
         self.embeddings.keys = None
@@ -6098,7 +6117,7 @@ class Service:
             if isinstance(req, dict):
                 req["strata_effort"] = word      # (the default budget of this level: reasoning_budget)
             return ids, level > 0.0 and not force, max_new
-        return ids, kwargs.get("enable_thinking", True) is not False, max_new
+        return ids, self._thinking_enabled(kwargs), max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
 
@@ -6719,7 +6738,8 @@ class Service:
                             # #1053: the model wrote its reasoning and stopped before </think>: the client would get
                             # an empty answer.  Close the thinking once and let it answer.
                             close_retried = True
-                            extra = self.tok.encode(REASONING_CLOSE, parse_special=True)
+                            close_text = THINK_END if getattr(self.template, "_is_qwen4", False) else REASONING_CLOSE
+                            extra = self.tok.encode(close_text, parse_special=True)
                             if max_new - n - len(extra) >= 1:
                                 print("[strata] the reply ended inside its thinking with no answer: closing the "
                                       "thinking once and continuing (reasoning_close_retry)", flush=True)
@@ -6756,8 +6776,9 @@ class Service:
                                 kind = "rejected" if names else dead[1]
                                 near = closest_declared(names[0], declared) if names else None
                                 note = tool_retry_note(kind, names[:3], declared, near)
+                                empty_think = "<think></think>" if getattr(self.template, "_is_qwen4", False) else "<think>\n\n</think>\n\n"
                                 extra = self.tok.encode(IM_END + "\n<|im_start|>user\n" + note + IM_END
-                                                        + "\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                                                        + "\n<|im_start|>assistant\n" + empty_think
                                                         + (forced_text or ""), parse_special=True)
                                 if max_new - n - len(extra) >= TOOL_RETRY_MIN_ROOM:
                                     dropped = hold.drop()
@@ -6805,7 +6826,12 @@ class Service:
                                     opener = INKLING_ANSWER_OPENER
                             else:
                                 budget = st["thinking_budget"] = None
-                            text = (getattr(parser, "wrap_up", None) or REASONING_WRAP_UP) + opener + (force or "")
+                            wrap_up = getattr(parser, "wrap_up", None)
+                            if wrap_up is None:
+                                wrap_up = (REASONING_WRAP_UP.replace("</think>\n\n", THINK_END)
+                                           if getattr(self.template, "_is_qwen4", False)
+                                           else REASONING_WRAP_UP)
+                            text = wrap_up + opener + (force or "")
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None

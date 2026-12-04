@@ -54,7 +54,7 @@ int pattn_mode() {
 namespace {
 
 constexpr int HD = 256;
-constexpr int G = 12;
+constexpr int G = strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv;
 static_assert(HD == strata::core::kCompiledGeometry.head_dim &&
               G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv,
               "qsa_pattn is compiled for core/geometry.hpp");
@@ -132,6 +132,7 @@ constexpr int NCM = 33;   // chunks the value kernel keeps (cap <= 2112)
 // codes and that cell's outputs are not stored (it gets -FLT_MAX).  25 shuffles, 25 adds and 4 selects per pair
 // instead of 2 x (15 + 15 + ~30).
 __device__ __forceinline__ int px_head(int i, int lane) {
+    if constexpr (G == 8) return i ^ ((lane >> 1) & 7);
     const int b3 = (lane >> 3) & 1, b2 = (lane >> 2) & 1;
     return 6 * ((i / 6) ^ b3) + ((i % 6 + 3 * b2) % 6);
 }
@@ -157,9 +158,7 @@ template <int UNR = 1>
 __device__ __forceinline__ void score_chunk_x(const float4 (&qa)[G], const float4 (&qb)[G], const int8_t (*sk)[HD],
                                               const float (*sks)[NSC], const long long* srow, float (*sp)[CHUNK],
                                               int n_here, float scale, int warp, int lane) {
-    const bool h16 = (lane & 16) != 0, h2 = (lane & 2) != 0, even = (lane & 1) == 0;
-    const int hb = 6 * ((lane >> 3) & 1) + 3 * ((lane >> 2) & 1);
-    const int h0 = hb + (h2 ? 2 : 0), h1 = hb + 1;
+    const bool h16 = (lane & 16) != 0, even = (lane & 1) == 0;
 #pragma unroll UNR
     for (int i = 0; i < CHUNK / WARPS; i += 2) {
         const int ca = warp + WARPS * i, cb = warp + WARPS * (i + 1);
@@ -180,20 +179,34 @@ __device__ __forceinline__ void score_chunk_x(const float4 (&qa)[G], const float
 #pragma unroll
             for (int s = 0; s < G; ++s) r[s] = dot8(k8, qa[s], qb[s]) + __shfl_xor_sync(0xffffffffu, p2[s], 16);
         }
-        float r6[6];
-#pragma unroll
-        for (int s = 0; s < 6; ++s) r6[s] = r[s] + __shfl_xor_sync(0xffffffffu, r[s + 6], 8);
-        float r3[3];
-#pragma unroll
-        for (int s = 0; s < 3; ++s) r3[s] = r6[s] + __shfl_xor_sync(0xffffffffu, r6[s + 3], 4);
-        const float x0 = (h2 ? r3[2] : r3[0]) + __shfl_xor_sync(0xffffffffu, h2 ? r3[0] : r3[2], 2);
-        const float x1 = r3[1] + __shfl_xor_sync(0xffffffffu, r3[1], 2);
-        const float o0 = x0 + __shfl_xor_sync(0xffffffffu, x0, 1);
-        const float o1 = x1 + __shfl_xor_sync(0xffffffffu, x1, 1);
         const bool vmine = h16 ? vb : va;
-        if (even && vmine) {
-            sp[h0][c1] = o0 * scale;
-            if (!h2) sp[h1][c1] = o1 * scale;
+        if constexpr (G == 8) {
+            float r4[4], r2[2];
+#pragma unroll
+            for (int s = 0; s < 4; ++s) r4[s] = r[s] + __shfl_xor_sync(0xffffffffu, r[s + 4], 8);
+#pragma unroll
+            for (int s = 0; s < 2; ++s) r2[s] = r4[s] + __shfl_xor_sync(0xffffffffu, r4[s + 2], 4);
+            const float x = r2[0] + __shfl_xor_sync(0xffffffffu, r2[1], 2);
+            const float score = x + __shfl_xor_sync(0xffffffffu, x, 1);
+            if (even && vmine) sp[px_head(0, lane)][c1] = score * scale;
+        } else if constexpr (G == 12) {
+            const bool h2 = (lane & 2) != 0;
+            const int hb = px_head(0, lane);
+            const int h0 = hb + (h2 ? 2 : 0), h1 = hb + 1;
+            float r6[6];
+#pragma unroll
+            for (int s = 0; s < 6; ++s) r6[s] = r[s] + __shfl_xor_sync(0xffffffffu, r[s + 6], 8);
+            float r3[3];
+#pragma unroll
+            for (int s = 0; s < 3; ++s) r3[s] = r6[s] + __shfl_xor_sync(0xffffffffu, r6[s + 3], 4);
+            const float x0 = (h2 ? r3[2] : r3[0]) + __shfl_xor_sync(0xffffffffu, h2 ? r3[0] : r3[2], 2);
+            const float x1 = r3[1] + __shfl_xor_sync(0xffffffffu, r3[1], 2);
+            const float o0 = x0 + __shfl_xor_sync(0xffffffffu, x0, 1);
+            const float o1 = x1 + __shfl_xor_sync(0xffffffffu, x1, 1);
+            if (even && vmine) {
+                sp[h0][c1] = o0 * scale;
+                if (!h2) sp[h1][c1] = o1 * scale;
+            }
         }
         if (lane < G) {
             if (!va) sp[lane][ca] = -FLT_MAX;
@@ -317,15 +330,18 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const i
         const auto fold4 = [&](int cl, uint32_t codes, float sc) {
             const float v0 = (float) (int8_t) (codes & 0xFF) * sc, v1 = (float) (int8_t) ((codes >> 8) & 0xFF) * sc;
             const float v2 = (float) (int8_t) ((codes >> 16) & 0xFF) * sc, v3 = (float) (int8_t) (codes >> 24) * sc;
+            const float v[4] = {v0, v1, v2, v3};
             const float4* w4 = reinterpret_cast<const float4*>(spt[cl]);
-            const float4 w0 = w4[0], w1 = w4[1], w2 = w4[2];
-            const float ww[G] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w, w2.x, w2.y, w2.z, w2.w};
 #pragma unroll
-            for (int h = 0; h < G; ++h) {
-                a[0][h] = fmaf(ww[h], v0, a[0][h]);
-                a[1][h] = fmaf(ww[h], v1, a[1][h]);
-                a[2][h] = fmaf(ww[h], v2, a[2][h]);
-                a[3][h] = fmaf(ww[h], v3, a[3][h]);
+            for (int h = 0; h < G; h += 4) {
+                const float4 w = w4[h / 4];
+#pragma unroll
+                for (int d = 0; d < 4; ++d) {
+                    a[d][h]     = fmaf(w.x, v[d], a[d][h]);
+                    a[d][h + 1] = fmaf(w.y, v[d], a[d][h + 1]);
+                    a[d][h + 2] = fmaf(w.z, v[d], a[d][h + 2]);
+                    a[d][h + 3] = fmaf(w.w, v[d], a[d][h + 3]);
+                }
             }
         };
         const auto vld = [&](int cl, uint32_t& codes, float& sc) {
@@ -409,6 +425,7 @@ bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const i
                               int64_t cap, const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn,
                               int64_t n_q, void* stream) {
     if (n_q <= 0) return true;
+    if constexpr (G != 8 && G != 12) return false;
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
         !pools.page_table || pools.k_q == nullptr || pools.v_q == nullptr || pools.k_q4 != nullptr ||
         pools.v_q4 != nullptr || !pools.k_scale || !pools.v_scale)

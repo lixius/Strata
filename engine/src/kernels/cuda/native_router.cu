@@ -164,23 +164,15 @@ __global__ void route_topk(const float* __restrict__ logits, int32_t* __restrict
     float values[V];
 #pragma unroll
     for (int i = 0; i < V; ++i) values[i] = logits[lane + i * 32];
-    float maximum = -INFINITY;
-#pragma unroll
-    for (int i = 0; i < V; ++i) maximum = max(maximum, values[i]);
-    maximum = warp_max(maximum);
-    float sum = 0.0f;
+    // Top-K directly on logits (exp is monotonic; 1/sum_all cancels identically in top-K renorm).
+    // Unrolled register mask avoids dynamic values[expert/32] local-memory spill!
 #pragma unroll
     for (int i = 0; i < V; ++i) {
-        values[i] = expf(values[i] - maximum);
-        sum += values[i];
-    }
-    const float reciprocal = 1.0f / warp_sum(sum);
-#pragma unroll
-    for (int i = 0; i < V; ++i) {
-        values[i] *= reciprocal;
         if (__isnanf(values[i])) values[i] = -FLT_MAX;
     }
-    float selected = 0.0f, selected_sum = 0.0f;
+    float sel_logit = -FLT_MAX;
+    float top0_logit = -FLT_MAX;
+#pragma unroll
     for (int rank = 0; rank < K; ++rank) {
         float best = values[0];
         int expert = lane;
@@ -194,16 +186,20 @@ __global__ void route_topk(const float* __restrict__ logits, int32_t* __restrict
             const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
             if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
         }
+        if (rank == 0) top0_logit = best;
         if ((expert & 31) == lane) {
-            values[expert / 32] = -INFINITY;
+#pragma unroll
+            for (int i = 0; i < V; ++i) {
+                if (lane + i * 32 == expert) values[i] = -INFINITY;
+            }
             ids[rank] = expert;
-            selected_sum += best;
         }
-        if (rank == lane) selected = best;
+        if (rank == lane) sel_logit = best;
     }
-    selected_sum = max(warp_sum(selected_sum), 6.103515625e-5f);
-    const float inverse_selected_sum = 1.0f / selected_sum;
-    if (lane < K) weights[lane] = selected * inverse_selected_sum;
+    // Softmax only over the K selected logits (K expf instead of NE!)
+    const float w_raw = (lane < K) ? expf(sel_logit - top0_logit) : 0.0f;
+    float selected_sum = fmaxf(warp_sum(w_raw), 6.103515625e-5f);
+    if (lane < K) weights[lane] = w_raw / selected_sum;
 }
 #if defined(STRATA_HIP_GFX906)
 __device__ __forceinline__ float r906_dpp_max64(float v) {
@@ -269,23 +265,15 @@ __global__ void route_topk_w64_gfx906(const float* __restrict__ logits, int32_t*
     float values[V];
 #pragma unroll
     for (int i = 0; i < V; ++i) values[i] = logits[lane + i * 64];
-    float maximum = -INFINITY;
-#pragma unroll
-    for (int i = 0; i < V; ++i) maximum = fmaxf(maximum, values[i]);
-    maximum = r906_dpp_max64(maximum);
-    float sum = 0.0f;
+    // Stage Q4-6 (gfx906): Top-K directly on logits (exp is monotonic; 1/sum_all cancels in Top-K renorm).
+    // Cuts 256 expf -> 8 expf and unrolls register mask to guarantee 0 local spills.
 #pragma unroll
     for (int i = 0; i < V; ++i) {
-        values[i] = expf(values[i] - maximum);
-        sum += values[i];
-    }
-    const float reciprocal = 1.0f / r906_dpp_sum64(sum);
-#pragma unroll
-    for (int i = 0; i < V; ++i) {
-        values[i] *= reciprocal;
         if (__isnanf(values[i])) values[i] = -FLT_MAX;
     }
-    float selected = 0.0f, selected_sum = 0.0f;
+    float sel_logit = -FLT_MAX;
+    float top0_logit = -FLT_MAX;
+#pragma unroll
     for (int rank = 0; rank < K; ++rank) {
         float best = values[0];
         int expert = lane;
@@ -294,16 +282,19 @@ __global__ void route_topk_w64_gfx906(const float* __restrict__ logits, int32_t*
             if (values[i] > best) { best = values[i]; expert = lane + i * 64; }
         }
         r906_argmax64(best, expert);
+        if (rank == 0) top0_logit = best;
         if ((expert & 63) == lane) {
-            values[expert >> 6] = -INFINITY;
+#pragma unroll
+            for (int i = 0; i < V; ++i) {
+                if (lane + i * 64 == expert) values[i] = -INFINITY;
+            }
             ids[rank] = expert;
-            selected_sum += best;
         }
-        if (rank == lane) selected = best;
+        if (rank == lane) sel_logit = best;
     }
-    selected_sum = fmaxf(r906_dpp_sum64(selected_sum), 6.103515625e-5f);
-    const float inverse_selected_sum = 1.0f / selected_sum;
-    if (lane < K) weights[lane] = selected * inverse_selected_sum;
+    const float w_raw = (lane < K) ? expf(sel_logit - top0_logit) : 0.0f;
+    float selected_sum = fmaxf(r906_dpp_sum64(w_raw), 6.103515625e-5f);
+    if (lane < K) weights[lane] = w_raw / selected_sum;
 }
 #endif
 
