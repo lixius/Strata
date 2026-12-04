@@ -363,6 +363,7 @@ __device__ __forceinline__ void gdn_step_commit_body(float* __restrict__ state, 
         asm volatile("" : "+v"(rg_u));   // prevent LLVM from caching all 32 sk[] floats across __syncthreads() (0 spill!)
 #pragma unroll
         for (int r = 0; r < RPG; ++r) s[r] = fmaf(g, s[r], sk[cur][rg_u * RPG + r] * delta);
+        if (t + 1 < n) __syncthreads();
     }
     gdn_store_state_gfx906(state, head, rg, col, h_v, s);
 #else
@@ -494,6 +495,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
         if (!need_out) {
 #pragma unroll
             for (int r = 0; r < RPG; ++r) s[r] = fmaf(g, s[r], sk[cur][rg * RPG + r] * delta);
+            if (t + 1 < n) __syncthreads();
             continue;
         }
         float o = 0.0f;
@@ -714,6 +716,7 @@ __device__ __forceinline__ void gdn_step_norm_fast_body(
         if (!need_out) {
 #pragma unroll
             for (int r = 0; r < RPG8; ++r) s[r] = fmaf(g, s[r], sk[cur][rg * RPG8 + r] * delta);
+            if (t + 1 < n) __syncthreads();
             continue;
         }
         float o = 0.0f;
@@ -823,6 +826,7 @@ __device__ __forceinline__ void gdn_step_commit_rg8_body(float* __restrict__ sta
         const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
 #pragma unroll
         for (int r = 0; r < RPG8; ++r) s[r] = fmaf(g, s[r], sk[cur][rg * RPG8 + r] * delta);
+        if (t + 1 < n) __syncthreads();
     }
     if constexpr (FP16_STATE)
         gdn_store_state_fp16_gfx906<RPG8, 32>(state, head, rg, col, col_local, h_v, s, red[0]);
@@ -850,7 +854,68 @@ __global__ void __launch_bounds__(32 * RG8, 4) gdn_step_commit_rg8_kernel(
     if (n <= 0) return;
     gdn_step_commit_rg8_body<FP16_STATE>(state, hbuf, C, gate, beta, h_k, h_v, n);
 }
+
+template <bool FP16_STATE = false>
+__global__ void __launch_bounds__(32 * RG8, 4) gdn_step_commit_layers_groups_rg8_kernel(
+    GdnCommitGroups grp, long long state_stride, const float* __restrict__ hbuf, long long h_stride,
+    int C, const float* __restrict__ gate, const float* __restrict__ beta, long long gb_stride,
+    int h_k, int h_v, int n_layers) {
+    const int z = (int) blockIdx.z;
+    const int gi = z / n_layers;
+    const int l = z - gi * n_layers;
+    if (gi >= grp.n) return;
+    const int n = *grp.keep[gi];
+    if (n <= 0) return;
+    const size_t f = (size_t) grp.first[gi];
+    gdn_step_commit_rg8_body<FP16_STATE>(
+        grp.state0[gi] + (long long) l * state_stride,
+        hbuf + (long long) l * h_stride + f * (size_t) C, C,
+        gate + (long long) l * gb_stride + f * (size_t) h_v,
+        beta + (long long) l * gb_stride + f * (size_t) h_v,
+        h_k, h_v, n);
+}
 #endif
+
+__global__ void gdn_conv_commit_layers_groups_kernel(GdnCommitGroups grp, long long state_stride, long long conv_off,
+                                                     const float* __restrict__ qkv, long long qkv_stride, int C) {
+    const int gi = (int) blockIdx.z;
+    if (gi >= grp.n) return;
+    const int c = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    if (c >= C) return;
+    const int n = *grp.keep[gi];
+    if (n <= 0) return;
+    const long long l = blockIdx.y;
+    float* hist = grp.state0[gi] + l * state_stride + conv_off;
+    const float* ql = qkv + l * qkv_stride + (size_t) grp.first[gi] * (size_t) C;
+    float seq[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int src = n + j;
+        seq[j] = src < 3 ? hist[c * 3 + src] : ql[(size_t) (src - 3) * C + c];
+    }
+    hist[c * 3] = seq[0];
+    hist[c * 3 + 1] = seq[1];
+    hist[c * 3 + 2] = seq[2];
+}
+
+__global__ void __launch_bounds__(32 * RG, 2) gdn_step_commit_layers_groups_kernel(
+    GdnCommitGroups grp, long long state_stride, const float* __restrict__ hbuf, long long h_stride,
+    int C, const float* __restrict__ gate, const float* __restrict__ beta, long long gb_stride,
+    int h_k, int h_v, int n_layers) {
+    const int z = (int) blockIdx.z;
+    const int gi = z / n_layers;
+    const int l = z - gi * n_layers;
+    if (gi >= grp.n) return;
+    const int n = *grp.keep[gi];
+    if (n <= 0) return;
+    const size_t f = (size_t) grp.first[gi];
+    gdn_step_commit_body(
+        grp.state0[gi] + (long long) l * state_stride,
+        hbuf + (long long) l * h_stride + f * (size_t) C, C,
+        gate + (long long) l * gb_stride + f * (size_t) h_v,
+        beta + (long long) l * gb_stride + f * (size_t) h_v,
+        h_k, h_v, n);
+}
 
 // S25 (STRATA_GDN_SPLIT=1): the same recurrence with each head's 128 state columns over 4 blocks of 32 columns
 // (128 threads: the same (column, row group) threads, each with the same 32 state rows), so 4x the blocks of
@@ -920,6 +985,7 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_step_split_kernel(float* __r
         if constexpr (!OUT) {
 #pragma unroll
             for (int r = 0; r < RPG; ++r) s[r] = fmaf(g, s[r], sk[cur][rg * RPG + r] * delta);
+            if (t + 1 < n) __syncthreads();
             continue;
         }
         float o = 0.0f;
@@ -1851,6 +1917,56 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
         n_keep);
 #endif
     check("gdn_commit_layers");
+    return true;
+}
+
+bool gdn_commit_layers_groups(const GdnCommitGroups& grp, int64_t state_stride, int64_t conv_off,
+                              const float* qkv, int64_t qkv_stride, const float* h, int64_t h_stride,
+                              const float* gate, const float* beta, int64_t gb_stride,
+                              int conv_channels, int h_k, int h_v, int n_layers, void* stream) {
+    static const bool per_layer = [] {
+        const char* sp = std::getenv("STRATA_GDN_SPLIT");
+        const char* cs = std::getenv("STRATA_GDN_COMMIT_SPLIT");
+        const char* dbg = std::getenv("STRATA_DBG_GDN");
+        return (sp && sp[0] == '1') || (cs && cs[0] == '0') || (dbg && dbg[0] == '1');
+    }();
+    if (per_layer || grp.n < 1 || grp.n > kWindowMaxT || n_layers <= 0 || n_layers * grp.n > 65535 ||
+        h_v <= 0 || h_k <= 0 || h_v % h_k != 0)
+        return false;
+    for (int i = 0; i < grp.n; ++i)
+        if (!grp.state0[i] || !grp.keep[i] || grp.first[i] < 0) return false;
+    cudaStream_t st = (cudaStream_t) stream;
+    gdn_conv_commit_layers_groups_kernel<<<dim3((unsigned) ((conv_channels + 255) / 256), (unsigned) n_layers, (unsigned) grp.n), 256, 0, st>>>(
+        grp, (long long) state_stride, (long long) conv_off, qkv, (long long) qkv_stride, conv_channels);
+    const unsigned nz = (unsigned) (n_layers * grp.n);
+#if defined(STRATA_HIP_GFX906)
+    if (gdn_state_fp16_enabled()) {
+        gdn_step_commit_layers_groups_rg8_kernel<true><<<dim3((unsigned) h_v, 4u, nz), dim3(32, RG8), 0, st>>>(
+            grp, (long long) state_stride, h, (long long) h_stride, conv_channels, gate, beta, (long long) gb_stride,
+            h_k, h_v, n_layers);
+    } else {
+        static const bool gdn_rg8_commit = [] {
+            const char* be = std::getenv("STRATA_BIT_EXACT");
+            if (be && be[0] == '1') return false;
+            const char* e = std::getenv("STRATA_GDN_RG8");
+            return !(e && e[0] == '0');
+        }();
+        if (gdn_rg8_commit) {
+            gdn_step_commit_layers_groups_rg8_kernel<false><<<dim3((unsigned) h_v, 4u, nz), dim3(32, RG8), 0, st>>>(
+                grp, (long long) state_stride, h, (long long) h_stride, conv_channels, gate, beta, (long long) gb_stride,
+                h_k, h_v, n_layers);
+        } else {
+            gdn_step_commit_layers_groups_kernel<<<dim3((unsigned) h_v, 4u, nz), dim3(32, RG), 0, st>>>(
+                grp, (long long) state_stride, h, (long long) h_stride, conv_channels, gate, beta, (long long) gb_stride,
+                h_k, h_v, n_layers);
+        }
+    }
+#else
+    gdn_step_commit_layers_groups_kernel<<<dim3((unsigned) h_v, 4u, nz), dim3(32, RG), 0, st>>>(
+        grp, (long long) state_stride, h, (long long) h_stride, conv_channels, gate, beta, (long long) gb_stride,
+        h_k, h_v, n_layers);
+#endif
+    check("gdn_commit_layers_groups");
     return true;
 }
 

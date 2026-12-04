@@ -69,6 +69,21 @@ public:
     /// its ring, buffers, streams and graphs (about 100 MiB): `clone_alloc` after the parent's `load`, `clone_bind` after its `bind`, then `set_max_drafts` and `prepare` as for the parent.
     bool clone_alloc(const Dflash2Drafter& parent, std::string& err);   ///< after the parent's load: streams and buffers (before the expert cache is sized)
     bool clone_bind(const Dflash2Drafter& parent, std::string& err);    ///< after the parent's bind: the shared head, embedding and the draft logits
+    /// Stage 13: Multi-slot batched DFlash2 drafting (2..4 slots on the same GPU, sharing 1 read of the DFlash2
+    /// weights and 1 read of the 248K draft head; 100% bitwise identical to per-slot draft()).
+    static constexpr int kBatchMaxSlots = 4;
+    struct BatchSlotItem {
+        Dflash2Drafter* slot = nullptr;
+        int n_new = 0;                   ///< committed context rows for this slot (1..kRows)
+        int64_t pos0 = 0;                ///< position of first committed row
+        int32_t anchor = 0;              ///< anchor token (last committed output token)
+        int ndraft = 1;                  ///< drafts requested for this slot (1..kDrafts)
+        int32_t* out_drafts = nullptr;   ///< caller buffer of size kDrafts
+        float* out_probs = nullptr;      ///< caller buffer of size kDrafts
+    };
+    bool can_draft_slots_batch(const BatchSlotItem* items, int n_slots) const;
+    bool draft_slots_batch(const BatchSlotItem* items, int n_slots, const float* const* slot_taps_dev, std::string& err);
+
     /// Copy another drafter's context (ring, tags, token history, epoch) exactly: a request that moves between the solo session and a batch slot.  Same card.
     bool copy_state_from(Dflash2Drafter& src, std::string& err);
     /// A fixed device buffer [kRows][taps][n_embd] on this drafter's card: where a layer split's stages land their taps (Verifier::gather_taps) and the
@@ -141,7 +156,8 @@ public:
 
     /// draft() in two halves: draft_launch queues the round's graph and returns, draft_finish waits and reads the picks.  Several drafters (batch slots, each on its
     /// own stream) can launch first and finish after, so their graphs run at the same time.
-    bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
+    bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err,
+                      int ndraft_want = 0);
     bool draft_finish(int32_t* drafts, float* probs, std::string& err);
 
     /// Captures the eight round graphs (n_new = 1..8) on `taps` now, so no round pays for a capture.
@@ -184,8 +200,8 @@ private:
     /// planar Q8 matrices (1..3 of them, same input width) times the planar activations in xqp_ / xdp_ (ncols columns)
     void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd);
     bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true);
-    bool record_block(cudaStream_t cs, std::string& err, bool rope = true);
-    bool capture(int n, const float* taps, std::string& err);
+    bool record_block(cudaStream_t cs, std::string& err, bool rope = true, int ndraft_use = 0);
+    bool capture(int n, const float* taps, std::string& err, int ndraft_use = 0);
     bool alloc(std::string& err);
     struct Prof;
     Prof* prof_ = nullptr;
@@ -250,9 +266,10 @@ private:
     float *logits_ = nullptr, *topval_ = nullptr, *hsel_ = nullptr, *out_prob_ = nullptr;
     int32_t *toptok_ = nullptr, *out_tok_ = nullptr;
     uint32_t* topscratch_ = nullptr;
-    cudaGraphExec_t exec_[kRows + 1] = {};
+    cudaGraphExec_t exec_[kDrafts + 1][kRows + 1] = {};
     const float* graph_taps_ = nullptr;
     int ndraft_ = kDrafts;          ///< drafts a window can use (set_max_drafts)
+    int launch_ndraft_ = kDrafts;   ///< Stage 13: per-launch active draft count (1..ndraft_)
     int64_t have_ctx_ = 0;
     // ---- ring log (see begin_request)
     static constexpr int kLogChunk = 256;   ///< positions per log chunk (allocated on first use: a window logged near the end of a long prompt costs 8 chunks)
@@ -300,6 +317,11 @@ private:
     CtxBatch* ctx_batch_ = nullptr;
     bool ensure_ctx_batch(std::string& err);
     void free_ctx_batch();
+    // Lazy multi-slot batched draft scratch (up to kBatchMaxSlots=4 slots = 32 block rows, ~5.5 MiB)
+    struct BatchBuf;
+    BatchBuf* batch_buf_ = nullptr;
+    bool ensure_batch_buf(std::string& err);
+    void free_batch_buf();
 };
 
 }  // namespace strata::core

@@ -151,6 +151,28 @@ __global__ void append_groups(const float* __restrict__ raw, const int32_t* __re
                      epsilon, grp.tail[gi], grp.dead[gi], grp.pooled[gi], grp.block_pos[gi], grp.max_cells[gi],
                      theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
 }
+template <bool TAB>
+__global__ void commit_groups(const float* __restrict__ raw, int pos_base, const float* __restrict__ gamma,
+                              float epsilon, QsaIndexerCommitGroups grp, float theta_scale, float freq_scale,
+                              float corr_low, float corr_high, float ext_factor, float mscale,
+                              const int32_t* __restrict__ mtab, RopeTab rt) {
+    const int gi = (int) blockIdx.x;
+    if (gi >= grp.n) return;
+    if (grp.tail_src[gi] != nullptr) {
+        const int d = threadIdx.x;
+        if (d < D) {
+            float* dst = grp.tail[gi];
+            const float* src = grp.tail_src[gi];
+#pragma unroll
+            for (int j = 0; j < R - 1; ++j) dst[j * D + d] = src[j * D + d];
+        }
+        __syncthreads();
+    }
+    const std::size_t f = (std::size_t) grp.first[gi];
+    append_body<TAB>(raw + f * D, grp.pos_dev[gi], 1, grp.ntok[gi], pos_base, gamma,
+                     epsilon, grp.tail[gi], grp.dead[gi], grp.pooled[gi], grp.block_pos[gi], grp.max_cells[gi],
+                     theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
+}
 // engine-latency: the commit's appends of several QSA layers in one launch, one block per layer (blockIdx.x); each block
 // first restores its layer's tail from the window's snapshot (the commit's copy_from_mapped), then runs append's body
 template <bool TAB>
@@ -381,6 +403,33 @@ void native_qsa_indexer_append_groups(const float* raw, const int32_t* relative_
         append_groups<false><<<(unsigned) groups.n, THREADS, 0, st>>>(raw, relative_pos_device, pos_stride, pos_base,
             gamma, epsilon, groups, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor,
             mrope_table(), rt);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+
+void native_qsa_indexer_commit_groups(const float* raw, int32_t pos_base, const float* gamma, float epsilon,
+                                      const QsaIndexerCommitGroups& groups, const QsaShapes& s,
+                                      const RopeScaling& scaling, void* stream) {
+    if (groups.n <= 0) return;
+    if (!stream || groups.n > kWindowMaxT || !raw || !gamma || s.idx_dim != D ||
+        s.idx_block != R || s.n_rot != ROT || pos_base < 0 || pos_base % R || !std::isfinite(epsilon) ||
+        epsilon <= 0.0f || rope_scaling_invalid(scaling) != nullptr)
+        throw std::invalid_argument("native QSA indexer (commit groups): bad geometry, group count or parameters");
+    for (int i = 0; i < groups.n; ++i) {
+        if (!groups.tail[i] || !groups.dead[i] || !groups.pooled[i] || !groups.block_pos[i] ||
+            !groups.pos_dev[i] || groups.ntok[i] < 1 || groups.max_cells[i] < 1)
+            throw std::invalid_argument("native QSA indexer (commit groups): invalid group descriptor");
+    }
+    const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
+    const RopeKernelArgs k = scaling.kernel_args(ROT);
+    const RopeTab rt = rope_table_for(scaling);
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (rt.cos != nullptr)
+        commit_groups<true><<<(unsigned) groups.n, THREADS, 0, st>>>(raw, pos_base, gamma, epsilon, groups,
+            theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
+    else
+        commit_groups<false><<<(unsigned) groups.n, THREADS, 0, st>>>(raw, pos_base, gamma, epsilon, groups,
+            theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

@@ -2,7 +2,7 @@
 
 > **平台**：`192.168.98.111` — 单卡 AMD Instinct MI50 32GB (`gfx906`, VBIOS `113-D1631711-100`) + Intel Xeon E5-2673 v4 (20C/40T) + 128 GB 四通道 DDR4 ECC + Ubuntu 26.04.1 LTS (Kernel `7.0.0-44`) + ROCm 7.14 容器  
 > **模型**：`Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S`（256K 上下文，**`--kv fp16` 32K 显存驻留 + 6.00 GiB 锁页内存**，PLE 26.8 GiB 全驻内存，47.3 GiB 静态 2MB `hugetlb` 专家池，**`13,121` 常驻专家槽 / 53.4%**，`779 MiB` 空闲显存 + CPU 原生 AVX2 图像识别 + 32 GiB RAM / 200 GiB 持久化 NVMe 两级会话缓存 + `STRATA_EXACT_REPLY_CACHE=1` 多轮精确缓存）  
-> **代码分支与标签**：[`lixius/Strata@mi50`](https://github.com/lixius/Strata/tree/mi50) — 最新提交含 **Stage 12 多并发批处理全栈去浪费重构 + 真·半容 GDN 显存回哺 + 原生 16 行宽窗口冲破 `200+ tok/s`（`solo` / `agent-fp16` / `agent-compact` / `swarm` / `swarm12` / `swarm16` 预设）** 与 Stage 11（`S11.1`–`S11.7`）（历史里程碑：Stage 10 `40599ba6d` / `mi50-v0.2.23-algo` / `mi50-v0.2.23-ultra` / `mi50-v0.2.23-dflash2`）
+> **代码分支与标签**：[`lixius/Strata@mi50`](https://github.com/lixius/Strata/tree/mi50) — 最新提交含 **Stage 13 零浪费多槽投机批处理 (`STRATA_BATCH_DF2=1`, 融合瘦块 DFlash2 单图草稿 + 异步批量 Commit + `win_cap=8`/`MAX_NACT=4`, `C=2` 暴涨 `+33%～+39%` 彻底消灭倒挂、`C=4` 冲 `152.8 tok/s`、`C=8` 冲 `177.4 tok/s`)**、Stage 12（多并发批处理去浪费 + 真·半容 GDN + 原生 16 行宽窗口 `201.5 tok/s`）与 Stage 11（`S11.1`–`S11.7`）（历史里程碑：Stage 10 `40599ba6d` / `mi50-v0.2.23-algo` / `mi50-v0.2.23-ultra` / `mi50-v0.2.23-dflash2`）
 
 ---
 
@@ -288,6 +288,29 @@ xychart-beta
 
 > **关键发现**：① 5.5K 长文跨流式 KV 下（全部 8 槽同时超过 `res=4K` 触发实时 PCIe KV 流式置换），`swarm` `C=8` 的 QSA 三段合计仅 `2.95 ms/窗`，总 GPU 阶段仅比短提示词多 `+1.21 ms`（稳态 **`155.1 tok/s`**）！② `CTX=131072` 可将 QSA Indexer 显存减半，使每槽 VRAM 从 `0.54 GiB` 降至 **`0.32 GiB`**，从而在 `P=12`/`P=16` 下仍保住 **`11,591 / 10,919` 常驻专家槽**！③ 流式平顺度实测：Slot 0 流式输出（`p50=25.1 ms`）期间向 Slot 1 注入 10.6K 全新未缓存提示词，Slot 0 会在 Slot 1 单卡同步预填充（`10.1 s` @ `~1,050 tok/s`）完成后立即恢复平滑输出（`p50=25.8 ms`, `p95=45.5 ms`，Slot 1 10.6K NIAH 精确 PASS）；而命中 12.3K 共享前缀的子代理克隆仅需 **`27.3–42.1 ms`**，几乎无感知停顿！
 
+### Stage 13：零浪费多槽投机批处理 (`STRATA_BATCH_DF2=1`, 融合瘦块单图 DFlash2 + 异步批量 Commit，彻底消灭 `C=2 < C=1` 倒挂)
+
+Stage 12 采用 `STRATA_BATCH_DF2=0` 令 `C>=2` 全面关闭投机解码，导致 `C=2` 聚合吞吐反低于 `C=1`（`84.6 < 89.8 tok/s`）且 `C=4` 单路体感停留在 `~31 tok/s`。Stage 13 彻底重构了多槽投机验证、回滚提交与 DFlash2 并行草稿全链路，在坚守 `win_cap = 8` 单遍快核窗口（零 `8 + (T-8)` 双遍读权、回哺 `+48 MiB` VRAM）的前提下，把 `C=4` 投机软件开销砍去 **`-7.54 ms/窗`**（`commit: 2.61 → 0.07 ms (-97.3%)`, `emit: 7.28 → 3.58 ms (-50.8%)`, `deferred: 67 → 0`, 稳态 HIP Graph `25+ → 1`）：
+
+| # | 优化项与修改文件 | 核心底层机制与 HSACO 实测（全部 `0 spill`） | 实测收益 |
+| :---: | :--- | :--- | :--- |
+| **S13.1** | **多槽 GDN/Indexer 批量 Commit 合核 + 修复既有 LDS 双缓冲竞态** (`verify_kernels.{hpp,cu}`, `native_qsa_indexer.{hpp,cu}`, `verify.{hpp,cpp}`) | 新增 `gdn_commit_layers_groups`（`gdn_conv_commit_layers_groups` `8 VGPR` + `gdn_step_commit_layers_groups_rg8<false/true>` `52/54 VGPR` + `BIT_EXACT=1` `92 VGPR`）将 36L×全槽 **288 → 2 次启动**；新增 `native_qsa_indexer_commit_groups`（`44/47 VGPR`）将 12L **288 → 12 次启动**；顺手修复 Stage 11.4 以来 `verify_kernels.cu` 5 处 `sk[2][S]` LDS 双缓冲在 `n_keep >= 3` 下的既有数据竞态（`gdn_parity` 默认 RG=8 16/16 逐比特全过！）；将 `commit_slot_prefixes` 拆为 `_async` + `_wait` 隐藏在 DFlash2 草稿背后异步重叠 | `C=4` `commit` 耗时 **`2.61 → 0.07 ms (-97.3%)`**；同步补齐多波次防溢流式 QSA（`max_pages_per_q = 514`），57.3K 超长文多槽投机 0 溢出 |
+| **S13.2** | **消除多槽投机图重捕抖动、延迟提交与窗口溢出** (`generate.cpp`, `dflash2.{hpp,cpp}`) | 默认开启 `STRATA_BATCH_DF2_WIN_CAP=8`（严守 `<=8` 行单遍快核，`C=2: 2×3=6`, `C=3: 3+3+2=8`, `C=4: 4×2=8`，省回 `+48 MiB` VRAM）、`STRATA_BATCH_DF2_FIXED=1`（固定每槽草稿预算消除 `df2_conf` 动态变形导致的图重捕风暴与 defer 停顿）、`STRATA_BATCH_DF2_MAX_NACT=4`（`C>=5` 无缝自动降级 `SELF_COMMIT=1`，起落尾部自动切回融合投机）及 `nact <= win_cap` 升序规范槽序（消除轮转重复图）；按需立即 `fflush(stdout)` 提前流式输出 | `deferred/catch-up` **`67 → 0`**；稳态 HIP Graph **`25+ → 1`**；per-slot DFlash2 缓存升级 `exec_[kDrafts+1][kRows+1]` 防错长图复用 |
+| **S13.3** | **融合瘦块多槽 DFlash2 单图草稿 (`draft_slots_batch` + `SLIM=1` + `df2_attention_slots`)** (`dflash2.{hpp,cu}`, `dflash2.{hpp,cpp}`, `generate.cpp`) | 剖析确认 `gemm4_lds_kernel` 在 `B=8` 即已达 3.8× VALU 算力受限（扩宽至 `B=32` 呈线性暴涨 4×）；引入 **`STRATA_DF2_BATCH_SLIM=1`**（默认 ON），按槽仅送 `B_s = 1 + nd_s` 瘦块（`C=4` `B_tot=8`, `C=2` `B_tot=6`，936 窗实测接受率 `70.4% vs 70.6%` 几乎零损！）并新增 3D 合批注意力核 `df2_attention_slots`（`attn_part_slots_gfx906` `127 VGPR` + `attn_merge_slots` `9 VGPR`, 跳过 `row >= n_blk` 无用计算, `0 spill`）+ 懒分配 `5.5 MiB` `BatchBuf`，将全槽 Phase 1 上下文更新 + Phase 2 5 层瘦块 + 单次 248K `Q6_K` 词表头 + `topk`/`select` 融为 **1 次 `hipGraphLaunch`** | `C=4` `emit` 耗时 **`7.28 → 3.58 ms (-50.8%)`**，`C=2` `emit` **`4.06 → 2.84 ms`**，总单窗 **`49.60 → 42.06 ms (-7.54 ms)`** |
+| **S13.4** | **预设档位全面晋级 Stage 13** (`deploy/mi50/strata-714-upstream.sh`) | `agent-fp16`、`agent-compact`、`swarm`（及无预设直接传 `PARALLEL=2..8`）默认开启 `BATCH_DF2=1, BATCH_DF2_MAXX=2, BATCH_DF2_MAX_NACT=4`；`swarm12`/`swarm16` 维持 `BATCH_DF2=0` 零额外显存蜂群模式；`solo` 保持满血单槽零损默认 | `C=2` 暴涨 **`+33.3%～+38.7%`** 彻底消灭倒挂；`C=4` 冲上 **`152.78 tok/s (+22.6%)`**；`C=8` 借助起落尾段融合投机跃升 **`177.37 tok/s (+14.6%)`**！ |
+
+#### Stage 12 (`BATCH_DF2=0`) vs Stage 13 (`BATCH_DF2=1 FUSED+SLIM`) 同机受控对比账单（`DECODE_TIMING=0`, 200 tok/路, `192.168.98.111`）
+
+| 档位 (`--preset`) | 配置 (`KV / res / GDN_FP16 / 槽`) | `C=1` (`agg_dec~`) | `C=2` (`agg_dec~` / 单路) | `C=4` (`agg_dec~` / `e2e` / 单路) | `C=8` (`agg_dec~` / `e2e` / 稳态) | `C=12 / C=16` (`agg_dec~` / 稳态) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **`solo` (默认)** | `P=1, fp16, 32K, FP32` (`13,119` 槽) | `88.23 →` **`94.78`** *(+7.4%, `e2e 92.08`)* | — | — | — | — |
+| **`agent-fp16`** | `P=4, fp16, 8K, FP32` (`11,612` 槽) | `87.48 →` **`93.36`** *(+6.7%)* | `83.19 →` **`115.39`** *(**+38.7%**, 单路 `59.9`)* | `122.87 →` **`145.53`** *(**+18.4%**, `138.5`, 单路 `37.2`)* | — | — |
+| **`agent-compact`** | `P=4, k8t4, 8K, FP16` (`12,053` 槽) | `89.81 →` **`92.79`** *(+3.3%)* | `84.58 →` **`112.77`** *(**+33.3%**, 单路 `56.9`)* | `124.60 →` **`152.78`** *(**+22.6%**, `146.6`, 单路 `39.0`, 稳态 `153.7`)* | — | — |
+| **`swarm` (`P=8`)** | `P=8, k8t4, 4K, FP16` (`10,802` 槽, `MAX_NACT=4`) | `88.35 →` **`89.45`** *(+1.2%)* | `84.10 →` **`112.63`** *(**+33.9%**, 单路 `57.8`)* | `122.38 →` **`142.25`** *(**+16.2%**, 单路 `37.0`)* | `154.79 →` **`177.37`** *(**+14.6%**, `162.9`, 稳态 `180.6`, `43.2 ms`)* | — |
+| **`swarm12 / 16`** | `P=12/16, k8t4, 4K, 128K, DF2=0` (`11,591/10,919`) | `90.11 / 94.46` | — | `111.57 / 121.09` | `147.11 / 158.01` | **`166.92 / 185.7`** · **`182.68 / 201.5`** *(峰 `216.8`)* |
+
+> **400-tok 长生成复测 (`ab_s13.py`, `agent-compact`)**：`C=2` 从 `87.71 →` **`111.04 tok/s (+26.6%, 单路 58.53)`**，`C=4` 从 `128.93 →` **`139.92 tok/s (+8.5%, 稳态 153.6 rows/s, 单路 37.79)`**——彻底终结多并发低负载倒挂，`C=1 → C=2 → C=4 → C=8 → C=16` 全程单调攀升！
+
 
 ---
 
@@ -309,6 +332,7 @@ xychart-beta
 
 | 验证项 | 结果 | 实测指标 |
 | :--- | :---: | :--- |
+| **Stage 13 全套 Parity + 13/13 异构强隔离/并发采样门禁 (`swarm`, `BATCH_DF2=1 FUSED+SLIM`)** | **PASS** | `stage12_multislot_parity`（含新增 `gdn_commit_layers_groups` + `indexer_commit_groups`）三模式（`FP32`/`FP16` 半容/`BIT_EXACT=1`）全 PASS；修复 LDS 双缓冲竞态后 `gdn_parity`（`BIT_EXACT=1` + 默认 `RG=8` `gdn_commit_layers` 16/16 逐比特）、`batch_rows_parity`、`kv_stream_parity` 全 PASS；全部新增/修改核 **HSACO `0 spill`**；`gate_s13.py` **13/13 全 PASS（0 串台/0 日志错误/0 溢出）**：4 路 `FUSED+SLIM`（57.3K 流式 NIAH `COBALT-94827` + 精确乘法 + Python + 16.7K 共享前缀）+ 8 路混跑（2× 57.3K 流式 NIAH `COBALT-94827`/`AMBER-31759` + 2× 精确乘法 + 2× 可执行 Python + 2× 16.7K 共享前缀，覆盖 `C=8` 自提交→尾段切回融合投机）+ 4 路并发采样（`temp=0.6, top_p=0.95`）；6 组 RAS ECC 全 **`ue: 0, ce: 0, de: 0`** |
 | **Stage 12 全套 12/12 `T=16` Parity + 新增多槽单测 (`stage12_multislot_parity`)** | **PASS** | `stage12_multislot_parity` 68/68 项在 `FP32+DOT2=2`、`FP16半容GDN+canary护栏`、`STRATA_BIT_EXACT=1`（全 68 项 100% 逐比特）三模式全 PASS；全部新增/修改 `gfx906` 内核 **HSACO `0 spill`**；既有 `window_limits_test` (16行), `conversation_heap_test`, `conv_cache_test`, `kv_steps` (169/169), `kv_stream`, `kv_q4` (8/8), `kv_hybrid` (6/6), `qsa`, `verify_batch`, `gdn` (`BIT_EXACT`), `batch_rows` (`BIT_EXACT`) **12/12 零失败**；`server.py` 16 线程 10K 前缀 `EXACT_REPLY_CACHE` 压测 **0 碰撞/0 串台** |
 | **Stage 12 4 路 & 8 路异构跨槽强隔离压测 (`swarm`, `P=8, k8t4, res=4K, GDN_FP16=1`)** | **PASS** | **4 路全过 (4/4)** + **8 路全过 (8/8)**：同时混跑 **2× 40.3K 跨流式 NIAH** (`AMBER-QUARTZ-7731` & `SILVER-HERON-5209`) + **2× 精确多位数乘法** (`9740801856` & `3688015653`) + **2× 可执行 Python 算法题** (`longest_pal` & `two_sum`, `exec()` 实测全过) + **2× 12.4K 共享前缀多轮续写** (`HELIOS-42` `12,398/12,427` 精确命中 `222 ms` & `ACK VORTEX-88` 跨槽克隆 `27.3 ms`)，**100% 精确无串台**；`BIT_EXACT=1` 单槽算术精确 PASS；6 组 RAS ECC 计数全部 **`ue: 0, ce: 0, de: 0`** |
 | **Stage 11 全套 18/18 Parity & 硬件微基准套件** | **PASS** | `mmvf_rows` (`STRATA_MMVF_ROWS=1`, 432 cases / 3.35M values), `gr_multi`, `verify_batch`, `native_multi`, `b6_mmvq_bench --soa 40` (`Q6_K/Q5_K` SoA), `dflash2_q4` (40/40), `gdn` (`BIT_EXACT=1`), `iq_avx2`, `gr_upmix_parity` (34/34, FP64 精度 `1.13e-7`), `kv_hybrid` (6/6, `k8t4` decode+prompt), `qsa_prompt_attn` (`DOT2=0`, 0 failures), `kv_steps`, `kv_stream`, `native_i8`, `qsa_topk` (`--selftest`, 18/18), `q2_bitplane` (`STRATA_Q2_BITPLANE=1`), `rope`, `elementwise` **全套 18/18 零失败** |
@@ -350,8 +374,15 @@ xychart-beta
   # 查看状态（GPU 频率、CPU 调频、2MB 静态大页、HBM2 ECC 与服务健康）
   ~/mi50-rocm/Strata/deploy/mi50/strata-714-upstream.sh status
 
-  # 启动 Stage 11 第一轨零损 FP16-KV + 满速预填充默认版（0.0.0.0:8081, KV=fp16, PREFILL_CPU_SHARE=auto, HEAD_SOA=1, GDN_RG8=1, HC_UPMIX=1, HC_DOWN_FUSE=1, GR_GFX906_BF16=3, LFUSE=1, FUSE_HEAD_GR=1, TOPK_SPLIT=1, IDLE_ADAPT_DRAIN=1, EXACT_REPLY_CACHE=1, 2MB hugetlb, T=0.6 精准编程）
+  # 启动单人满血零损默认版 (solo: P=1, 0.0.0.0:8081, KV=fp16, res=32K, 13,119 槽)
   ~/mi50-rocm/Strata/deploy/mi50/strata-714-upstream.sh -H 0.0.0.0 -d
+
+  # Stage 13 并发预设一键切换（agent-fp16/agent-compact/swarm 默认启用 Stage 13 融合瘦块多槽投机 BATCH_DF2=1）：
+  ~/mi50-rocm/Strata/deploy/mi50/strata-714-upstream.sh --preset agent-fp16 -H 0.0.0.0 -d     # 4路纯零损 FP16 (C=2 115.4 / C=4 145.5 t/s)
+  ~/mi50-rocm/Strata/deploy/mi50/strata-714-upstream.sh --preset agent-compact -H 0.0.0.0 -d  # 4路紧凑高槽甜点 (C=2 112.8 / C=4 152.8 t/s)
+  ~/mi50-rocm/Strata/deploy/mi50/strata-714-upstream.sh --preset swarm -H 0.0.0.0 -d          # 8路蜂群 (C<=4 融合投机 / C>=5 自提交, C=8 177.4 t/s)
+  ~/mi50-rocm/Strata/deploy/mi50/strata-714-upstream.sh --preset swarm12 -H 0.0.0.0 -d        # 12路蜂群 (128K, DF2=0, C=12 166.9/稳态 185.7 t/s)
+  ~/mi50-rocm/Strata/deploy/mi50/strata-714-upstream.sh --preset swarm16 -H 0.0.0.0 -d        # 16路极限蜂群 (128K, DF2=0, C=16 182.7/稳态 201.5 峰 216.8 t/s)
 
   # 显式 opt-in 加速项（按场景组合，均独立可开关）：
   # 1) 128K-256K 省内存极限档（Stage 11.7 原生 gfx906 核: KV RAM 6.0->2.32 GiB, +247 专家槽, 预填充仅 -2.4%, 43.7K/114.5K NIAH PASS）：

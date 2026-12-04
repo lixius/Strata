@@ -85,6 +85,18 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
 bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
                        const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
                        int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream);
+/// Stage 13: commit all `n_layers` GDN layers across up to `kWindowMaxT` distinct batch slots in 2 launches
+/// (conv history + RG=8/FP16 recurrence), replacing up to 36 x 2 x S per-layer per-slot launches in batch commit graphs.
+struct GdnCommitGroups {
+    float* state0[kWindowMaxT] = {};       ///< slot's layer-0 GDN state pointer (subsequent layers at + l * state_stride)
+    const int32_t* keep[kWindowMaxT] = {}; ///< device int32_t* n_keep for this slot
+    int first[kWindowMaxT] = {};           ///< slot's first row index within the window buffers
+    int n = 0;
+};
+bool gdn_commit_layers_groups(const GdnCommitGroups& grp, int64_t state_stride, int64_t conv_off,
+                              const float* qkv, int64_t qkv_stride, const float* h, int64_t h_stride,
+                              const float* gate, const float* beta, int64_t gb_stride,
+                              int conv_channels, int h_k, int h_v, int n_layers, void* stream);
 /// Track-2 opt-in (STRATA_GDN_STATE_FP16=1, default OFF): per-(head, col) dynamically scaled FP16 GDN state.
 /// Stage 12: SessionState natively allocates half-size state (S*h_v*S/2 + h_v*S floats = 1.523 MiB/layer vs 3.00 MiB),
 /// reclaiming ~53 MiB/slot VRAM and halving decode HBM2 state traffic.

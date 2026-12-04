@@ -46,7 +46,27 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
 /// s + i - j < window (j in [max(0, s - window + 1), s - 1], slot j % ring_slots) and every block key.  `s` is read from *anchor_pos
 /// on the device.  Partials in `part` ([kDf2MaxChunks][8][32][130] floats) are combined and the 8 output rows (4096 wide) written planar-quantized to xq / xd.
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
-                   int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr);
+                   int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr,
+                   int n_blk = kDf2Rows);
+
+/// Stage 13: Multi-slot batched DFlash2 attention (1 part + 1 merge launch per layer across up to 4 slots,
+/// skipping unused query rows >= n_blk[s] in QK^T and PV for SLIM blocks).
+struct Df2AttnSlots {
+    const float* q[4] = {};
+    const float* kring[4] = {};
+    const float* vring[4] = {};
+    const float* kblk[4] = {};
+    const float* vblk[4] = {};
+    const int32_t* anchor_pos[4] = {};
+    const int64_t* tag[4] = {};
+    const int32_t* epoch[4] = {};
+    float* part[4] = {};
+    void* xq[4] = {};
+    float* xd[4] = {};
+    int n_blk[4] = {};
+    int n = 0;
+};
+void df2_attention_slots(const Df2AttnSlots& slots, int ring_slots, int window, void* stream);
 
 /// The Q8 GEMM the drafter's matrices run on.  A weight matrix is TILED (see the layout note in dflash2.cu; df2_q8_tile makes it from GGUF Q8_0 blocks):
 /// the int8 plane at `w` (n_out * n_in bytes) then the fp16 scale plane.  Activations are planar (df2_quant_rows and the fused quantizers below):

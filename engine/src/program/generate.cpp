@@ -7970,14 +7970,24 @@ int main(int argc, char** argv) {
     // STRATA_PIPED_MTP, a group's rows: its slots, each its token and its proposals ((slots) * (1 + proposals), one slot
     // per group = at most --spec rows).  A function, not a number: --batch (the slots that fit) and the groups are final
     // only after this point, at the verifiers' init, and the plain value must stay what it was there.
+    const int df2_win_cap_cfg = [&]() -> int {
+        if (const char* e = std::getenv("STRATA_BATCH_DF2_WIN_CAP"); e != nullptr && e[0] != '\0') {
+            const int v = std::atoi(e);
+            if (v >= 2 && v <= (int) strata::kernels::kVerifyMaxT) return v;
+        }
+        // On MI50 (gfx906), <= 8 rows keeps single-pass MMVQ/MoE/QSA and reclaims ~80 MiB VRAM (+42 expert slots).
+        return (int) strata::kernels::kVerifyNarrowT;
+    }();
     auto batch_max_t = [&]() -> int {
         // (--batch-mtp and STRATA_PIPED_MTP draft with the draft layer's kernels, built for the narrow window: their windows
-        // stay at most kVerifyNarrowT rows; only the plain batch windows are wide)
-        if (batch_mtp && !piped_mtp) return (int) strata::kernels::kVerifyNarrowT;
+        // stay at most kVerifyNarrowT rows; plain batch windows - and single-GPU STRATA_BATCH_DF2 when WIN_CAP > 8 - are wide)
+        const bool df2_single_wide = batch_df2_wanted && stages.empty() && o.batch >= 2 && df2_win_cap_cfg > (int) strata::kernels::kVerifyNarrowT;
+        if (batch_mtp && !piped_mtp && !df2_single_wide) return (int) strata::kernels::kVerifyNarrowT;
         const int plain = std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT));
+        const int df2_wide = df2_single_wide ? df2_win_cap_cfg : 0;
         const int group_rows = (piped_mtp && o.batch_groups > 1 && o.batch > 0)
             ? std::min<int>(strata::kernels::kVerifyNarrowT, pm_group_rows()) : 0;
-        return std::max(plain, group_rows);
+        return std::max(std::max(plain, df2_wide), group_rows);
     };
     // The most slots, up to n, whose windows hold at most kVerifyMaxT rows each: n itself up to that, more only as
     // pipelined groups on a layer split - the groups as resolved below (a number given, auto, or the default's one
@@ -13260,7 +13270,7 @@ int main(int argc, char** argv) {
         // prompt-lookup window longer than that (--lookup-max-t) the other)
         const size_t kHistSlots = (size_t) kPenaltyWindowCap *
             (size_t) (o.lookup_max_t > (int) strata::kernels::kVerifyNarrowT ? strata::kernels::kVerifyLongT
-                      : o.batch > strata::kernels::kVerifyNarrowT ? strata::kernels::kVerifyMaxT : strata::kernels::kVerifyNarrowT);
+                      : batch_max_t() > strata::kernels::kVerifyNarrowT ? strata::kernels::kVerifyMaxT : strata::kernels::kVerifyNarrowT);
         int32_t* d_hist = nullptr;
         std::vector<int32_t> hist_stage(kHistSlots, -1);
         const int hist_dev = last_st ? last_st->dev : -1;   // with the head: the last stage's device
@@ -16893,10 +16903,40 @@ int main(int argc, char** argv) {
         };
         std::vector<BSlot> bs((size_t) std::max(o.batch, 0));
         // STRATA_BATCH_DF2_DEFER=0: every round drafts for every slot, spare rows or not (the first measurement's behaviour, for the A/B)
-        // STRATA_BATCH_DF2_CONF=P (default: --draft-conf, else 0.35; 0 off): a slot's draft rows stop where the product of the selector's probabilities falls below P;
-        // STRATA_BATCH_DF2_MAXX=N: at most N draft rows a slot and window (default kDrafts)
-        const double df2_conf = [&] { const char* e = std::getenv("STRATA_BATCH_DF2_CONF"); return e != nullptr && e[0] != '\0' ? std::atof(e) : (o.draft_conf > 0.0 ? o.draft_conf : 0.35); }();
-        const int df2_cap = [] { const char* e = std::getenv("STRATA_BATCH_DF2_MAXX"); return e != nullptr && e[0] != '\0' ? std::max(0, std::atoi(e)) : 99; }();
+        // STRATA_BATCH_DF2_FIXED=1 (default on gfx906): keep a fixed per-slot draft count per active slot set (disables per-window confidence truncation & tail shrinking so 1 HIP graph serves steady-state)
+        // STRATA_BATCH_DF2_CONF=P (default: 0 when FIXED=1, else --draft-conf / 0.35): stop a slot's draft rows where cumulative selector probability falls below P
+        // STRATA_BATCH_DF2_MAXX=N / STRATA_BATCH_DF2_MAX_DRAFT=N: at most N draft rows per slot and window (default kDrafts)
+        // STRATA_BATCH_DF2_MAX_NACT=N: disable batch drafting when more than N slots are active (default 8; 9..16 run self-commit 1-row/slot)
+        const bool batch_df2_fixed = [] {
+            if (const char* e = std::getenv("STRATA_BATCH_DF2_FIXED"); e != nullptr && e[0] != '\0')
+                return e[0] != '0';
+            if (const char* c = std::getenv("STRATA_BATCH_DF2_CONF"); c != nullptr && c[0] != '\0')
+                return std::atof(c) <= 0.0;
+#if defined(STRATA_HIP_GFX906)
+            return true;
+#else
+            return false;
+#endif
+        }();
+        const double df2_conf = [&] {
+            if (batch_df2_fixed) return 0.0;
+            const char* e = std::getenv("STRATA_BATCH_DF2_CONF");
+            return e != nullptr && e[0] != '\0' ? std::atof(e) : (o.draft_conf > 0.0 ? o.draft_conf : 0.35);
+        }();
+        const int df2_cap = [] {
+            const char* e = std::getenv("STRATA_BATCH_DF2_MAXX");
+            if (e == nullptr || e[0] == '\0') e = std::getenv("STRATA_BATCH_DF2_MAX_DRAFT");
+            return e != nullptr && e[0] != '\0' ? std::max(0, std::atoi(e)) : 99;
+        }();
+        const int df2_max_nact = [&] {
+            const char* e = std::getenv("STRATA_BATCH_DF2_MAX_NACT");
+            if (e != nullptr && e[0] != '\0') return std::max(0, std::atoi(e));
+            return df2_win_cap_cfg <= (int) strata::kernels::kVerifyNarrowT ? 4 : 8;
+        }();
+        const bool batch_df2_fused = [] {
+            const char* e = std::getenv("STRATA_BATCH_DF2_FUSED");
+            return !(e != nullptr && e[0] == '0');
+        }();
         const bool batch_df2_defer = [] { const char* e = std::getenv("STRATA_BATCH_DF2_DEFER"); return !(e != nullptr && e[0] == '0'); }();
         // timing of the batch windows since the slots were last all idle (one stderr line then)
         double bt_run = 0, bt_commit = 0, bt_emit = 0;
@@ -17210,30 +17250,41 @@ int main(int argc, char** argv) {
             static size_t next_slot = 0;
             // Each MTP slot uses two rows; rotate slots when more than four are active.
             int A = 0;
-            // (--batch-mtp: two rows a slot, at most kVerifyNarrowT; the plain windows hold up to kVerifyMaxT)
-            const int win_cap = batch_mtp ? (int) strata::kernels::kVerifyNarrowT : (int) strata::kernels::kVerifyMaxT;
+            // (--batch-mtp: two rows a slot, at most kVerifyNarrowT; single-GPU STRATA_BATCH_DF2 uses df2_win_cap_cfg; plain windows hold up to kVerifyMaxT)
+            const int win_cap = (batch_df2 && stages.empty()) ? df2_win_cap_cfg
+                              : batch_mtp ? (int) strata::kernels::kVerifyNarrowT
+                              : (int) strata::kernels::kVerifyMaxT;
             int nrow[strata::kernels::kVerifyMaxT] = {};   // the rows slot a (the a-th active) holds: its token and its drafts
+            auto df2_base_want = [&](int nact_cur, int rank) -> int {
+                if (nact_cur <= 0 || nact_cur > df2_max_nact || nact_cur >= win_cap) return 0;
+                const int spare = win_cap - nact_cur;
+                int want = spare / nact_cur + (rank < spare % nact_cur ? 1 : 0);
+                want = std::min(want, (int) strata::core::Dflash2Drafter::kDrafts);
+                want = std::min(want, df2_cap);
+                return want;
+            };
             // DFlash2 slots: the rows beyond one a slot are SPARE; they carry the slots' drafts, shared evenly in slot order (so the layout of a window
-            // depends on which slots are active, not on the drafts: the captured batch graphs are reused).  More slots than rows: no drafts, the slots
-            // take turns as in the plain windows.  A draft row a slot has no room for (its last tokens, the context's end) is not asked for.
+            // depends on which slots are active, not on the drafts: the captured batch graphs are reused).  More slots than rows (or > df2_max_nact): no drafts,
+            // falling back to 1-row/slot self-commit.  A draft row a slot has no room for (the context's end, or its last tokens when !FIXED) is not asked for.
             int df2_extra[64] = {};
             if (batch_df2) {
                 int act_ids[64] = {}, nact = 0;
                 for (size_t b = 0; b < bs.size() && nact < (int) (sizeof act_ids / sizeof act_ids[0]); ++b)
                     if (bs[b].active) act_ids[nact++] = (int) b;
-                const int spare = std::max(0, win_cap - nact);
                 for (int k = 0; k < nact && nact > 0; ++k) {
                     const BSlot& q = bs[(size_t) act_ids[k]];
-                    int want = spare / nact + (k < spare % nact ? 1 : 0);
-                    want = std::min(want, (int) strata::core::Dflash2Drafter::kDrafts);
-                    want = std::min<int>(want, (int) std::max<int64_t>(0, strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1));
+                    int want = df2_base_want(nact, k);
+                    if (!batch_df2_fixed)
+                        want = std::min<int>(want, (int) std::max<int64_t>(0, strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1));
                     want = std::min<int>(want, (int) std::max<int64_t>(0, (int64_t) o.max_context - q.p - 2));
-                    want = std::min(want, df2_cap);
-                    if (q.draft_ready && df2_conf > 0.0) {   // a draft row is worth its cost where the chain so far is likely: the product of the selector's probabilities
-                        double chain = 1.0;
-                        int keep_n = 0;
-                        while (keep_n < want && (chain *= (double) q.dprob[(size_t) keep_n]) >= df2_conf) ++keep_n;
-                        want = keep_n;
+                    if (q.draft_ready) {
+                        want = std::min(want, std::max(0, q.n_drafts));
+                        if (df2_conf > 0.0) {   // a draft row is worth its cost where the chain so far is likely: the product of the selector's probabilities
+                            double chain = 1.0;
+                            int keep_n = 0;
+                            while (keep_n < want && (chain *= (double) q.dprob[(size_t) keep_n]) >= df2_conf) ++keep_n;
+                            want = keep_n;
+                        }
                     }
                     if (act_ids[k] < (int) (sizeof df2_extra / sizeof df2_extra[0])) df2_extra[act_ids[k]] = want;
                 }
@@ -17260,12 +17311,18 @@ int main(int argc, char** argv) {
                     }
                     d.clear_deferred();
                     for (int j = 0; j < strata::core::Dflash2Drafter::kDrafts && j < (int) q.draft.size(); ++j) { q.draft[(size_t) j] = dd[j]; q.dprob[(size_t) j] = pp[j]; }
+                    q.n_drafts = strata::core::Dflash2Drafter::kDrafts;
                     q.draft_ready = true;
                 }
 #endif
             }
+            int nact_total = 0;
+            for (size_t b = 0; b < bs.size(); ++b) if (bs[b].active) ++nact_total;
+            // When all active slots fit in one window, keep canonical ascending slot order so 1 cached HIP graph serves steady-state.
+            const bool canonical_order = batch_df2 && nact_total <= win_cap;
+            const size_t start_slot = canonical_order ? 0 : next_slot;
             for (size_t offset = 0; offset < bs.size(); ++offset) {
-                const int b = (int) ((next_slot + offset) % bs.size());
+                const int b = (int) ((start_slot + offset) % bs.size());
                 if (!bs[(size_t) b].active) continue;
                 const int extra = batch_df2 ? (b < (int) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0) : batch_mtp ? 1 : 0;
                 if (S + 1 + extra > win_cap) break;
@@ -17288,7 +17345,7 @@ int main(int argc, char** argv) {
                     ++S;
                 }
             }
-            if (batch_mtp && A > 0) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
+            if (batch_mtp && A > 0 && !canonical_order) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
             if (S == 0) return true;
             const bool was_busy = strata::core::progress().busy.load();
             strata::core::progress().busy.store(true);
@@ -17363,9 +17420,17 @@ int main(int argc, char** argv) {
                     ++kp;
                 keep[b] = kp;
             }
-            if (!(batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err))) {
-                std::printf("ERR %s\n", err.c_str());
-                return false;
+            const bool async_commit = batch_df2 && stages.empty();
+            if (async_commit) {
+                if (!ver.commit_slot_prefixes_async(keep.data(), err)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    return false;
+                }
+            } else {
+                if (!(batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err))) {
+                    std::printf("ERR %s\n", err.c_str());
+                    return false;
+                }
             }
             const Clock::time_point w2 = Clock::now();
             auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
@@ -17380,7 +17445,8 @@ int main(int argc, char** argv) {
                     bs[(size_t) active[a]].drafts_acc += keep[active[a]] - 1;
                 }
             }
-            std::vector<int> df2_launched;   // batch DFlash2: slots whose draft graph is queued
+            struct Df2Launch { int b = -1; int nd = 7; };
+            std::vector<Df2Launch> df2_launched;   // batch DFlash2: slots whose draft graph is queued
             // STRATA_BATCH_MTP_FUSED=1 (opt-in, default off): batch all active slots' MTP drafting into one
             // multi-slot forward pass on solo `mtp` (1x MTP + draft-head weight read instead of A separate passes).
             static const bool batch_mtp_fused = [] {
@@ -17432,40 +17498,6 @@ int main(int argc, char** argv) {
                     sl.x = y;
                     sl.p += 1;
                 }
-#if defined(STRATA_HAVE_DFLASH2)
-                if (batch_df2 && sl.active) {
-                    // The slot's committed rows' taps (every stage's share, landed on the drafter's card) are its drafter's next context; its drafts follow
-                    // from the last committed token.  The window's host sync is behind us, so the taps are final.
-                    strata::core::Dflash2Drafter& d = *slot_df2[(size_t) b];
-                    const int kp = keep[b];
-                    int32_t dd[strata::core::Dflash2Drafter::kDrafts];
-                    float pp[strata::core::Dflash2Drafter::kDrafts];
-                    d.note_rows(tok + first[t], kp, pos[first[t]]);
-                    if (nrow[t] > 1 || !batch_df2_defer) {
-                        // this window carried drafts for the slot: its drafter takes the committed rows' taps and drafts again
-                        if (d.has_deferred() && !d.catch_up(pos[first[t]], err)) {
-                            std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
-                            return false;
-                        }
-                        d.clear_deferred();
-                        if (!ver.gather_taps(d.landing(), d.device(), first[t], kp, 0, d.stream(), err) ||
-                            !d.draft_launch(d.landing(), kp, pos[first[t]], outb[first[t] + kp - 1], err)) {
-                            std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
-                            return false;
-                        }
-                        df2_launched.push_back(b);   // finished after the loop: the slots' graphs run at the same time
-                        (void) dd; (void) pp;
-                    } else {
-                        // no spare row for the slot: no draft, no drafter work; the rows' taps wait on the host until spare rows return
-                        float* dst = d.defer_rows(pos[first[t]], kp, err);
-                        if (dst == nullptr || !ver.gather_taps_host(dst, first[t], kp, err)) {
-                            std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
-                            return false;
-                        }
-                        sl.draft_ready = false;
-                    }
-                }
-#endif
                 if (batch_mtp && !batch_df2 && sl.active) {
                     if (try_fused_mtp) {
                         pending_mtp.push_back({b, first[t], keep[b]});
@@ -17489,16 +17521,113 @@ int main(int argc, char** argv) {
                 }
             }
 #if defined(STRATA_HAVE_DFLASH2)
-            for (const int b : df2_launched) {
-                int32_t dd[strata::core::Dflash2Drafter::kDrafts];
-                float pp[strata::core::Dflash2Drafter::kDrafts];
-                BSlot& sl = bs[(size_t) b];
-                if (!slot_df2[(size_t) b]->draft_finish(dd, pp, err)) {
-                    std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
-                    return false;
+            if (batch_df2) {
+                // Flush BT/BDONE tokens immediately so clients receive them before DFlash2 drafting finishes.
+                std::fflush(stdout);
+                int nact_rem = 0;
+                int rank_of[64];
+                for (int k = 0; k < 64; ++k) rank_of[k] = -1;
+                for (size_t b = 0; b < bs.size() && b < 64; ++b)
+                    if (bs[b].active) rank_of[b] = nact_rem++;
+                auto drain_async_commit = [&]() {
+                    if (async_commit) { std::string e_ign; (void) ver.commit_slot_prefixes_wait(e_ign); }
+                };
+                struct Df2Cand { int t = 0; int b = -1; int kp = 1; int nd = 1; };
+                std::vector<Df2Cand> df2_cands;
+                df2_cands.reserve((size_t) A);
+                for (int t = 0; t < A; ++t) {
+                    const int b = active[t];
+                    BSlot& sl = bs[(size_t) b];
+                    if (!sl.active) continue;
+                    // The slot's committed rows' taps (every stage's share, landed on the drafter's card) are its drafter's next context; its drafts follow
+                    // from the last committed token.  The window's host sync is behind us, so the taps are final (and untouched by async_commit).
+                    strata::core::Dflash2Drafter& d = *slot_df2[(size_t) b];
+                    const int kp = keep[b];
+                    d.note_rows(tok + first[t], kp, pos[first[t]]);
+                    const int nd_want = (b >= 0 && b < 64 && rank_of[b] >= 0) ? df2_base_want(nact_rem, rank_of[b]) : 0;
+                    if (nd_want > 0 || !batch_df2_defer) {
+                        const int nd_run = nd_want > 0 ? nd_want : (int) strata::core::Dflash2Drafter::kDrafts;
+                        if (d.has_deferred() && !d.catch_up(pos[first[t]], err)) {
+                            drain_async_commit();
+                            std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
+                            return false;
+                        }
+                        d.clear_deferred();
+                        df2_cands.push_back({t, b, kp, nd_run});
+                    } else {
+                        // no spare row for the slot: no draft, no drafter work; the rows' taps wait on the host until spare rows return
+                        float* dst = d.defer_rows(pos[first[t]], kp, err);
+                        if (dst == nullptr || !ver.gather_taps_host(dst, first[t], kp, err)) {
+                            drain_async_commit();
+                            std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
+                            return false;
+                        }
+                        sl.draft_ready = false;
+                        sl.n_drafts = 0;
+                    }
                 }
-                for (int j = 0; j < strata::core::Dflash2Drafter::kDrafts && j < (int) sl.draft.size(); ++j) { sl.draft[(size_t) j] = dd[j]; sl.dprob[(size_t) j] = pp[j]; }
-                sl.draft_ready = true;
+                bool used_fused_df2 = false;
+                if (batch_df2_fused && stages.empty() && ver.tap_dev() != nullptr && df2_cands.size() >= 2) {
+                    const size_t tap_stride = (size_t) df2.n_taps() * (size_t) g.n_embd;
+                    std::vector<strata::core::Dflash2Drafter::BatchSlotItem> bitems(df2_cands.size());
+                    std::vector<const float*> btaps(df2_cands.size());
+                    std::vector<std::array<int32_t, strata::core::Dflash2Drafter::kDrafts>> bdd(df2_cands.size());
+                    std::vector<std::array<float, strata::core::Dflash2Drafter::kDrafts>> bpp(df2_cands.size());
+                    for (size_t i = 0; i < df2_cands.size(); ++i) {
+                        const Df2Cand& c = df2_cands[i];
+                        bitems[i].slot = slot_df2[(size_t) c.b].get();
+                        bitems[i].n_new = c.kp;
+                        bitems[i].pos0 = pos[first[c.t]];
+                        bitems[i].anchor = outb[first[c.t] + c.kp - 1];
+                        bitems[i].ndraft = c.nd;
+                        bitems[i].out_drafts = bdd[i].data();
+                        bitems[i].out_probs = bpp[i].data();
+                        btaps[i] = ver.tap_dev() + (size_t) first[c.t] * tap_stride;
+                    }
+                    if (df2.can_draft_slots_batch(bitems.data(), (int) bitems.size())) {
+                        if (!df2.draft_slots_batch(bitems.data(), (int) bitems.size(), btaps.data(), err)) {
+                            drain_async_commit();
+                            std::printf("ERR batch DFlash2 fused: %s\n", err.c_str());
+                            return false;
+                        }
+                        for (size_t i = 0; i < df2_cands.size(); ++i) {
+                            BSlot& sl = bs[(size_t) df2_cands[i].b];
+                            for (int j = 0; j < strata::core::Dflash2Drafter::kDrafts && j < (int) sl.draft.size(); ++j) {
+                                sl.draft[(size_t) j] = bdd[i][(size_t) j];
+                                sl.dprob[(size_t) j] = bpp[i][(size_t) j];
+                            }
+                            sl.n_drafts = df2_cands[i].nd;
+                            sl.draft_ready = true;
+                        }
+                        used_fused_df2 = true;
+                    }
+                }
+                if (!used_fused_df2) {
+                    for (const Df2Cand& c : df2_cands) {
+                        strata::core::Dflash2Drafter& d = *slot_df2[(size_t) c.b];
+                        if (!ver.gather_taps(d.landing(), d.device(), first[c.t], c.kp, 0, d.stream(), err) ||
+                            !d.draft_launch(d.landing(), c.kp, pos[first[c.t]], outb[first[c.t] + c.kp - 1], err, c.nd)) {
+                            drain_async_commit();
+                            std::printf("ERR batch DFlash2 slot %d: %s\n", c.b, err.c_str());
+                            return false;
+                        }
+                        df2_launched.push_back({c.b, c.nd});   // finished after the loop: the slots' graphs run concurrently with async_commit
+                    }
+                    for (const Df2Launch& item : df2_launched) {
+                        const int b = item.b;
+                        int32_t dd[strata::core::Dflash2Drafter::kDrafts];
+                        float pp[strata::core::Dflash2Drafter::kDrafts];
+                        BSlot& sl = bs[(size_t) b];
+                        if (!slot_df2[(size_t) b]->draft_finish(dd, pp, err)) {
+                            drain_async_commit();
+                            std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
+                            return false;
+                        }
+                        for (int j = 0; j < strata::core::Dflash2Drafter::kDrafts && j < (int) sl.draft.size(); ++j) { sl.draft[(size_t) j] = dd[j]; sl.dprob[(size_t) j] = pp[j]; }
+                        sl.n_drafts = item.nd;
+                        sl.draft_ready = true;
+                    }
+                }
             }
 #endif
             if (try_fused_mtp) {
@@ -17542,10 +17671,18 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-            } else {
+            } else if (!batch_df2) {
                 std::fflush(stdout);
             }
-            bt_emit += msd(w2, Clock::now());
+            const Clock::time_point w3 = Clock::now();
+            bt_emit += msd(w2, w3);
+            if (async_commit) {
+                if (!ver.commit_slot_prefixes_wait(err)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    return false;
+                }
+                bt_commit += msd(w3, Clock::now());
+            }
             if (adapt_run.th.joinable()) {
                 const Clock::time_point wa = Clock::now();
                 adapt_run.th.join();
@@ -23784,6 +23921,7 @@ int main(int argc, char** argv) {
                             return 1;
                         }
                         for (int j = 0; j < strata::core::Dflash2Drafter::kDrafts && j < (int) sl.draft.size(); ++j) { sl.draft[(size_t) j] = dd[j]; sl.dprob[(size_t) j] = pp[j]; }
+                        sl.n_drafts = strata::core::Dflash2Drafter::kDrafts;
                         sl.draft_ready = true;
                     } else
 #endif

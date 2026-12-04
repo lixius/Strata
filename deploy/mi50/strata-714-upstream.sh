@@ -5,21 +5,21 @@
 #  用法:
 #    ./strata-714-upstream.sh                              # 前台启动（默认 solo: PARALLEL=1, iq3_s, 256K, FP16 KV流式32K）
 #    ./strata-714-upstream.sh -d                           # 后台启动并等待 /health 就绪
-#    ./strata-714-upstream.sh --preset agent-fp16 -d       # 4路纯零损 FP16 均衡档 (P=4, fp16, res=8K)
-#    ./strata-714-upstream.sh --preset agent-compact -d    # 4路高专家槽甜点档 (P=4, k8t4, res=8K, GDN_STATE_FP16=1)
-#    ./strata-714-upstream.sh --preset swarm -d            # 8路蜂群极限档 (P=8, k8t4, res=4K, GDN_STATE_FP16=1)
-#    ./strata-714-upstream.sh --preset swarm12 -d          # 12路蜂群档 (P=12, k8t4, res=4K, GDN_STATE_FP16=1)
-#    ./strata-714-upstream.sh --preset swarm16 -d          # 16路蜂群极限档 (P=16, k8t4, res=4K, GDN_STATE_FP16=1)
+#    ./strata-714-upstream.sh --preset agent-fp16 -d       # 4路纯零损 FP16 均衡档 (P=4, fp16, res=8K, Stage 13 多槽融合投机)
+#    ./strata-714-upstream.sh --preset agent-compact -d    # 4路高专家槽甜点档 (P=4, k8t4, res=8K, GDN_STATE_FP16=1, Stage 13 多槽融合投机)
+#    ./strata-714-upstream.sh --preset swarm -d            # 8路蜂群极限档 (P=8, k8t4, res=4K, GDN_STATE_FP16=1, C<=4融合投机/C>=5无缝自提交)
+#    ./strata-714-upstream.sh --preset swarm12 -d          # 12路蜂群档 (P=12, k8t4, res=4K, GDN_STATE_FP16=1, DF2=0自提交)
+#    ./strata-714-upstream.sh --preset swarm16 -d          # 16路蜂群极限档 (P=16, k8t4, res=4K, GDN_STATE_FP16=1, DF2=0自提交)
 #    ./strata-714-upstream.sh -H 0.0.0.0 -d                # 局域网监听（推荐设置 API_KEY）
 #    ./strata-714-upstream.sh stop | status | logs [engine] | build | perf-max | dpm-high
 #
-#  Stage 12 并发预设档位 (PRESET=... 或 --preset ... 或直接 PARALLEL=1..16):
-#    solo            : PARALLEL=1,  KV_TYPE=fp16, KV_RESIDENT=32768, GDN_STATE_FP16=0  (默认: 单人满血零损 DFlash2, ~13,119 专家槽)
-#    agent-fp16      : PARALLEL=4,  KV_TYPE=fp16, KV_RESIDENT=8192,  GDN_STATE_FP16=0  (日常4路纯零损 FP16 均衡档)
-#    agent-compact   : PARALLEL=4,  KV_TYPE=k8t4, KV_RESIDENT=8192,  GDN_STATE_FP16=1  (日常4路高专家槽甜点档, ~12,300+ 专家槽)
-#    swarm / swarm8  : PARALLEL=8,  KV_TYPE=k8t4, KV_RESIDENT=4096,  GDN_STATE_FP16=1  (8路蜂群高吞吐档, DF2=0 + SELF_COMMIT=1)
-#    swarm12         : PARALLEL=12, KV_TYPE=k8t4, KV_RESIDENT=4096,  GDN_STATE_FP16=1  (12路蜂群档, 原生16行宽窗口)
-#    swarm16         : PARALLEL=16, KV_TYPE=k8t4, KV_RESIDENT=4096,  GDN_STATE_FP16=1  (16路蜂群极限档, 原生16行宽窗口)
+#  Stage 13 并发预设档位 (PRESET=... 或 --preset ... 或直接 PARALLEL=1..16):
+#    solo            : PARALLEL=1,  KV_TYPE=fp16, KV_RESIDENT=32768, GDN_STATE_FP16=0  (默认: 单人满血零损 DFlash2, ~13,119 专家槽, C=1 ~94.8 tok/s)
+#    agent-fp16      : PARALLEL=4,  KV_TYPE=fp16, KV_RESIDENT=8192,  GDN_STATE_FP16=0, BATCH_DF2=1 (日常4路纯零损 FP16 投机均衡档, C=2 115.4 / C=4 145.5 tok/s)
+#    agent-compact   : PARALLEL=4,  KV_TYPE=k8t4, KV_RESIDENT=8192,  GDN_STATE_FP16=1, BATCH_DF2=1 (日常4路高专家槽投机甜点档, ~12,053 槽, C=2 112.8 / C=4 152.8 tok/s)
+#    swarm / swarm8  : PARALLEL=8,  KV_TYPE=k8t4, KV_RESIDENT=4096,  GDN_STATE_FP16=1, BATCH_DF2=1 (MAX_NACT=4: C<=4融合投机 / C>=5自动降级零commit自提交, C=8 177.4 tok/s)
+#    swarm12         : PARALLEL=12, KV_TYPE=k8t4, KV_RESIDENT=4096,  GDN_STATE_FP16=1, BATCH_DF2=0 (12路蜂群档, 原生16行宽窗口)
+#    swarm16         : PARALLEL=16, KV_TYPE=k8t4, KV_RESIDENT=4096,  GDN_STATE_FP16=1, BATCH_DF2=0 (16路蜂群极限档, 原生16行宽窗口)
 #
 #  常用环境变量覆盖:
 #    QUANT=iq3_s  CTX=262144  KV_TYPE=fp16|int8|k8t4|turbo4 (默认 fp16 零损 KV; k8t4/turbo4 为显式 opt-in 4-bit FWHT+Lloyd-Max KV)  KV_RESIDENT=32768  PORT=8081  HOST=127.0.0.1
@@ -65,6 +65,9 @@ PARALLEL_SET=0; [[ -n "${PARALLEL:-}" ]] && PARALLEL_SET=1
 KV_TYPE_SET=0; [[ -n "${KV_TYPE:-}" ]] && KV_TYPE_SET=1
 KV_RESIDENT_SET=0; [[ -n "${KV_RESIDENT:-}" ]] && KV_RESIDENT_SET=1
 GDN_STATE_FP16_SET=0; [[ -n "${GDN_STATE_FP16:-}" ]] && GDN_STATE_FP16_SET=1
+BATCH_DF2_SET=0; [[ -n "${BATCH_DF2:-}" ]] && BATCH_DF2_SET=1
+BATCH_DF2_MAXX_SET=0; [[ -n "${BATCH_DF2_MAXX:-}" ]] && BATCH_DF2_MAXX_SET=1
+BATCH_DF2_MAX_NACT_SET=0; [[ -n "${BATCH_DF2_MAX_NACT:-}" ]] && BATCH_DF2_MAX_NACT_SET=1
 
 case "$PRESET" in
   ""|solo|default)
@@ -75,18 +78,27 @@ case "$PRESET" in
     [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE=fp16
     [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=8192
     [[ "$GDN_STATE_FP16_SET" == "0" ]] && GDN_STATE_FP16=0
+    [[ "$BATCH_DF2_SET" == "0" ]] && BATCH_DF2=1
+    [[ "$BATCH_DF2_MAXX_SET" == "0" ]] && BATCH_DF2_MAXX=2
+    [[ "$BATCH_DF2_MAX_NACT_SET" == "0" ]] && BATCH_DF2_MAX_NACT=4
     ;;
   agent-compact|balanced-compact|agent)
     [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=4
     [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE=k8t4
     [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=8192
     [[ "$GDN_STATE_FP16_SET" == "0" ]] && GDN_STATE_FP16=1
+    [[ "$BATCH_DF2_SET" == "0" ]] && BATCH_DF2=1
+    [[ "$BATCH_DF2_MAXX_SET" == "0" ]] && BATCH_DF2_MAXX=2
+    [[ "$BATCH_DF2_MAX_NACT_SET" == "0" ]] && BATCH_DF2_MAX_NACT=4
     ;;
   swarm|swarm8)
     [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=8
     [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE=k8t4
     [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=4096
     [[ "$GDN_STATE_FP16_SET" == "0" ]] && GDN_STATE_FP16=1
+    [[ "$BATCH_DF2_SET" == "0" ]] && BATCH_DF2=1
+    [[ "$BATCH_DF2_MAXX_SET" == "0" ]] && BATCH_DF2_MAXX=2
+    [[ "$BATCH_DF2_MAX_NACT_SET" == "0" ]] && BATCH_DF2_MAX_NACT=4
     ;;
   swarm12)
     [[ "$CTX_SET" == "0" ]] && CTX=131072
@@ -94,6 +106,7 @@ case "$PRESET" in
     [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE=k8t4
     [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=4096
     [[ "$GDN_STATE_FP16_SET" == "0" ]] && GDN_STATE_FP16=1
+    [[ "$BATCH_DF2_SET" == "0" ]] && BATCH_DF2=0
     ;;
   swarm16)
     [[ "$CTX_SET" == "0" ]] && CTX=131072
@@ -101,6 +114,7 @@ case "$PRESET" in
     [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE=k8t4
     [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=4096
     [[ "$GDN_STATE_FP16_SET" == "0" ]] && GDN_STATE_FP16=1
+    [[ "$BATCH_DF2_SET" == "0" ]] && BATCH_DF2=0
     ;;
   *)
     echo "Unknown PRESET: $PRESET (valid: solo, agent-fp16, agent-compact, swarm, swarm12, swarm16)" >&2
@@ -113,17 +127,27 @@ if [[ "$PARALLEL" -ge 5 ]]; then
   [[ "$KV_TYPE_SET" == "0" && -z "${KV_TYPE:-}" ]] && KV_TYPE=k8t4
   [[ "$KV_RESIDENT_SET" == "0" && -z "${KV_RESIDENT:-}" ]] && KV_RESIDENT=4096
   [[ "$GDN_STATE_FP16_SET" == "0" && -z "${GDN_STATE_FP16:-}" ]] && GDN_STATE_FP16=1
+  if [[ "$PARALLEL" -le 8 ]]; then
+    [[ "$BATCH_DF2_SET" == "0" && -z "${BATCH_DF2:-}" ]] && BATCH_DF2=1
+    [[ "$BATCH_DF2_MAXX_SET" == "0" && -z "${BATCH_DF2_MAXX:-}" ]] && BATCH_DF2_MAXX=2
+    [[ "$BATCH_DF2_MAX_NACT_SET" == "0" && -z "${BATCH_DF2_MAX_NACT:-}" ]] && BATCH_DF2_MAX_NACT=4
+  else
+    [[ "$BATCH_DF2_SET" == "0" && -z "${BATCH_DF2:-}" ]] && BATCH_DF2=0
+  fi
 elif [[ "$PARALLEL" -ge 2 ]]; then
   [[ "$KV_TYPE_SET" == "0" && -z "${KV_TYPE:-}" ]] && KV_TYPE=k8t4
   [[ "$KV_RESIDENT_SET" == "0" && -z "${KV_RESIDENT:-}" ]] && KV_RESIDENT=8192
   [[ "$GDN_STATE_FP16_SET" == "0" && -z "${GDN_STATE_FP16:-}" ]] && GDN_STATE_FP16=1
+  [[ "$BATCH_DF2_SET" == "0" && -z "${BATCH_DF2:-}" ]] && BATCH_DF2=1
+  [[ "$BATCH_DF2_MAXX_SET" == "0" && -z "${BATCH_DF2_MAXX:-}" ]] && BATCH_DF2_MAXX=2
+  [[ "$BATCH_DF2_MAX_NACT_SET" == "0" && -z "${BATCH_DF2_MAX_NACT:-}" ]] && BATCH_DF2_MAX_NACT=4
 fi
 
 KV_TYPE="${KV_TYPE:-fp16}"
 CTX="${CTX:-262144}"
 KV_RESIDENT="${KV_RESIDENT:-32768}"
 
-# Stage 12 multi-slot batch & fast cross-slot checkpoint/copy stack
+# Stage 12/13 multi-slot batch & fast cross-slot checkpoint/copy stack
 BATCH_DF2="${BATCH_DF2:-0}"
 BATCH_SELF_COMMIT="${BATCH_SELF_COMMIT:-1}"
 BATCH_GDN_GROUPS="${BATCH_GDN_GROUPS:-1}"
@@ -477,6 +501,21 @@ if int("${PARALLEL}") >= 2:
     "STRATA_QSA_SLOTS": "${QSA_SLOTS}",
     "STRATA_BATCH_QSA_STREAM_OPT": "${BATCH_QSA_STREAM_OPT}",
   })
+  for _k, _v in [
+    ("STRATA_BATCH_DF2_MAXX", "${BATCH_DF2_MAXX:-}"),
+    ("STRATA_BATCH_DF2_FIXED", "${BATCH_DF2_FIXED:-}"),
+    ("STRATA_BATCH_DF2_CONF", "${BATCH_DF2_CONF:-}"),
+    ("STRATA_BATCH_DF2_MAX_NACT", "${BATCH_DF2_MAX_NACT:-}"),
+    ("STRATA_BATCH_DF2_WIN_CAP", "${BATCH_DF2_WIN_CAP:-}"),
+    ("STRATA_BATCH_DF2_FUSED", "${BATCH_DF2_FUSED:-}"),
+    ("STRATA_DF2_BATCH_DBG", "${DF2_BATCH_DBG:-}"),
+    ("STRATA_DF2_BATCH_GEMM", "${DF2_BATCH_GEMM:-}"),
+    ("STRATA_DF2_BATCH_SLIM", "${DF2_BATCH_SLIM:-}"),
+  ]:
+    if _v:
+      cfg["env"][_k] = _v
+if "${VERIFY_PROFILE:-}" == "1":
+  cfg["env"]["STRATA_VERIFY_PROFILE"] = "1"
 if "${BIT_EXACT}" == "1":
   cfg["env"]["STRATA_BIT_EXACT"] = "1"
 if "${EXPERT_PROFILE_SAVE}" == "1":

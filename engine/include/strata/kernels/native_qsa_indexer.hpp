@@ -84,4 +84,21 @@ void native_qsa_indexer_append_groups(const float* raw, const int32_t* relative_
                                       const QsaIndexerGroups& groups, const QsaShapes& shapes,
                                       const RopeScaling& scaling, void* stream);
 
+/// Stage 13: multi-slot commit (restore tail from snapshot + append committed prefix per slot) in 1 launch/layer.
+struct QsaIndexerCommitGroups {
+    float* tail[kWindowMaxT] = {};
+    const float* tail_src[kWindowMaxT] = {};
+    float* dead[kWindowMaxT] = {};
+    float* pooled[kWindowMaxT] = {};
+    int32_t* block_pos[kWindowMaxT] = {};
+    const int32_t* pos_dev[kWindowMaxT] = {};
+    int first[kWindowMaxT] = {};
+    int ntok[kWindowMaxT] = {};
+    int max_cells[kWindowMaxT] = {};
+    int n = 0;
+};
+void native_qsa_indexer_commit_groups(const float* raw, int32_t pos_base, const float* gamma, float epsilon,
+                                      const QsaIndexerCommitGroups& groups, const QsaShapes& shapes,
+                                      const RopeScaling& scaling, void* stream);
+
 } // namespace strata::kernels

@@ -594,11 +594,191 @@ void test_ple_slots(int nq, bool with_snap) {
     cudaFree(dk_g); cudaFree(dh_g); cudaFree(dv); cudaFree(dk_r); cudaFree(dh_r);
     cudaFree(dqn); cudaFree(dgated); cudaFree(dgate); cudaFree(dsnap_g); cudaFree(dsnap_r);
 }
+
+// 8. Stage 13: gdn_commit_layers_groups (FP32 / FP16 half-size+canary / BIT_EXACT) vs per-layer per-slot reference
+void test_gdn_commit_layers_groups(int ng, int ntok, int n_layers) {
+    const int C = 10240, HK = 16, HV = 48, S = 128, ZV = HV * S;
+    const int T = ng * ntok;
+    const uint64_t mat_floats = k::gdn_state_matrix_floats(S, HV);
+    const uint64_t conv_floats = (uint64_t) C * 3;
+    const uint64_t layer_floats = mat_floats + conv_floats;
+    const uint64_t canary_floats = 256;
+    const float kCanary = -1337.25f;
+
+    std::mt19937 rng(1301 + ng * 41 + ntok * 13);
+    std::normal_distribution<float> nd(0.f, 0.25f);
+
+    std::vector<float> qkv((size_t) n_layers * T * C), h((size_t) n_layers * T * C);
+    std::vector<float> gate((size_t) n_layers * T * HV), beta((size_t) n_layers * T * HV);
+    std::vector<float> z((size_t) T * ZV, 0.1f), gamma(S, 1.0f);
+    for (auto& x : qkv) x = nd(rng);
+    for (auto& x : h) x = nd(rng);
+    for (auto& x : gate) x = std::exp(-std::abs(nd(rng)));
+    for (auto& x : beta) x = 0.2f + 0.3f * std::abs(nd(rng));
+
+    float *dqkv = up(qkv), *dh = up(h), *dgate = up(gate), *dbeta = up(beta);
+    float *dz = up(z), *dgamma = up(gamma);
+    float *dy_dummy = nullptr;
+    ck(cudaMalloc(&dy_dummy, (size_t) T * ZV * sizeof(float)), "y_dummy");
+
+    k::GdnCommitGroups gcg{};
+    gcg.n = ng;
+    std::vector<float*> st_g(ng), st_r(ng);
+    std::vector<int32_t*> dkeep(ng);
+    std::vector<int> keep_vals(ng);
+
+    const bool fp16 = k::gdn_state_fp16_enabled();
+    std::vector<float> init_f32((size_t) HV * S * S);
+    for (int g0 = 0; g0 < ng; ++g0) {
+        keep_vals[g0] = 1 + (int) (rng() % (unsigned) ntok);
+        std::vector<int32_t> kv = {keep_vals[g0], keep_vals[g0] - 1};
+        dkeep[g0] = up(kv);
+        std::vector<float> buf((size_t) n_layers * layer_floats + canary_floats, kCanary);
+        for (int l = 0; l < n_layers; ++l) {
+            for (auto& x : init_f32) x = 0.05f * nd(rng);
+            float* dst_conv = buf.data() + (size_t) l * layer_floats + mat_floats;
+            for (uint64_t j = 0; j < conv_floats; ++j) dst_conv[j] = nd(rng);
+        }
+        st_g[g0] = up(buf);
+        st_r[g0] = up(buf);
+        for (int l = 0; l < n_layers; ++l) {
+            for (auto& x : init_f32) x = 0.05f * nd(rng);
+            float* df32 = up(init_f32);
+            if (fp16) {
+                k::gdn_state_pack_fp16_from(df32, st_g[g0] + (size_t) l * layer_floats, HV, g_stream);
+                k::gdn_state_pack_fp16_from(df32, st_r[g0] + (size_t) l * layer_floats, HV, g_stream);
+            } else {
+                ck(cudaMemcpyAsync(st_g[g0] + (size_t) l * layer_floats, df32, (size_t) mat_floats * 4,
+                                   cudaMemcpyDeviceToDevice, g_stream), "cp_g");
+                ck(cudaMemcpyAsync(st_r[g0] + (size_t) l * layer_floats, df32, (size_t) mat_floats * 4,
+                                   cudaMemcpyDeviceToDevice, g_stream), "cp_r");
+            }
+            ck(cudaStreamSynchronize(g_stream), "init_sync");
+            cudaFree(df32);
+        }
+        gcg.state0[g0] = st_g[g0];
+        gcg.keep[g0] = dkeep[g0];
+        gcg.first[g0] = g0 * ntok;
+    }
+
+    const bool launched = k::gdn_commit_layers_groups(
+        gcg, (int64_t) layer_floats, (int64_t) mat_floats,
+        dqkv, (int64_t) T * C, dh, (int64_t) T * C,
+        dgate, dbeta, (int64_t) T * HV,
+        C, HK, HV, n_layers, g_stream);
+    for (int l = 0; l < n_layers; ++l) {
+        for (int g0 = 0; g0 < ng; ++g0) {
+            const int first = g0 * ntok;
+            float* st = st_r[g0] + (size_t) l * layer_floats;
+            k::gdn_conv_commit(st + mat_floats, dqkv + ((size_t) l * T + first) * C, C, dkeep[g0], g_stream);
+            k::gdn_step_norm_multi(st, dh + ((size_t) l * T + first) * C, C,
+                                   dgate + ((size_t) l * T + first) * HV,
+                                   dbeta + ((size_t) l * T + first) * HV,
+                                   dz + (size_t) first * ZV, dgamma, 1e-6f,
+                                   dy_dummy + (size_t) first * ZV, HK, HV, ntok, dkeep[g0], g_stream, ntok);
+        }
+    }
+    ck(cudaStreamSynchronize(g_stream), "gdn_commit_sync");
+
+    bool same = launched;
+    bool canary_ok = true;
+    for (int g0 = 0; g0 < ng; ++g0) {
+        auto vg = down(st_g[g0], (size_t) n_layers * layer_floats + canary_floats);
+        auto vr = down(st_r[g0], (size_t) n_layers * layer_floats + canary_floats);
+        for (size_t i = 0; i < (size_t) n_layers * layer_floats; ++i) {
+            if (std::memcmp(&vg[i], &vr[i], 4) != 0) { same = false; break; }
+        }
+        for (size_t i = (size_t) n_layers * layer_floats; i < vg.size(); ++i) {
+            if (vg[i] != kCanary) { canary_ok = false; break; }
+        }
+        cudaFree(st_g[g0]); cudaFree(st_r[g0]); cudaFree(dkeep[g0]);
+    }
+    char msg[96];
+    std::snprintf(msg, sizeof msg, "gdn_commit_layers_groups ng=%d ntok=%d L=%d (bitwise+canary)", ng, ntok, n_layers);
+    check(msg, same && canary_ok);
+    cudaFree(dqkv); cudaFree(dh); cudaFree(dgate); cudaFree(dbeta); cudaFree(dz); cudaFree(dgamma); cudaFree(dy_dummy);
+}
+
+// 9. Stage 13: native_qsa_indexer_commit_groups (restore tail + prefix append skipping -1) vs per-slot reference
+void test_indexer_commit_groups(int ng, int ntok) {
+    const k::QsaShapes s = k::qsa_real_shapes();
+    const int ID = (int) s.idx_dim, IB = (int) s.idx_block, TS = (IB - 1) * ID;
+    const int T = ng * ntok;
+    const int64_t max_cells = 128;
+    const int64_t max_blocks = max_cells / IB + 2;
+    std::mt19937 rng(1399 + ng * 31 + ntok * 7);
+    std::normal_distribution<float> nd(0.f, 0.4f);
+
+    std::vector<float> raw((size_t) T * ID), gamma(ID, 1.0f);
+    for (auto& x : raw) x = nd(rng);
+    for (auto& x : gamma) x = 0.8f + 0.2f * nd(rng);
+    float *draw = up(raw), *dgamma = up(gamma);
+
+    k::QsaIndexerCommitGroups qcg{};
+    qcg.n = ng;
+    std::vector<float*> tg(ng), tr(ng), ts(ng), dg(ng), dr(ng), pg(ng), pr(ng);
+    std::vector<int32_t*> bg(ng), br(ng), dp(ng);
+    for (int g0 = 0; g0 < ng; ++g0) {
+        const int base_pos = 16 + g0 * 7;
+        const int n_keep = 1 + (int) (rng() % (unsigned) ntok);
+        std::vector<int32_t> pos(ntok, -1);
+        for (int j = 0; j < n_keep; ++j) pos[j] = base_pos + j;
+        dp[g0] = up(pos);
+
+        std::vector<float> tail_init(TS), tail_dirty(TS, 99.0f), dead_init(ID), pool_init((size_t) max_blocks * ID, 0.f);
+        for (auto& x : tail_init) x = nd(rng);
+        for (auto& x : dead_init) x = nd(rng);
+        std::vector<int32_t> bp_init((size_t) max_blocks, -1);
+        tg[g0] = up(tail_dirty); tr[g0] = up(tail_dirty); ts[g0] = up(tail_init);
+        dg[g0] = up(dead_init);  dr[g0] = up(dead_init);
+        pg[g0] = up(pool_init);  pr[g0] = up(pool_init);
+        bg[g0] = up(bp_init);    br[g0] = up(bp_init);
+
+        qcg.tail[g0] = tg[g0];
+        qcg.tail_src[g0] = ts[g0];
+        qcg.dead[g0] = dg[g0];
+        qcg.pooled[g0] = pg[g0];
+        qcg.block_pos[g0] = bg[g0];
+        qcg.pos_dev[g0] = dp[g0];
+        qcg.first[g0] = g0 * ntok;
+        qcg.ntok[g0] = ntok;
+        qcg.max_cells[g0] = (int) max_cells;
+    }
+
+    const k::RopeScaling rs{};
+    k::native_qsa_indexer_commit_groups(draw, 0, dgamma, 1e-6f, qcg, s, rs, g_stream);
+    for (int g0 = 0; g0 < ng; ++g0) {
+        ck(cudaMemcpyAsync(tr[g0], ts[g0], (size_t) TS * 4, cudaMemcpyDeviceToDevice, g_stream), "tail_cp");
+        const k::QsaIndexerBuffers ib{tr[g0], dr[g0], pr[g0], br[g0]};
+        for (int u = 0; u < ntok; ++u) {
+            k::native_qsa_indexer_append(draw + (size_t) (g0 * ntok + u) * ID, dp[g0] + u, 0, dgamma, 1e-6f,
+                                         ib, s, max_cells, rs, g_stream);
+        }
+    }
+    ck(cudaStreamSynchronize(g_stream), "idx_commit_sync");
+
+    bool same = true;
+    for (int g0 = 0; g0 < ng; ++g0) {
+        same = same && down(tg[g0], TS) == down(tr[g0], TS)
+                    && down(dg[g0], ID) == down(dr[g0], ID)
+                    && down(pg[g0], (size_t) max_blocks * ID) == down(pr[g0], (size_t) max_blocks * ID)
+                    && down(bg[g0], (size_t) max_blocks) == down(br[g0], (size_t) max_blocks);
+        cudaFree(tg[g0]); cudaFree(tr[g0]); cudaFree(ts[g0]);
+        cudaFree(dg[g0]); cudaFree(dr[g0]);
+        cudaFree(pg[g0]); cudaFree(pr[g0]);
+        cudaFree(bg[g0]); cudaFree(br[g0]);
+        cudaFree(dp[g0]);
+    }
+    char msg[96];
+    std::snprintf(msg, sizeof msg, "native_qsa_indexer_commit_groups ng=%d ntok=%d (bitwise)", ng, ntok);
+    check(msg, same);
+    cudaFree(draw); cudaFree(dgamma);
+}
 }  // namespace
 
 int main() {
     ck(cudaStreamCreate(&g_stream), "stream");
-    std::printf("=== Stage 12 Multi-Slot Parity Suite (kWindowMaxT=%d, GDN_STATE_FP16=%d) ===\n",
+    std::printf("=== Stage 12+13 Multi-Slot Parity Suite (kWindowMaxT=%d, GDN_STATE_FP16=%d) ===\n",
                 k::kWindowMaxT, k::gdn_state_fp16_enabled() ? 1 : 0);
     for (int nq : {1, 4, 8, 12, 16}) {
         if (nq > k::kWindowMaxT) continue;
@@ -618,6 +798,12 @@ int main() {
     for (int ns : {64, 128, 512, 1024}) {
         test_kv_resolve_groups(8, ns);
         if (k::kWindowMaxT >= 16) test_kv_resolve_groups(16, ns);
+    }
+    // Stage 13: speculative multi-row per-slot commit kernels (C=1x8, C=2x8, C=4x4, C=8x2)
+    for (auto [ng, ntok] : std::vector<std::pair<int, int>>{{1, 8}, {2, 8}, {4, 4}, {8, 2}, {4, 2}}) {
+        if (ng * ntok > k::kWindowMaxT) continue;
+        test_gdn_commit_layers_groups(ng, ntok, 4);
+        test_indexer_commit_groups(ng, ntok);
     }
     std::printf("=== %s (failures=%d) ===\n", bad ? "STAGE12_PARITY: FAILED" : "STAGE12_PARITY: ALL PASS", bad);
     return bad ? 1 : 0;

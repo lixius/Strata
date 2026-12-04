@@ -26,11 +26,12 @@
 > Broadwell 16-YMM Mode 7 `Q2_0` `dep_task` + rewritten `IQ3_XXS` & vectorized `iq4nl_rows`/`act_quant_q8_1_avx2`;
 > plus opt-in `#7707` `--kv k8t4`/`turbo4` (`-61%..-74%` KV RAM, `+241..+292` expert slots) and `--deterministic`,
 > built atop **Stage 0–9.7** (bit-exact FP16-KV QSA decode `attn_chunk_f16_gfx906_kernel`, single-pass FP16-KV Flash QSA prompt, `STRATA_EXACT_REPLY_CACHE=1`, `H128` MXINT8 prefill, 512T XOR-swizzled 0-`ds_bpermute` MMVQ, `STRATA_DF2_PROB=1` + `STRATA_DF2_HEAD=native`, WY Chunked GDN, `i8b64` V4 `26.8 TOPS`, 47.3 GiB `hugetlb`, CPU Vision, 32G RAM + 200G NVMe cache, and safe runtime MI50 `pp_table` `1850/1175/1278 MHz`, `1050 mV`, `877 GB/s` D2D, 0 ECC errors).
-> **Stage 11 + Stage 12 multi-slot batching (`STRATA_VERIFY_MAX_T=16`, zero-spill `gfx906` multi-slot QSA/GDN/KV/PLE kernels, native half-size `GDN_STATE_FP16=1`, `server.py` shared-prefix hardening & 6 concurrency presets)**:
-> **`solo` (`P=1` FP16-KV 256K)** `13,119` slots / `88.2–118.6 tok/s` (`0` regression, `KL 0.000049–0.000066`, `1,155 tok/s` prefill, 114.5K NIAH PASS);
-> **`agent-compact` (`P=4` `k8t4` + `GDN_FP16=1`)** `12,298` slots / `C=1 89.8` · `C=4 124.6` (`137.5` steady-state);
-> **`swarm` (`P=8`)** `11,260` slots (+261 reclaimed) / `C=8 154.8` (`178.2` steady-state, `-8.14 ms/win`, 8-way 40.3K streamed-KV NIAH + coding + arithmetic + 12.4K shared-prefix isolation 100% PASS);
-> **`swarm12` / `swarm16` (`P=12/16`, 128K)** `11,591 / 10,919` slots (`0.32 GiB/slot`) / **`C=12 166.9` (`185.7` steady-state)** · **`C=16 182.7 tok/s` (`201.5` avg / `216.8 tok/s` peak steady-state)** on a single MI50 32GB (`0` spill, `12/12` `T=16` parity PASS, `0` RAS ECC errors).
+> **Stage 11 + Stage 12 + Stage 13 multi-slot speculative batching (`STRATA_VERIFY_MAX_T=16`, zero-spill `gfx906` multi-slot QSA/GDN/KV/PLE kernels, native half-size `GDN_STATE_FP16=1`, Stage 13 fused slim-block single-graph DFlash2 `draft_slots_batch` + async batched GDN/Indexer commit + `win_cap=8`/`MAX_NACT=4` eliminating `C=2 < C=1` inversion)**:
+> **`solo` (`P=1` FP16-KV 256K)** `13,119` slots / `94.8–118.6 tok/s` (`0` regression, `KL 0.000049–0.000066`, `1,155 tok/s` prefill, 114.5K NIAH PASS);
+> **`agent-fp16` (`P=4` FP16-KV + `BATCH_DF2=1`)** `11,612` slots / `C=1 93.4` · **`C=2 115.4 (+38.7%)`** · **`C=4 145.5 tok/s (+18.4%)`**;
+> **`agent-compact` (`P=4` `k8t4` + `GDN_FP16=1` + `BATCH_DF2=1`)** `12,053` slots / `C=1 92.8` · **`C=2 112.8 (+33.3%)`** · **`C=4 152.8 tok/s (+22.6%, 153.7 steady-state)`** (`commit 2.61→0.07 ms`, `emit 7.28→3.58 ms`);
+> **`swarm` (`P=8`, `MAX_NACT=4`)** `10,802` slots / `C=2 112.6 (+33.9%)` · `C=4 142.3 (+16.2%)` · **`C=8 177.4 tok/s (+14.6%, 180.6 steady-state)`** (13/13 heterogeneous 57.3K streamed-KV NIAH + coding + arithmetic + 16.7K shared-prefix + concurrent sampling isolation PASS);
+> **`swarm12` / `swarm16` (`P=12/16`, 128K, `BATCH_DF2=0`)** `11,591 / 10,919` slots (`0.32 GiB/slot`) / **`C=12 166.9` (`185.7` steady-state)** · **`C=16 182.7 tok/s` (`201.5` avg / `216.8 tok/s` peak steady-state)** on a single MI50 32GB (`0` spill, all parity suites PASS including `gdn_parity` LDS double-buffer race fix, `0` RAS ECC errors).
 > Full report, KL root-cause audit, concurrency presets & setup guide: **[docs/MI50.md](docs/MI50.md)** & **[docs/MI50_TUNING_REPORT.md](docs/MI50_TUNING_REPORT.md)**. `main` stays identical to upstream.
 
 <h3 align="center">Run powerful AI on your own computer.</h3>
