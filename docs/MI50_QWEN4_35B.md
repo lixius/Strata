@@ -163,6 +163,7 @@
 | 官方原版 `UD-Q4_K_XL` | `P=4` | `fp16` | off | `106.93` | — | `29.0 – 32.2` | `~1.9 GiB` | `1.00×` |
 | `UD-Q5_K_XL` `P=2` 无投机 | `P=2` | `fp16` | off | `142.00` | `143.94` | `72.9 – 78.3` | `2,079 MiB` | 基线 |
 | **`UD-Q5_K_XL` `q5-p2` + 批量 DFlash2 (`spec=8 / spec=6`)** | **`P=2`** | **`fp16`** | **DFlash2** | `179.08` / **`194.30`** | `181.43` / **`190.77`** | **`98 – 129`** | **`1,601 MiB`** | **较无投机 `+36.8%`，双路破百；`spec=8` 单对话零损！** |
+| **`UD-Q5_K_XL` `q5-p2-512k`（`2×512K=1M` 流式 FP16 + DFlash2）** | **`P=2`** | **`fp16` (`res=32K`)** | **DFlash2** | **`168.03`** | **`167.47`** | **`92.5 – 136.8`** | **`1,475 MiB`** | **`20 GiB` 锁页内存 + 10,240 全专家驻留；单对话均速 `226.8`（仅差 `-1.8%`），24K 预填充 `1,886.6 tok/s`** |
 | `UD-Q5_K_XL` `q5-p4` 无投机（Stage Q4-6） | `P=4` | `k8t4` | off | `203.62` | `203.73` | `52.3 – 59.9` | `3,103 MiB` | 旧 Q4-5 `179.7`（**`+13.3%`**） |
 | **`UD-Q5_K_XL` `q5-p4` + 批量 DFlash2 (`spec=8 / spec=4`)** | **`P=4`** | **`k8t4`** | **DFlash2** | `217.35` / **`222.76`** | `224.77` / **`230.37`** | **`59 – 74`** | **`2,525 MiB`** | **较旧 `q5-p4` `+28.2%`，接受率 90.1%** |
 | `UD-Q4_K_XL` `q4-p4` 无投机（Stage Q4-6） | `P=4` | `fp16` | off | `207.46` | `210.83` | `53.5 – 61.9` | `1,929 MiB` | 旧 Q4-5 `197.3`（`+5.2% ~ +6.9%`） |
@@ -256,10 +257,11 @@ CONV_CACHE_MIB=24576 CONV_SPILL_MIB=102400 ./deploy/mi50/strata-qwen4-35b.sh --p
 # 5. UD-Q4_K_XL 极速单路档（+DFlash2 余 >7.4 GiB 显存）
 ./deploy/mi50/strata-qwen4-35b.sh --preset q4-mtp -d
 
-# 6. 多路并发档（q5-p2 / q4-p4 / q5-p4 默认自动开启批量 DFlash2 spec=8，兼顾单对话零损与并发加速）
-./deploy/mi50/strata-qwen4-35b.sh --preset q5-p2 -d   # UD-Q5_K_XL 2路零损 FP16 (单对话 231-298, 双路 181-194 聚合)
-./deploy/mi50/strata-qwen4-35b.sh --preset q4-p4 -d   # UD-Q4_K_XL 4路零损 FP16 (四路 220-236 聚合)
-./deploy/mi50/strata-qwen4-35b.sh --preset q5-p4 -d   # UD-Q5_K_XL 4路 k8t4 (单对话 246, 四路 217-230 聚合)
+# 6. 多路并发档（q5-p2 / q5-p2-512k / q4-p4 / q5-p4 默认自动开启批量 DFlash2 spec=8，兼顾单对话零损与并发加速）
+./deploy/mi50/strata-qwen4-35b.sh --preset q5-p2 -d       # UD-Q5_K_XL 2路×64K 零损 FP16 (单对话 231-298, 双路 181-194 聚合)
+./deploy/mi50/strata-qwen4-35b.sh --preset q5-p2-512k -d  # UD-Q5_K_XL 2路×512K(合计1M) 零损 FP16 流式 (20 GiB 锁页, 余 1,475 MiB 显存, 单对话 227-295, 双路 168 聚合)
+./deploy/mi50/strata-qwen4-35b.sh --preset q4-p4 -d       # UD-Q4_K_XL 4路×64K 零损 FP16 (四路 220-236 聚合)
+./deploy/mi50/strata-qwen4-35b.sh --preset q5-p4 -d       # UD-Q5_K_XL 4路×64K k8t4 (单对话 246, 四路 217-230 聚合)
 
 # 7. 8 路并发极速吞吐档（UD-Q4_K_XL k8t4，242-258 tok/s 聚合）
 ./deploy/mi50/strata-qwen4-35b.sh --preset q4-p8 -d

@@ -14,7 +14,8 @@
 #    ./strata-qwen4-35b.sh --preset q5-1m -d        # UD-Q5_K_XL + DFlash2 1M 原生满上下文零损 FP16 KV 流式档 (32K 驻显存 + 20 GiB 锁页内存)
 #    ./strata-qwen4-35b.sh --preset q4-mtp -d       # UD-Q4_K_XL + DFlash2/MTP 极速单路档 (余 >7.4 GiB 显存)
 #    ./strata-qwen4-35b.sh --preset q5-solo -d      # UD-Q5_K_XL 纯单路零投机档 (余 5.0 GiB 显存, 可扩 128K FP16)
-#    ./strata-qwen4-35b.sh --preset q5-p2 -d        # UD-Q5_K_XL 2路并发零损 FP16 + 批量 DFlash2 档 (单对话 231-298 零损, 双路 181-194 聚合)
+#    ./strata-qwen4-35b.sh --preset q5-p2 -d        # UD-Q5_K_XL 2路并发零损 FP16 + 批量 DFlash2 档 (64K/路, 单对话 231-298 零损, 双路 181-194 聚合)
+#    ./strata-qwen4-35b.sh --preset q5-p2-512k -d   # UD-Q5_K_XL 2路×512K(合计1M)零损 FP16 流式 + 批量 DFlash2 档 (单对话 227-295, 双路 168 聚合, 20 GiB 锁页)
 #    ./strata-qwen4-35b.sh --preset q4-p4 -d        # UD-Q4_K_XL 4路并发零损 FP16 + 批量 DFlash2 档 (~220-236 tok/s 聚合)
 #    ./strata-qwen4-35b.sh --preset q5-p4 -d        # UD-Q5_K_XL 4路并发高精度 K8T4 + 批量 DFlash2 档 (单对话 246, 四路 217-230 聚合)
 #    ./strata-qwen4-35b.sh --preset q4-p8 -d        # UD-Q4_K_XL 8路并发吞吐档 (~242-258 tok/s 聚合)
@@ -22,7 +23,7 @@
 #    ./strata-qwen4-35b.sh stop | status | logs [engine] | build
 #
 #  常用环境变量覆盖:
-#    PRESET=q5-mtp|q5-256k|q5-512k|q5-1m|q4-mtp|q5-solo|q4-solo|q5-p2|q4-p4|q5-p4|q4-p8
+#    PRESET=q5-mtp|q5-256k|q5-512k|q5-1m|q4-mtp|q5-solo|q4-solo|q5-p2|q5-p2-512k|q4-p4|q5-p4|q4-p8
 #    CTX=65536|262144|524288|1048576  KV_TYPE=fp16|k8t4  KV_RESIDENT=0|32768 (0=全显存, >0=流式KV驻显存窗)
 #    DRAFTING=auto|dflash2|mtp|off (auto 在单路与 P=2/4 档优先启用 DFlash2 q4_0-selq4, 缺失时单路回退 MTP / 多路回退 off)
 #    DF2_PACK_CTR=/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack
@@ -162,6 +163,18 @@ case "$PRESET" in
     [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
     DF2_DEFAULT_SPEC=8
     ;;
+  q5-p2-512k|p2-512k)
+    [[ "$QUANT_SET" == "0" ]] && QUANT="q5_k_xl"
+    [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=2
+    [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="fp16"
+    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=32768
+    [[ "$CTX_SET" == "0" ]] && CTX=524288
+    [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=1
+    [[ "$SPEC_SET" == "0" ]] && SPEC=8
+    [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
+    DF2_DEFAULT_SPEC=8
+    CONV_CACHE_MIB="${CONV_CACHE_MIB:-24576}"
+    ;;
   q4-p4)
     [[ "$QUANT_SET" == "0" ]] && QUANT="q4_k_xl"
     [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=4
@@ -195,7 +208,7 @@ case "$PRESET" in
     [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
     ;;
   *)
-    echo "Unknown PRESET: $PRESET (valid: q5-mtp, q5-256k, q5-512k, q5-1m, q4-mtp, q5-solo, q4-solo, q5-p2, q4-p4, q5-p4, q4-p8)" >&2
+    echo "Unknown PRESET: $PRESET (valid: q5-mtp, q5-256k, q5-512k, q5-1m, q4-mtp, q5-solo, q4-solo, q5-p2, q5-p2-512k, q4-p4, q5-p4, q4-p8)" >&2
     exit 1 ;;
 esac
 
