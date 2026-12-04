@@ -3677,6 +3677,33 @@ class Vision:
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
+def _is_qwen4_config(cfg: dict, exe: str = "") -> bool:
+    """True when the run config targets Qwen4-35B-A3B (q4_lite), whose template requires
+    `Reasoning effort is set to <level>.` as the sole first system turn."""
+    if not isinstance(cfg, dict):
+        return False
+    arch = str(cfg.get("arch") or "").lower()
+    if arch == "qwen4exp_q4_lite":
+        return True
+    exe_s = str(exe or cfg.get("exe") or "").lower()
+    if "strata-q4-lite" in exe_s or "q4lite" in exe_s or "q4_lite" in exe_s:
+        return True
+    model_s = str(cfg.get("model_name") or "").lower()
+    if "qwen4-" in model_s or model_s.startswith("qwen4"):
+        return True
+    tok_dir = cfg.get("tokenizer")
+    if isinstance(tok_dir, str) and tok_dir:
+        try:
+            tpl_path = Path(tok_dir) / "chat_template.jinja"
+            if tpl_path.is_file():
+                src = tpl_path.read_text(encoding="utf-8", errors="ignore")
+                if "Reasoning effort is set to" in src and "<function={function-name}>" in src:
+                    return True
+        except OSError:
+            pass
+    return False
+
+
 def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
     """#458 (opt-in): the engine arguments for "effort_position": "end" - the id of "system" as --tail-role-token, so
     the engine checkpoints in front of the trailing effort turn - or None when the config leaves it at the top (the
@@ -3686,6 +3713,10 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
     if pos not in ("start", "end"):
         raise ValueError(f'"effort_position" must be "start" (the default) or "end", not {pos!r}')
     if pos == "start":
+        return None
+    if _is_qwen4_config(cfg, exe):
+        # Qwen4-35B-A3B: its template writes `Reasoning effort is set to <level>.` as the first system turn
+        # (every level, default `high`), and the prompt must stay verbatim at the top (upstream #2a1cf5423).
         return None
     try:
         with open(engine_binary(exe, cfg), "rb") as f:
@@ -4546,6 +4577,9 @@ class Service:
     def set_family(self, family: str | None) -> None:
         """The model family (None: the Qwen form this server was written for)."""
         self.family = family
+        if family == "qwen4":
+            # <|im_end|> (248046) and <|endoftext|> (248044) end a turn (upstream qwen4_dialect.EOS_IDS).
+            self.stop_ids = set(self.stop_ids) | {248046, 248044}
         import serve.frontend as _frontend
         _frontend.use_family(family)
 
@@ -5693,18 +5727,9 @@ class Service:
         effort = kwargs.get("reasoning_effort")
         off = not self._thinking_enabled(kwargs)
         if getattr(self.template, "_is_qwen4", False):
-            qkw = _qwen4_template_kwargs(kwargs, strict_effort=getattr(self.template, "_qwen4_strict_effort", True))
-            q_effort = qkw.get("reasoning_effort")
-            if not self.effort_end or (not off and q_effort in (None, "", "high")):
-                return self.template.render(messages, tools=tools, **kwargs)
-            base = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking", "thinking_mode")}
-            history = self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
-            full = self.template.render(messages, tools=tools, add_generation_prompt=True, **kwargs)
-            mine = self.template.render(messages, tools=tools, add_generation_prompt=False, **kwargs)
-            if not full.startswith(mine):
-                return full
-            tail = "" if off else EFFORT_TURN.format(f"Reasoning effort is set to {q_effort}.")
-            return history + tail + full[len(mine):]
+            # Qwen4's template writes `Reasoning effort is set to <level>.` as the first system turn (every level,
+            # default `high`): keep it verbatim at the top and never append a second trailing system effort turn.
+            return self.template.render(messages, tools=tools, **kwargs)
         if not self.effort_end or (not off and effort in (None, "", "xhigh", "high")):
             return self.template.render(messages, tools=tools, **kwargs)
         base = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
@@ -9977,7 +10002,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
-        svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else None)
+        svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling
+                       else "qwen4" if (getattr(svc.template, "_is_qwen4", False) or _is_qwen4_config(cfg, exe)) else None)
         if svc.hy4:
             svc._force_text = hy4_dialect.force_text
         elif svc.inkling:
@@ -9993,6 +10019,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                         pass
         per_replica = requested if isinstance(requested, int) and not isinstance(requested, bool) and requested > 0 else 1
         svc.requested_slots = per_replica * len(groups) if groups else per_replica
+    elif getattr(svc.template, "_is_qwen4", False):
+        svc.set_family("qwen4")
     svc.answer_room = cfg.get("answer_room") is not False
     if svc.inkling:                                     # #7043: a cap on the pictures the CPU picture reader gets (the reader the run config names, else CUDA and cpu), its own setting, 0 = off
         svc.inkling_cfg = cfg
@@ -10145,7 +10173,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if isinstance(rs, bool) or not isinstance(rs, int) or rs < 0:
         raise SystemExit(f"[strata] config \"repeat_stop_tokens\" must be a whole number >= 0 (0 = off), not {rs!r}")
     svc.repeat_stop_tokens = rs
-    svc.effort_end = bool(effort_end)                   # #458: "effort_position": "end" with an engine that has it
+    svc.effort_end = bool(effort_end) and not getattr(svc.template, "_is_qwen4", False)  # #458: Qwen4 keeps effort at top
     if cfg.get("reasoning_budget_tokens") is not None:  # #123: a default thinking budget for every request
         svc.reasoning_budget_configured = True
         try:

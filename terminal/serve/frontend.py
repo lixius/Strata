@@ -207,11 +207,17 @@ EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false":
 
 
 _EFFORT_QWEN = dict(EFFORT)
+# Qwen4-35B-A3B (serve/qwen4_dialect): `high` is the model's own default (`high`, not `xhigh`),
+# `medium` maps to `high` (Qwen4's Jinja template rejects `medium`), and `xhigh` / `max` map to `xhigh`.
+_EFFORT_QWEN4 = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None, "no_think": None,
+                 "low": "low", "min": "low",
+                 "medium": "high", "med": "high", "auto": "high", "default": "high",
+                 "high": "high", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 _FAMILY: str | None = None
 
 
 def use_family(family: str | None) -> None:
-    """The reasoning-effort words of the model family this server runs (module state, like ENV_TO_USER): Qwen, Hy4-Flash, or Inkling-2-Mini."""
+    """The reasoning-effort words of the model family this server runs (module state, like ENV_TO_USER): Qwen, Qwen4, Hy4-Flash, or Inkling-2-Mini."""
     global _FAMILY
     _FAMILY = family
     EFFORT.clear()
@@ -222,6 +228,9 @@ def use_family(family: str | None) -> None:
     if family == "inkling2":
         from serve import inkling_dialect
         EFFORT.update(inkling_dialect.EFFORT)
+        return
+    if family == "qwen4":
+        EFFORT.update(_EFFORT_QWEN4)
         return
     EFFORT.update(_EFFORT_QWEN)
 
@@ -241,6 +250,8 @@ def effort_kwargs(value) -> dict:
         return {"reasoning_effort": inkling_dialect.normalize_effort(value)}
     key = str(value).strip().lower()
     if key not in EFFORT:
+        if _FAMILY == "qwen4":
+            raise ValueError(f"unknown reasoning effort {value!r}: use off, low, high or xhigh")
         raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high")
     level = EFFORT[key]
     return {"enable_thinking": False} if level is None else {"reasoning_effort": level}
@@ -316,14 +327,21 @@ def _qwen4_prepare_messages(messages: list[dict]) -> list[dict]:
 
 
 def _qwen4_template_kwargs(kwargs: dict, *, strict_effort: bool = True) -> dict:
-    """Normalize `enable_thinking` and `reasoning_effort` for Qwen4's strict template checks."""
+    """Normalize `enable_thinking` and `reasoning_effort` for Qwen4's strict template checks.
+
+    Matches Qwen4's Jinja contract (upstream `serve/qwen4_dialect.py`):
+    - `enable_thinking=False` wins over any `reasoning_effort` (pops `reasoning_effort` to avoid conflict).
+    - `enable_thinking=True` with an `off`-equivalent `reasoning_effort` pops `reasoning_effort` (defaults to `high`)
+      instead of letting Jinja raise `Conflicting thinking settings`.
+    - Standalone `off`-equivalent `reasoning_effort` becomes `enable_thinking=False` with `reasoning_effort` removed.
+    """
     out = dict(kwargs)
     if "thinking_mode" in out:
         tm = out.pop("thinking_mode")
         if out.get("reasoning_effort") in (None, ""):
             out["reasoning_effort"] = tm
     if out.get("enable_thinking") is False:
-        out["reasoning_effort"] = "off"
+        out.pop("reasoning_effort", None)
         return out
     if "reasoning_effort" not in out:
         return out
@@ -332,15 +350,19 @@ def _qwen4_template_kwargs(kwargs: dict, *, strict_effort: bool = True) -> dict:
         out.pop("reasoning_effort", None)
         return out
     if effort is False:
-        out["enable_thinking"] = False
-        out["reasoning_effort"] = "off"
+        out.pop("reasoning_effort", None)
+        if out.get("enable_thinking") is not True:
+            out["enable_thinking"] = False
         return out
     key = str(effort).strip().lower()
     if key in _QWEN4_EFFORT_MAP:
         mapped = _QWEN4_EFFORT_MAP[key]
-        out["reasoning_effort"] = mapped
-        if mapped == "off" and out.get("enable_thinking") is not True:
-            out["enable_thinking"] = False
+        if mapped == "off":
+            out.pop("reasoning_effort", None)
+            if out.get("enable_thinking") is not True:
+                out["enable_thinking"] = False
+        else:
+            out["reasoning_effort"] = mapped
     elif strict_effort and key in ("medium", "med", "auto", "default"):
         out["reasoning_effort"] = "high"
     return out
