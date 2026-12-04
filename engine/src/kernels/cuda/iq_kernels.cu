@@ -7488,7 +7488,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     const bool tm_set = tm > 0;
 #if defined(STRATA_HIP_GFX906)
     if (tm <= 0) {
-        if (b_ok && i8_tile8_type(L.gu_type) && i8_tile8_type(L.d_type))
+        if (b_ok && i8_tile6_type(L.gu_type) && i8_tile6_type(L.d_type))
             tm = (avg >= 28) ? 6 : (avg >= 12) ? 7 : 9;
         else
             tm = (avg >= 96 && b_ok) ? 8 : (int) std::max<int64_t>(2, std::min<int64_t>(4, (avg + 8) / 16));
@@ -7504,7 +7504,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     const bool h_ok = vo.on && i8h_type(L.gu_type) && i8h_type(L.d_type) && L.n_ff % 32 == 0 && L.n_embd % 64 == 0;
 #endif
     if (tm == 5 && !h_ok) tm = 4;
-    if (tm != 5) tm = tm <= 2 ? 2 : tm == 3 ? 3 : (tm == 6 || tm == 7 || tm == 9) && b_ok && i8_tile8_type(L.gu_type) && i8_tile8_type(L.d_type) ? tm : tm == 8 && b_ok && i8_tile8_type(L.gu_type) && i8_tile8_type(L.d_type) ? 8 : 4;   // (the K-quants and Q5_1 have no tile 8)
+    if (tm != 5) tm = tm <= 2 ? 2 : tm == 3 ? 3 : (tm == 6 || tm == 7 || tm == 9) && b_ok && i8_tile6_type(L.gu_type) && i8_tile6_type(L.d_type) ? tm : tm == 8 && b_ok && i8_tile8_type(L.gu_type) && i8_tile8_type(L.d_type) ? 8 : 4;   // (the K-quants and Q5_1 have no tile 8)
     // Volta (i8_expert_rule.hpp, i8_tile_two_blocks): the big-grid formats read their grid from global memory, and the pick is lowered to the largest tile that keeps two blocks
     // per multiprocessor (a tile set by STRATA_I8_TM is kept; STRATA_I8_SM70=0 turns both off)
     const bool gg = vo.on && i8_gg_type(L.gu_type);
