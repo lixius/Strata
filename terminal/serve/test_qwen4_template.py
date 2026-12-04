@@ -47,15 +47,28 @@ QWEN4_STRICT_TEMPLATE = r"""
 {%- endif -%}
 {{- '<|im_end|>\n' -}}
 {%- for m in messages -%}
-    {%- if m.role == 'assistant' and m.tool_calls -%}
-        {%- for tc in m.tool_calls -%}
-            {%- set args = tc.function.arguments if tc.function is mapping else tc.arguments -%}
-            {%- if args is not mapping -%}
-                {{- raise_exception('Unexpected argument types. Expected dict.') -}}
-            {%- endif -%}
-        {%- endfor -%}
+    {%- if m.role == 'assistant' -%}
+        {%- set r = (m.get('reasoning_content') or '') | trim -%}
+        {%- set c = (m.content or '') | trim -%}
+        {{- '<|im_start|>assistant\n<think>' + r + '</think>' + c -}}
+        {%- if m.tool_calls -%}
+            {%- for tc in m.tool_calls -%}
+                {%- set fn = tc.function if tc.function is mapping else tc -%}
+                {%- set args = fn.arguments -%}
+                {%- if args is not mapping -%}
+                    {{- raise_exception('Unexpected argument types. Expected dict.') -}}
+                {%- endif -%}
+                {{- '<tool_call>\n<function=' + fn.name + '>\n' -}}
+                {%- for k, v in args.items() -%}
+                    {{- '<parameter=' + k + '>\n' + (v if v is string else v | tojson) + '\n</parameter>\n' -}}
+                {%- endfor -%}
+                {{- '</function>\n</tool_call>' -}}
+            {%- endfor -%}
+        {%- endif -%}
+        {{- '<|im_end|>\n' -}}
+    {%- else -%}
+        {{- '<|im_start|>' + m.role + '\n' + (m.content or '') + '<|im_end|>\n' -}}
     {%- endif -%}
-    {{- '<|im_start|>' + m.role + '\n' + (m.content or '') + '<|im_end|>\n' -}}
 {%- endfor -%}
 {%- if add_generation_prompt -%}
     {{- '<|im_start|>assistant\n' -}}
@@ -219,6 +232,197 @@ class Qwen4EffortEndAndHttpPaths(unittest.TestCase):
             prompt = self.svc.render_prompt(MSG, None, {"reasoning_effort": eff})
             self.assertEqual(prompt.count("Reasoning effort is set to"), 1, prompt)
             self.assertEqual(qwen4_level_of(prompt), eff)
+
+
+class _MergeTokenizer(ByteTokenizer):
+    """ByteTokenizer plus Qwen4-like multi-byte merges for `' \\n\\n'` and `'\\n\\n\\n'`."""
+
+    def __init__(self):
+        super().__init__()
+        self._merge_pairs = ((" \n\n", 260), ("\n\n\n", 261), ("\n\n", 262))
+        self._merge_dec = {tid: txt for txt, tid in self._merge_pairs}
+        self._special_map = {"<|im_start|>": 256, "<|im_end|>": 257, "<think>": 258, "</think>": 259}
+        self._special_dec = {v: k for k, v in self._special_map.items()}
+
+    @property
+    def control_tokens(self) -> list[str]:
+        return list(self._special_map)
+
+    def encode(self, text: str, parse_special: bool = False, plain=()) -> list[int]:
+        out: list[int] = []
+        i, n = 0, len(text)
+        while i < n:
+            matched = False
+            if parse_special and not any(a <= i < b for a, b in plain):
+                for s, tid in self._special_map.items():
+                    if text.startswith(s, i):
+                        out.append(tid)
+                        i += len(s)
+                        matched = True
+                        break
+            if matched:
+                continue
+            for s, tid in self._merge_pairs:
+                if text.startswith(s, i):
+                    out.append(tid)
+                    i += len(s)
+                    matched = True
+                    break
+            if matched:
+                continue
+            out.extend(text[i].encode("utf-8"))
+            i += 1
+        return out
+
+    def encode_marked(self, text: str, parse_special: bool = False, plain=()):
+        return self.encode(text, parse_special=parse_special, plain=plain), []
+
+    def decode(self, ids: list[int], errors: str = "replace") -> str:
+        parts = []
+        buf = bytearray()
+        for tid in ids:
+            if tid in self._special_dec:
+                if buf:
+                    parts.append(buf.decode("utf-8", errors=errors))
+                    buf.clear()
+                parts.append(self._special_dec[tid])
+            elif tid in self._merge_dec:
+                if buf:
+                    parts.append(buf.decode("utf-8", errors=errors))
+                    buf.clear()
+                parts.append(self._merge_dec[tid])
+            else:
+                buf.append(tid)
+        if buf:
+            parts.append(buf.decode("utf-8", errors=errors))
+        return "".join(parts)
+
+    def token_bytes(self, tid: int) -> bytes:
+        if tid in self._special_dec:
+            return self._special_dec[tid].encode("utf-8")
+        if tid in self._merge_dec:
+            return self._merge_dec[tid].encode("utf-8")
+        return bytes([tid])
+
+
+class _WrapUpEngine:
+    """Two-pass mock engine recording exact live token IDs seen across passes."""
+
+    def __init__(self, tok, thought: str, answer: str):
+        self.tok = tok
+        self.thought = thought
+        self.answer = answer
+        self.max_context = 8192
+        self.can_hold = False
+        self.prompts: list[list[int]] = []
+        self.live: list[int] = []
+        self.last = None
+
+    def generate(self, prompt_ids, max_tokens, sampling=None, cancel=None, embeddings=None):
+        self.prompts.append(list(prompt_ids))
+        text = self.tok.decode(prompt_ids)
+        after_asst = text.rsplit("<|im_start|>assistant\n", 1)[-1]
+        if "</think>" in after_asst:
+            tail = after_asst.rsplit("</think>", 1)[-1]
+            rem = self.answer[len(tail):] if tail and self.answer.startswith(tail) else self.answer
+            reply = self.tok.encode(rem, parse_special=True)
+        else:
+            reply = self.tok.encode(self.thought + "</think><|im_end|>", parse_special=True)
+        out = reply[:max_tokens]
+        # Engine live holds prompt_ids + generated tokens excluding trailing <|im_end|>
+        self.live = list(prompt_ids) + [t for t in out if t != self.tok.encode("<|im_end|>", parse_special=True)[0]]
+        self.last = {"prompt": len(prompt_ids), "reused": 0, "read": len(prompt_ids), "generated": len(out)}
+        for t in out:
+            yield t
+
+
+class Qwen4WrapUpCacheContinuity(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tpl_path = Path(self._tmp.name) / "chat_template.jinja"
+        self.tpl_path.write_text(QWEN4_STRICT_TEMPLATE, encoding="utf-8")
+
+    def tearDown(self):
+        frontend.use_family(None)
+        self._tmp.cleanup()
+
+    def _run_two_turns(self, thought: str, budget: int, answer: str = "42<|im_end|>",
+                       tools=None, tool_choice=None):
+        tok = _MergeTokenizer()
+        eng = _WrapUpEngine(tok, thought, answer)
+        svc = Service(eng, tok, ChatTemplate(self.tpl_path))
+        svc.set_family("qwen4")
+        httpd = serve(svc, port=0)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        try:
+            body1 = {"model": "m", "messages": [{"role": "user", "content": "q1"}],
+                     "max_tokens": 500, "reasoning_budget_tokens": budget}
+            if tools is not None:
+                body1["tools"] = tools
+            if tool_choice is not None:
+                body1["tool_choice"] = tool_choice
+            req1 = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(body1).encode(),
+                                          headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req1, timeout=30) as r:
+                msg1 = json.loads(r.read().decode())["choices"][0]["message"]
+            turn1_live = list(eng.live)
+            turn1_passes = [list(p) for p in eng.prompts]
+
+            asst_msg = {"role": "assistant", "content": msg1.get("content") or "",
+                        "reasoning_content": msg1.get("reasoning_content") or ""}
+            if msg1.get("tool_calls"):
+                asst_msg["tool_calls"] = msg1["tool_calls"]
+            body2 = {"model": "m", "messages": [
+                {"role": "user", "content": "q1"},
+                asst_msg,
+                {"role": "user", "content": "q2"},
+            ], "max_tokens": 200}
+            if tools is not None:
+                body2["tools"] = tools
+            req2 = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(body2).encode(),
+                                          headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req2, timeout=30) as r:
+                r.read()
+            turn2_prompt = list(eng.prompts[len(turn1_passes)])
+            return tok, msg1, turn1_passes, turn1_live, turn2_prompt
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_wrap_up_preserves_exact_token_prefix_across_turns(self):
+        # 1) Normal punctuation cut: no trailing `\n` before </think> so `| trim` never breaks prefix cache.
+        tok, msg1, passes, live1, prompt2 = self._run_two_turns("Step one. Step two. More thinking.", budget=9)
+        self.assertEqual(len(passes), 2)
+        self.assertFalse(msg1["reasoning_content"].endswith("\n"), repr(msg1["reasoning_content"]))
+        self.assertEqual(prompt2[:len(live1)], live1,
+                         f"Turn 2 diverged from Turn 1 live:\nlive1={tok.decode(live1)!r}\np2   ={tok.decode(prompt2[:len(live1)])!r}")
+
+    def test_wrap_up_on_newline_cut_avoids_triple_newline_merge(self):
+        # 2) Cut lands on `\n`: wrap-up strips leading `\n\n` so `\n` + `\n\n` does not merge into `\n\n\n`.
+        tok, msg1, passes, live1, prompt2 = self._run_two_turns("Step one.\nStep two.", budget=10)
+        self.assertEqual(len(passes), 2)
+        self.assertEqual(prompt2[:len(live1)], live1)
+
+    def test_wrap_up_on_trailing_space_cut_merges_boundary_token(self):
+        # 3) Cut lands on `' '`: Pass 2 aligns `seg[-1] + wrap_up` into the merged `' \n\n'` token (260)
+        # while still reusing `passes[0] + seg[:-1]`, so Turn 2 hits 100% of live1.
+        tok, msg1, passes, live1, prompt2 = self._run_two_turns("Step one more thinking.", budget=9)
+        self.assertEqual(len(passes), 2)
+        # Pass 2 reuses everything before seg[-1] (passes[0] + 8 tokens)
+        self.assertEqual(passes[1][:len(passes[0]) + 8], passes[0] + tok.encode("Step one", parse_special=True))
+        self.assertIn(260, passes[1], "expected merged ' \\n\\n' token (260) in Pass 2 prompt")
+        self.assertEqual(prompt2[:len(live1)], live1)
+
+    def test_forced_tool_call_after_thinking_has_no_stray_newlines(self):
+        # 4) `opens` path (tool_choice="required") after natural `</think>` emits `<tool_call>\n` directly.
+        tools = [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}}}]
+        ans = "<tool_call>\n<function=bash>\n<parameter=cmd>\nls\n</parameter>\n</function>\n</tool_call><|im_end|>"
+        tok, msg1, passes, live1, prompt2 = self._run_two_turns("Short thought.", budget=100, answer=ans,
+                                                                 tools=tools, tool_choice="required")
+        self.assertEqual(len(passes), 2)
+        self.assertIn("</think><tool_call>\n", tok.decode(passes[1]))
+        self.assertNotIn("</think>\n", tok.decode(passes[1]))
+        self.assertEqual(prompt2[:len(live1)], live1)
 
 
 if __name__ == "__main__":

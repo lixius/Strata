@@ -6853,12 +6853,23 @@ class Service:
                                 budget = st["thinking_budget"] = None
                             wrap_up = getattr(parser, "wrap_up", None)
                             if wrap_up is None:
-                                wrap_up = (REASONING_WRAP_UP.replace("</think>\n\n", THINK_END)
-                                           if getattr(self.template, "_is_qwen4", False)
-                                           else REASONING_WRAP_UP)
+                                if getattr(self.template, "_is_qwen4", False):
+                                    # Qwen4's chat template renders `<think>{{ reasoning|trim }}</think>` with no
+                                    # newlines around `</think>`: leaving `\n` before `</think>` guarantees `|trim`
+                                    # strips it on the next turn and rewinds the live GDN state all the way back to
+                                    # the turn checkpoint. Strip leading `\n` when the cut already ends on a newline
+                                    # (or is empty) so BPE cannot merge `\n` + `\n\n` into `\n\n\n` on re-encode.
+                                    wrap_up = REASONING_WRAP_UP.replace("\n</think>\n\n", THINK_END)
+                                    if not tail or tail.endswith(("\n", "\r")):
+                                        wrap_up = wrap_up.lstrip("\n")
+                                else:
+                                    wrap_up = REASONING_WRAP_UP
                             text = wrap_up + opener + (force or "")
                         else:
-                            text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
+                            if getattr(self.template, "_is_qwen4", False) and not answered:
+                                text = force
+                            else:
+                                text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None
                         extra = self.tok.encode(text, parse_special=True)
                         short = getattr(parser, "wrap_up_short", None)
@@ -6870,18 +6881,30 @@ class Service:
                             print(f"[strata] thinking budget reached ({reached} tokens): wrapping up the thinking"
                                   + (" (a thinking turn the model opened again: the answer is opened too)" if opener else ""),
                                   flush=True)
+                        # On Qwen4, `seg[-1]` has not been evaluated into the engine's live state yet (live ends at
+                        # `prompt + seg[:-1]`). If `seg[-1] + text` merges across the BPE boundary (e.g. `' '` + `'\n\n'`
+                        # -> `' \n\n'`), feed the merged tokens to Pass 2 so the live session matches next-turn BPE.
+                        merged_tail = None
+                        if wrap and getattr(self.template, "_is_qwen4", False) and seg:
+                            last_piece = self.tok.decode([seg[-1]])
+                            cand = self.tok.encode(last_piece + text, parse_special=True)
+                            if cand != [seg[-1]] + extra and self.tok.decode(cand) == last_piece + text:
+                                merged_tail = cand
                         for t in extra:
                             n += 1
-                            raw_ids.append(t)
+                            if merged_tail is None:
+                                raw_ids.append(t)
                             thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
                             evs = cut(parser.feed(detok.push(t)))
                             self._note(n, evs, st, rate)
                             for ev in evs:
                                 yield "event", ev
+                        if merged_tail is not None:
+                            raw_ids[-1:] = merged_tail
                         if stops is not None and stops.hit is not None:
                             finish = "stop"
                             break
-                        prompt = prompt + seg + extra
+                        prompt = (prompt + seg[:-1] + merged_tail) if merged_tail is not None else (prompt + seg + extra)
                     if cancel.is_set():
                         finish = "cancel"
                     elif looped:
