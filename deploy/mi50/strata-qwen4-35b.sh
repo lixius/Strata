@@ -14,16 +14,17 @@
 #    ./strata-qwen4-35b.sh --preset q5-1m -d        # UD-Q5_K_XL + DFlash2 1M 原生满上下文零损 FP16 KV 流式档 (32K 驻显存 + 20 GiB 锁页内存)
 #    ./strata-qwen4-35b.sh --preset q4-mtp -d       # UD-Q4_K_XL + DFlash2/MTP 极速单路档 (余 >7.4 GiB 显存)
 #    ./strata-qwen4-35b.sh --preset q5-solo -d      # UD-Q5_K_XL 纯单路零投机档 (余 5.0 GiB 显存, 可扩 128K FP16)
-#    ./strata-qwen4-35b.sh --preset q4-p4 -d        # UD-Q4_K_XL 4路并发零损 FP16 KV 档 (~197 tok/s 聚合)
-#    ./strata-qwen4-35b.sh --preset q5-p4 -d        # UD-Q5_K_XL 4路并发高精度 K8T4 档 (~180 tok/s 聚合)
-#    ./strata-qwen4-35b.sh --preset q4-p8 -d        # UD-Q4_K_XL 8路并发吞吐档 (~238 tok/s 聚合)
+#    ./strata-qwen4-35b.sh --preset q5-p2 -d        # UD-Q5_K_XL 2路并发零损 FP16 + 批量 DFlash2 档 (单对话 231-298 零损, 双路 181-194 聚合)
+#    ./strata-qwen4-35b.sh --preset q4-p4 -d        # UD-Q4_K_XL 4路并发零损 FP16 + 批量 DFlash2 档 (~220-236 tok/s 聚合)
+#    ./strata-qwen4-35b.sh --preset q5-p4 -d        # UD-Q5_K_XL 4路并发高精度 K8T4 + 批量 DFlash2 档 (单对话 246, 四路 217-230 聚合)
+#    ./strata-qwen4-35b.sh --preset q4-p8 -d        # UD-Q4_K_XL 8路并发吞吐档 (~242-258 tok/s 聚合)
 #    ./strata-qwen4-35b.sh -H 0.0.0.0 -p 8082 -d    # 局域网监听（推荐设 API_KEY）
 #    ./strata-qwen4-35b.sh stop | status | logs [engine] | build
 #
 #  常用环境变量覆盖:
-#    PRESET=q5-mtp|q5-256k|q5-512k|q5-1m|q4-mtp|q5-solo|q4-solo|q4-p4|q5-p4|q4-p8
+#    PRESET=q5-mtp|q5-256k|q5-512k|q5-1m|q4-mtp|q5-solo|q4-solo|q5-p2|q4-p4|q5-p4|q4-p8
 #    CTX=65536|262144|524288|1048576  KV_TYPE=fp16|k8t4  KV_RESIDENT=0|32768 (0=全显存, >0=流式KV驻显存窗)
-#    DRAFTING=auto|dflash2|mtp|off (auto 在单路档优先启用 DFlash2 q4_0-selq4, 缺失时自动回退内置 blk.40 MTP)
+#    DRAFTING=auto|dflash2|mtp|off (auto 在单路与 P=2/4 档优先启用 DFlash2 q4_0-selq4, 缺失时单路回退 MTP / 多路回退 off)
 #    DF2_PACK_CTR=/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack
 #    DF2_VOCAB_CTR=/work/Strata-data/dflash2/qwen4_vocab_144k.bin (仅 DF2_HEAD=pruned 时生效)
 #    DRAFT_CONF=0.30  DF2_ATTN_MODE=causal|noncausal  DF2_PROB=1  DF2_HEAD=native|pruned (默认 native 全量 248K SoA 零漏词最优)
@@ -150,15 +151,27 @@ case "$PRESET" in
     [[ "$SPEC_SET" == "0" ]] && SPEC=4
     [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
     ;;
+  q5-p2)
+    [[ "$QUANT_SET" == "0" ]] && QUANT="q5_k_xl"
+    [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=2
+    [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="fp16"
+    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=0
+    [[ "$CTX_SET" == "0" ]] && CTX=65536
+    [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=1
+    [[ "$SPEC_SET" == "0" ]] && SPEC=8
+    [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
+    DF2_DEFAULT_SPEC=8
+    ;;
   q4-p4)
     [[ "$QUANT_SET" == "0" ]] && QUANT="q4_k_xl"
     [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=4
     [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="fp16"
     [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=0
     [[ "$CTX_SET" == "0" ]] && CTX=65536
-    [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=0
-    [[ "$SPEC_SET" == "0" ]] && SPEC=4
+    [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=1
+    [[ "$SPEC_SET" == "0" ]] && SPEC=8
     [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
+    DF2_DEFAULT_SPEC=8
     ;;
   q5-p4)
     [[ "$QUANT_SET" == "0" ]] && QUANT="q5_k_xl"
@@ -166,9 +179,10 @@ case "$PRESET" in
     [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="k8t4"
     [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=0
     [[ "$CTX_SET" == "0" ]] && CTX=65536
-    [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=0
-    [[ "$SPEC_SET" == "0" ]] && SPEC=4
+    [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=1
+    [[ "$SPEC_SET" == "0" ]] && SPEC=8
     [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
+    DF2_DEFAULT_SPEC=8
     ;;
   q4-p8)
     [[ "$QUANT_SET" == "0" ]] && QUANT="q4_k_xl"
@@ -181,7 +195,7 @@ case "$PRESET" in
     [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
     ;;
   *)
-    echo "Unknown PRESET: $PRESET (valid: q5-mtp, q5-256k, q5-512k, q5-1m, q4-mtp, q5-solo, q4-solo, q4-p4, q5-p4, q4-p8)" >&2
+    echo "Unknown PRESET: $PRESET (valid: q5-mtp, q5-256k, q5-512k, q5-1m, q4-mtp, q5-solo, q4-solo, q5-p2, q4-p4, q5-p4, q4-p8)" >&2
     exit 1 ;;
 esac
 
@@ -200,6 +214,7 @@ DF2_ATTN_MODE="${DF2_ATTN_MODE:-causal}"
 DF2_PROB="${DF2_PROB:-1}"
 DF2_HEAD="${DF2_HEAD:-native}"
 
+DF2_DEFAULT_SPEC="${DF2_DEFAULT_SPEC:-8}"
 ACTIVE_DRAFTER="off"
 ACTIVE_DF2_HEAD="native"
 ACTIVE_DF2_VOCAB=""
@@ -208,8 +223,10 @@ case "$DRAFTING" in
     if [[ "$USE_MTP" == "1" ]]; then
       if [[ "$ACTION" == "start" ]] && docker exec "$CTR_NAME" test -f "$DF2_PACK_CTR" 2>/dev/null; then
         ACTIVE_DRAFTER="dflash2"
-      else
+      elif [[ "$PARALLEL" -le 1 ]]; then
         ACTIVE_DRAFTER="mtp"
+      else
+        ACTIVE_DRAFTER="off"
       fi
     fi
     ;;
@@ -222,7 +239,7 @@ case "$DRAFTING" in
 esac
 if [[ "$ACTIVE_DRAFTER" == "dflash2" ]]; then
   if [[ "$SPEC_SET" == "0" ]]; then
-    SPEC=8
+    SPEC="$DF2_DEFAULT_SPEC"
   fi
   case "$DF2_HEAD" in
     auto)
