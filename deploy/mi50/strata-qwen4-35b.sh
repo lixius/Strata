@@ -25,7 +25,8 @@
 #    CTX=65536|262144|524288|1048576  KV_TYPE=fp16|k8t4  KV_RESIDENT=0|32768 (0=全显存, >0=流式KV驻显存窗)
 #    DRAFTING=auto|dflash2|mtp|off (auto 在单路档优先启用 DFlash2 q4_0-selq4, 缺失时自动回退内置 blk.40 MTP)
 #    DF2_PACK_CTR=/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack
-#    DRAFT_CONF=0.30  DF2_ATTN_MODE=causal|noncausal  DF2_PROB=1  DF2_HEAD=native
+#    DF2_VOCAB_CTR=/work/Strata-data/dflash2/qwen4_vocab_144k.bin (仅 DF2_HEAD=pruned 时生效)
+#    DRAFT_CONF=0.30  DF2_ATTN_MODE=causal|noncausal  DF2_PROB=1  DF2_HEAD=native|pruned (默认 native 全量 248K SoA 零漏词最优)
 #    SPEC=8 (DFlash2 默认 8, MTP 默认 3)  SPEC_COST=0|1  HC_Q8_MODE=4|1|2
 #    RAM+SSD 两级会话缓存 (默认全档开启, 与 Qwen3.8 独立目录互不覆盖):
 #      CONV_CACHE_MIB=32768  CONV_CACHE_SLOTS=48  CONV_SPILL_MIB=204800  CONV_SPILL_PERSIST=1
@@ -190,15 +191,18 @@ AUX_CPUS="${AUX_CPUS:-19,39}"
 VRAM_RESERVE_MIB="${VRAM_RESERVE_MIB:-656}"
 EXPERT_PROFILE="${EXPERT_PROFILE:-/work/run/qwen4-all-experts.bin}"
 
-# Speculative drafting: auto prefers RadixArk DFlash2 (q4_0-selq4, 242 MiB VRAM) when present, falling back to embedded blk.40 MTP (695 MiB)
+# Speculative drafting: auto prefers RadixArk DFlash2 (q4_0-selq4) when present, falling back to embedded blk.40 MTP (695 MiB)
 DRAFTING="${DRAFTING:-auto}"
 DF2_PACK_CTR="${DF2_PACK_CTR:-/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack}"
+DF2_VOCAB_CTR="${DF2_VOCAB_CTR:-/work/Strata-data/dflash2/qwen4_vocab_144k.bin}"
 DRAFT_CONF="${DRAFT_CONF:-0.30}"
 DF2_ATTN_MODE="${DF2_ATTN_MODE:-causal}"
 DF2_PROB="${DF2_PROB:-1}"
 DF2_HEAD="${DF2_HEAD:-native}"
 
 ACTIVE_DRAFTER="off"
+ACTIVE_DF2_HEAD="native"
+ACTIVE_DF2_VOCAB=""
 case "$DRAFTING" in
   auto)
     if [[ "$USE_MTP" == "1" ]]; then
@@ -216,8 +220,30 @@ case "$DRAFTING" in
     echo "Unknown DRAFTING: $DRAFTING (valid: auto, dflash2, mtp, off)" >&2
     exit 1 ;;
 esac
-if [[ "$ACTIVE_DRAFTER" == "dflash2" && "$SPEC_SET" == "0" ]]; then
-  SPEC=8
+if [[ "$ACTIVE_DRAFTER" == "dflash2" ]]; then
+  if [[ "$SPEC_SET" == "0" ]]; then
+    SPEC=8
+  fi
+  case "$DF2_HEAD" in
+    auto)
+      if [[ "$ACTION" == "start" ]] && [[ -n "$DF2_VOCAB_CTR" ]] && docker exec "$CTR_NAME" test -f "$DF2_VOCAB_CTR" 2>/dev/null; then
+        ACTIVE_DF2_HEAD="pruned"
+        ACTIVE_DF2_VOCAB="$DF2_VOCAB_CTR"
+      else
+        ACTIVE_DF2_HEAD="native"
+      fi
+      ;;
+    pruned)
+      ACTIVE_DF2_HEAD="pruned"
+      ACTIVE_DF2_VOCAB="$DF2_VOCAB_CTR"
+      ;;
+    native)
+      ACTIVE_DF2_HEAD="native"
+      ;;
+    *)
+      echo "Unknown DF2_HEAD: $DF2_HEAD (valid: auto, pruned, native)" >&2
+      exit 1 ;;
+  esac
 fi
 if [[ "$ACTIVE_DRAFTER" == "off" ]]; then
   USE_MTP=0
@@ -354,6 +380,8 @@ if "$ACTIVE_DRAFTER" == "dflash2":
         "--draft-fallback", "none",
         "--draft-conf", "$DRAFT_CONF",
     ]
+    if "$ACTIVE_DF2_VOCAB":
+        args += ["--mtp-draft-vocab", "$ACTIVE_DF2_VOCAB"]
 elif "$ACTIVE_DRAFTER" == "mtp":
     args += ["--mtp", "$MTP_CTR", "--mtp-hnorm", "stream"]
 
@@ -414,7 +442,7 @@ env = {
     "STRATA_DENSE_I8_MIN_N": "512",
     "STRATA_DENSE_I8_SLICE_MIB": "64",
     "STRATA_MTP_FULL_HEAD": "1",
-    "STRATA_DF2_HEAD": "$DF2_HEAD",
+    "STRATA_DF2_HEAD": "$ACTIVE_DF2_HEAD",
     "STRATA_DF2_PROB": "$DF2_PROB",
     "STRATA_DF2_ATTN_MODE": "$DF2_ATTN_MODE",
 }
@@ -460,7 +488,7 @@ fi
 
 DRAFTER_DESC="$ACTIVE_DRAFTER"
 if [[ "$ACTIVE_DRAFTER" == "dflash2" ]]; then
-  DRAFTER_DESC="dflash2(conf=${DRAFT_CONF},attn=${DF2_ATTN_MODE},prob=${DF2_PROB})"
+  DRAFTER_DESC="dflash2(head=${ACTIVE_DF2_HEAD},conf=${DRAFT_CONF},attn=${DF2_ATTN_MODE},prob=${DF2_PROB})"
 fi
 echo "Starting Qwen4-35B-A3B [preset=$PRESET quant=$QUANT P=$PARALLEL ctx=$CTX kv=$KV_TYPE kv_res=$KV_RESIDENT drafter=$DRAFTER_DESC spec=$SPEC hc_q8_mode=$HC_Q8_MODE conv_ram=${CONV_CACHE_MIB}MiB/${CONV_CACHE_SLOTS}slots spill=${CONV_SPILL_MIB}MiB(persist=$CONV_SPILL_PERSIST)] on http://${HOST}:${PORT}"
 if [[ "$DAEMON" == "1" ]]; then

@@ -5144,6 +5144,66 @@ __global__ void gfx906_q80_soa_gather_kernel(const uint8_t* __restrict__ w_soa, 
     memcpy(ob->qs + 16, blk + 1152 + lane * 16, 16);
 }
 
+__global__ void gfx906_q80_soa_to_soa_gather_kernel(const uint8_t* __restrict__ w_soa, int nb,
+                                                    const int32_t* __restrict__ ids, int64_t n_rows,
+                                                    uint8_t* __restrict__ dst_soa) {
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = n_rows * nb;
+    if (idx >= total) return;
+    const int64_t out_r = idx / nb;
+    const int kb = int(idx % nb);
+    const int src_r = ids[out_r];
+    const uint8_t* sblk = w_soa + (std::size_t(src_r >> 6) * std::size_t(nb) + std::size_t(kb)) * 2176u;
+    uint8_t* dblk = dst_soa + (std::size_t(out_r >> 6) * std::size_t(nb) + std::size_t(kb)) * 2176u;
+    const int sl = src_r & 63;
+    const int dl = int(out_r & 63);
+    memcpy(dblk + dl * 2, sblk + sl * 2, 2);
+    memcpy(dblk + 128 + dl * 16, sblk + 128 + sl * 16, 16);
+    memcpy(dblk + 1152 + dl * 16, sblk + 1152 + sl * 16, 16);
+}
+
+__global__ void gfx906_q6k_soa_to_soa_gather_kernel(const uint8_t* __restrict__ w_soa, int nb,
+                                                    const int32_t* __restrict__ ids, int64_t n_rows,
+                                                    uint8_t* __restrict__ dst_soa) {
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = n_rows * nb;
+    if (idx >= total) return;
+    const int64_t out_r = idx / nb;
+    const int kbx = int(idx % nb);
+    const int src_r = ids[out_r];
+    const uint8_t* sblk = w_soa + (std::size_t(src_r >> 6) * std::size_t(nb) + std::size_t(kbx)) * 13440u;
+    uint8_t* dblk = dst_soa + (std::size_t(out_r >> 6) * std::size_t(nb) + std::size_t(kbx)) * 13440u;
+    const int sl = src_r & 63;
+    const int dl = int(out_r & 63);
+    memcpy(dblk + dl * 2, sblk + sl * 2, 2);
+    memcpy(dblk + 128 + dl * 16, sblk + 128 + sl * 16, 16);
+    for (int p = 0; p < 4; ++p) {
+        const std::size_t base = 1152u + std::size_t(p) * 3072u;
+        memcpy(dblk + base + dl * 16, sblk + base + sl * 16, 16);
+        memcpy(dblk + base + 1024u + dl * 16, sblk + base + 1024u + sl * 16, 16);
+        memcpy(dblk + base + 2048u + dl * 16, sblk + base + 2048u + sl * 16, 16);
+    }
+}
+
+__global__ void gfx906_q5k_soa_to_soa_gather_kernel(const uint8_t* __restrict__ w_soa, int nb,
+                                                    const int32_t* __restrict__ ids, int64_t n_rows,
+                                                    uint8_t* __restrict__ dst_soa) {
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = n_rows * nb;
+    if (idx >= total) return;
+    const int64_t out_r = idx / nb;
+    const int kbx = int(idx % nb);
+    const int src_r = ids[out_r];
+    const uint8_t* sblk = w_soa + (std::size_t(src_r >> 6) * std::size_t(nb) + std::size_t(kbx)) * 11264u;
+    uint8_t* dblk = dst_soa + (std::size_t(out_r >> 6) * std::size_t(nb) + std::size_t(kbx)) * 11264u;
+    const int sl = src_r & 63;
+    const int dl = int(out_r & 63);
+    for (int c = 0; c < 11; ++c) {
+        const std::size_t off = std::size_t(c) * 1024u;
+        memcpy(dblk + off + dl * 16, sblk + off + sl * 16, 16);
+    }
+}
+
 bool head_soa_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                    int n_in, int n_out, int ncols, void* stream) {
     auto& reg = head_soa_registry();
@@ -5324,6 +5384,42 @@ bool native_head_soa_gather_rows(const void* dev_weights, const int32_t* ids_dev
     return true;
 #else
     (void) dev_weights; (void) ids_dev; (void) n_rows; (void) dst_gguf_dev; (void) stream;
+    return false;
+#endif
+}
+
+bool native_head_soa_gather_to_soa(const void* dev_weights, const int32_t* ids_dev, int64_t n_rows, void* dst_soa_dev,
+                                   void* stream) {
+#if defined(STRATA_HIP_GFX906)
+    auto& reg = head_soa_registry();
+    const auto it = reg.find(dev_weights);
+    if (it == reg.end() || !ids_dev || !dst_soa_dev || n_rows < 4096 || (n_rows % 64) != 0) return false;
+    const auto s = static_cast<cudaStream_t>(stream);
+    if (it->second.type == 8) {
+        const int nb32 = it->second.n_in / 32;
+        const int64_t total32 = n_rows * nb32;
+        const unsigned grid32 = unsigned((total32 + 255) / 256);
+        gfx906_q80_soa_to_soa_gather_kernel<<<grid32, 256, 0, s>>>(static_cast<const uint8_t*>(dev_weights), nb32,
+                                                                   ids_dev, n_rows, static_cast<uint8_t*>(dst_soa_dev));
+    } else if (it->second.type == 14) {
+        const int nb = it->second.n_in / 256;
+        const int64_t total = n_rows * nb;
+        const unsigned grid = unsigned((total + 255) / 256);
+        gfx906_q6k_soa_to_soa_gather_kernel<<<grid, 256, 0, s>>>(static_cast<const uint8_t*>(dev_weights), nb,
+                                                                 ids_dev, n_rows, static_cast<uint8_t*>(dst_soa_dev));
+    } else if (it->second.type == 13) {
+        const int nb = it->second.n_in / 256;
+        const int64_t total = n_rows * nb;
+        const unsigned grid = unsigned((total + 255) / 256);
+        gfx906_q5k_soa_to_soa_gather_kernel<<<grid, 256, 0, s>>>(static_cast<const uint8_t*>(dev_weights), nb,
+                                                                 ids_dev, n_rows, static_cast<uint8_t*>(dst_soa_dev));
+    } else {
+        return false;
+    }
+    launch_check();
+    return true;
+#else
+    (void) dev_weights; (void) ids_dev; (void) n_rows; (void) dst_soa_dev; (void) stream;
     return false;
 #endif
 }

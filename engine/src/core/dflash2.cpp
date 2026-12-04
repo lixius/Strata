@@ -58,7 +58,10 @@ Dflash2Drafter::~Dflash2Drafter() {
     for (int l = 0; l < kMaxLayers; ++l) { fr(kring_[l]); fr(vring_[l]); }
     fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_); fr(ao_); fr(o_);
     fr(gate_); fr(up_); fr(mlp_); fr(part_); fr(fn_); fr(logits_); fr(topval_); fr(hsel_); fr(toptok_); fr(topscratch_);
-    if (!dhead_shared_ && !blob_shared_) { fr(dvocab_); fr(dhead_); }
+    if (!dhead_shared_ && !blob_shared_) {
+        if (dhead_) kernels::native_head_soa_unregister(dhead_);
+        fr(dvocab_); fr(dhead_);
+    }
     if (h_meta_) cudaFreeHost(h_meta_);
     if (h_out_) cudaFreeHost(h_out_);
     if (cs_) cudaStreamDestroy(cs_);
@@ -554,8 +557,13 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
             return false;
         }
         cudaMemcpy(dv, vocab.data(), vocab.size() * 4, cudaMemcpyHostToDevice);
-        if (!kernels::native_head_soa_gather_rows(hw, dv, (int64_t) vocab.size(), dhead_, nullptr))
+        if (kernels::native_head_soa_enabled() && kernels::native_head_soa_eligible(head->type(), (int) N_, (int) vocab.size()) &&
+            kernels::native_head_soa_gather_to_soa(hw, dv, (int64_t) vocab.size(), dhead_, nullptr)) {
+            kernels::native_head_soa_register(dhead_, head->type(), (int) N_, (int) vocab.size());
+            std::fprintf(stderr, "strata dflash2: Stage 11.2 64-row SoA pruned draft head (%zu x %d)\n", vocab.size(), N_);
+        } else if (!kernels::native_head_soa_gather_rows(hw, dv, (int64_t) vocab.size(), dhead_, nullptr)) {
             kernels::gather_rows((const uint8_t*) hw, row_bytes, dv, (int64_t) vocab.size(), dhead_, nullptr);
+        }
         cudaDeviceSynchronize();
         cudaFree(dv);
         vram_ += (uint64_t) ((int64_t) vocab.size() * row_bytes);

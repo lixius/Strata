@@ -146,6 +146,9 @@ void native_head_soa_unregister(const void* dev_weights);
 bool native_head_soa_registered(const void* dev_weights);
 bool native_head_soa_gather_rows(const void* dev_weights, const int32_t* ids_dev, int64_t n_rows, void* dst_gguf_dev,
                                  void* stream);
+// Gather n_rows (multiple of 64) from a registered 64-row SoA head directly into a 64-row SoA draft head (0 extra bytes).
+bool native_head_soa_gather_to_soa(const void* dev_weights, const int32_t* ids_dev, int64_t n_rows, void* dst_soa_dev,
+                                   void* stream);
 
 void native_q8_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream);
