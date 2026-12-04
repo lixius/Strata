@@ -1,6 +1,6 @@
 # AMD Instinct MI50 (`gfx906`) × Qwen4-35B-A3B 实测评估与五大极限优化报告
 
-> **硬件环境**：AMD Instinct MI50 32 GiB HBM2 (`gfx906`, `pp_table` 超频 `1850/1175 MHz`, 实测 D2D `876.7 GB/s`, `FCLK 1278 MHz`) + Dual Xeon E5-2680 v4 + 123.4 GiB RAM + ROCm 7.14 Docker (`strata714`)  
+> **硬件环境**：AMD Instinct MI50 32 GiB HBM2 (`gfx906`, `pp_table` 超频 `1850/1175 MHz`, 实测 D2D `876.7 GB/s`, `FCLK 1278 MHz`) + Intel Xeon E5-2673 v4 @ 2.30GHz（单路 20 核 40 线程）+ 123 GiB RAM + ROCm 7.14 Docker (`strata714`)  
 > **目标模型**：`unsloth/Qwen4-35B-A3B-GGUF`（**`UD-Q4_K_XL`** 与 **`UD-Q5_K_XL`**），**10,240 / 10,240 全权重常驻 32 GiB HBM2 显存（0% CPU 专家未命中）**，Engram（`per_layer_token_embd.weight`）常驻主机内存（`--ple-io ram`）。  
 > **核心战绩（端到端 OpenAI HTTP Server 与 CLI 实测）**：
 > - **`UD-Q5_K_XL` + `RadixArk/Qwen4-35B-A3B-Dflash2`（推荐高精度极速甜点，`Q8_0` 词表头 + `Q5_K/Q6_K` 路由专家 + `242 MiB` DFlash2 `q4_0-selq4`）**：
