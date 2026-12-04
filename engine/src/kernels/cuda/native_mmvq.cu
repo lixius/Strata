@@ -3624,6 +3624,24 @@ template<typename F, int NCOLS>
 void wave_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    if constexpr (NCOLS > 8) {
+        if (g_mmvq_fast) {
+            bool fast_shape = false;
+            if constexpr (std::is_same_v<F, Q6KTraits> || std::is_same_v<F, Q4KTraits> ||
+                          std::is_same_v<F, Q5KTraits> || std::is_same_v<F, IQ4XSTraits>) {
+                fast_shape = (n_in == 2560 && n_out >= 512) || ((n_in % 2048) == 0 && n_out >= 1024);
+            } else if constexpr (std::is_same_v<F, SmallTraits<IQ4NLBlock, 4>>) {
+                fast_shape = (n_in == 640 && n_out >= 1024);
+            } else if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
+                fast_shape = (n_in == 640 && n_out >= 1024) || (n_in == 2560 && n_out >= 512 && n_out < 1024);
+            }
+            if (fast_shape) {
+                wave_launch_n<F, 8>(weights, x_q8_1, y, n_in, n_out, s);
+                wave_launch_n<F, NCOLS - 8>(weights, x + std::size_t(8) * (n_in / Q8K), y + std::size_t(8) * n_out, n_in, n_out, s);
+                return;
+            }
+        }
+    }
     if constexpr (NCOLS <= 8) {
         if (g_mmvq_fast) {
             if constexpr (std::is_same_v<F, Q6KTraits>) {
@@ -3696,7 +3714,7 @@ void wave_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in, 
     }
     if constexpr (B6X<F>::ok) {
         constexpr bool heavy = std::is_same_v<F, IQ4XSTraits> || std::is_same_v<F, Q5KTraits> || std::is_same_v<F, Q4KTraits>;
-        constexpr int R = (NCOLS <= 4) ? (heavy ? 2 : 4) : (NCOLS <= 8 ? 2 : (heavy ? 1 : 2));
+        constexpr int R = (NCOLS <= 4) ? (heavy ? 2 : 4) : (NCOLS <= 8 ? 2 : ((heavy || NCOLS >= 13) ? 1 : 2));
         if (n_out >= 1024) {
             const unsigned blocks = unsigned((std::size_t(n_out) + 4 * R - 1) / (4 * R));
             native_mmvq_wave_b6x_kernel<F, NCOLS, R><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
@@ -5297,6 +5315,13 @@ bool native_mmvq_pair2(int type1, const void* w1, int type2, const void* w2, con
 #if defined(STRATA_HIP_GFX906)
     auto ok_type = [](int t) { return t == 8 || t == 12 || t == 13 || t == 14 || t == 23; };
     if (!g_wave_off && g_mmvq_fast && ok_type(type1) && ok_type(type2) && n_in == 2560 && n_out >= 512 && n_out < 1024 &&
+        ncols > 8 && ncols <= STRATA_VERIFY_MAX_T && w1 && w2 && x_q8_1 && y1 && y2 && stream) {
+        const auto* x = static_cast<const Q81Block*>(x_q8_1);
+        return native_mmvq_pair2(type1, w1, type2, w2, x, y1, y2, n_in, n_out, 8, stream) &&
+               native_mmvq_pair2(type1, w1, type2, w2, x + std::size_t(8) * (n_in / Q8K),
+                                 y1 + std::size_t(8) * n_out, y2 + std::size_t(8) * n_out, n_in, n_out, ncols - 8, stream);
+    }
+    if (!g_wave_off && g_mmvq_fast && ok_type(type1) && ok_type(type2) && n_in == 2560 && n_out >= 512 && n_out < 1024 &&
         ncols >= 1 && ncols <= 8 && w1 && w2 && x_q8_1 && y1 && y2 && stream) {
         if ((type1 == 8 || type2 == 8) && !q8_packed_registry().empty() &&
             (q8_packed_registry().count(w1) || q8_packed_registry().count(w2)))
@@ -5338,6 +5363,13 @@ bool native_mmvq_pair2_nm(int type1, const void* w1, int n_out1, int type2, cons
 #if defined(STRATA_HIP_GFX906)
     auto ok_type = [](int t) { return t == 12 || t == 13 || t == 14 || t == 23; };
     if (!g_wave_off && g_mmvq_fast && ok_type(type1) && ok_type(type2) && n_in == 2560 &&
+        n_out1 >= 1024 && n_out2 >= 1024 && ncols > 8 && ncols <= STRATA_VERIFY_MAX_T && w1 && w2 && x_q8_1 && y1 && y2 && stream) {
+        const auto* x = static_cast<const Q81Block*>(x_q8_1);
+        return native_mmvq_pair2_nm(type1, w1, n_out1, type2, w2, n_out2, x, y1, y2, n_in, 8, stream) &&
+               native_mmvq_pair2_nm(type1, w1, n_out1, type2, w2, n_out2, x + std::size_t(8) * (n_in / Q8K),
+                                    y1 + std::size_t(8) * n_out1, y2 + std::size_t(8) * n_out2, n_in, ncols - 8, stream);
+    }
+    if (!g_wave_off && g_mmvq_fast && ok_type(type1) && ok_type(type2) && n_in == 2560 &&
         n_out1 >= 1024 && n_out2 >= 1024 && ncols >= 1 && ncols <= 8 && w1 && w2 && x_q8_1 && y1 && y2 && stream) {
         if ((type1 == 14 || type2 == 14) && !q6_packed_registry().empty() &&
             (q6_packed_registry().count(w1) || q6_packed_registry().count(w2)))
@@ -5376,7 +5408,7 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
                       int n_in, int n_out, int ncols, void* stream) {
 #if defined(STRATA_HIP_GFX906)
     if (!g_wave_off && g_mmvq_fast && (ggml_type == 8 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 23) &&
-        n_in == 2560 && n_out >= 512 && n_out < 1024 && ncols >= 1 && ncols <= 8) {
+        n_in == 2560 && n_out >= 512 && n_out < 1024 && ncols >= 1 && ncols <= STRATA_VERIFY_MAX_T) {
         return native_mmvq_pair2(ggml_type, w1, ggml_type, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream);
     }
     if (!g_wave_off) return false;

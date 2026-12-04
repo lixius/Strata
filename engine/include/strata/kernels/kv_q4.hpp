@@ -127,4 +127,32 @@ void kv_gather_turbo4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32
                            const int32_t* step, int64_t max_ids, const QsaShapes& s, uint16_t* k_scratch,
                            uint16_t* v_scratch, void* stream);
 
+/// Stage 12: multi-slot batched Q4_0 / Turbo4 / K8T4 KV appends (1 launch across up to kWindowMaxT rows).
+struct KvAppendQ4Slots {
+    uint8_t* k_q4[kWindowMaxT] = {};
+    uint8_t* v_q4[kWindowMaxT] = {};
+    const int32_t* page_table[kWindowMaxT] = {};
+    uint8_t* host_k_q4[kWindowMaxT] = {};
+    uint8_t* host_v_q4[kWindowMaxT] = {};
+    int n = 0;
+};
+void kv_append_q4_slots(const KvAppendQ4Slots& slots, const int32_t* steps, int step_stride,
+                        const float* kcur, const float* vcur, bool v_only, const QsaShapes& s, void* stream);
+void kv_append_turbo4_slots(const KvAppendQ4Slots& slots, const int32_t* steps, int step_stride,
+                            const float* kcur, const float* vcur, bool v_only, const QsaShapes& s, void* stream);
+
+/// Fused single-launch K8 (int8+fp16 scale) + V Turbo4 multi-slot append for `--kv k8t4` batch windows.
+struct KvAppendK8T4Slots {
+    int8_t* k_q[kWindowMaxT] = {};
+    uint16_t* k_scale[kWindowMaxT] = {};
+    uint8_t* v_q4[kWindowMaxT] = {};
+    const int32_t* page_table[kWindowMaxT] = {};
+    int8_t* host_k_q[kWindowMaxT] = {};
+    uint16_t* host_k_scale[kWindowMaxT] = {};
+    uint8_t* host_v_q4[kWindowMaxT] = {};
+    int n = 0;
+};
+void kv_append_k8t4_slots(const KvAppendK8T4Slots& slots, const int32_t* steps, int step_stride,
+                          const float* kcur, const float* vcur, const QsaShapes& s, void* stream);
+
 }  // namespace strata::kernels

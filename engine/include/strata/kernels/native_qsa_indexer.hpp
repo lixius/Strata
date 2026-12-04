@@ -1,6 +1,7 @@
 #pragma once
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/rope_scaling.hpp"
+#include "strata/kernels/window_limits.hpp"
 
 namespace strata::kernels {
 
@@ -65,5 +66,22 @@ void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_strid
                                             int pos_stride, int n_steps, int32_t pos_base, float epsilon,
                                             const QsaIndexerLayers& layers, int n_layers, const QsaShapes& shapes,
                                             int64_t max_cells, const RopeScaling& scaling, void* stream);
+
+/// Stage 12: multi-slot batched indexer append (+ optional tail snapshot) across up to kWindowMaxT distinct slots.
+struct QsaIndexerGroups {
+    float* tail[kWindowMaxT] = {};
+    float* dead[kWindowMaxT] = {};
+    float* pooled[kWindowMaxT] = {};
+    int32_t* block_pos[kWindowMaxT] = {};
+    float* tail_snap[kWindowMaxT] = {};   ///< optional: if non-null, snapshot tail BEFORE appending
+    int first[kWindowMaxT] = {};
+    int ntok[kWindowMaxT] = {};
+    int max_cells[kWindowMaxT] = {};
+    int n = 0;
+};
+void native_qsa_indexer_append_groups(const float* raw, const int32_t* relative_pos_device, int pos_stride,
+                                      int32_t pos_base, const float* gamma, float epsilon,
+                                      const QsaIndexerGroups& groups, const QsaShapes& shapes,
+                                      const RopeScaling& scaling, void* stream);
 
 } // namespace strata::kernels

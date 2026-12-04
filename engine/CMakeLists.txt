@@ -126,7 +126,7 @@ if(NOT STRATA_WINDOW_MAX_T STREQUAL "auto" AND NOT STRATA_WINDOW_MAX_T STREQUAL 
 endif()
 if(STRATA_ENABLE_HIP OR STRATA_ENABLE_CUDA)
   if(STRATA_WINDOW_MAX_T STREQUAL "auto")
-    if(STRATA_ENABLE_HIP)
+    if(STRATA_ENABLE_HIP OR STRATA_HIP_GFX906)
       set(_strata_window_max_t 16)
     else()
       set(_strata_window_max_t 8)

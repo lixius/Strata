@@ -2,6 +2,7 @@
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include "conversation_trace.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -120,6 +121,8 @@ bool conversation_state_sizes(const ModelGeometry& g, ConversationStateSizes& z,
     size_t recurrence = 0, convolution = 0;
     if (!product(recurrence, {(uint64_t) g.ssm_state_size, (uint64_t) g.ssm_v_heads, (uint64_t) g.ssm_state_size}) ||
         !product(convolution, {(uint64_t) g.ssm_conv_channels, (uint64_t) (g.ssm_d_conv - 1)}) ||
+        (strata::kernels::gdn_state_fp16_enabled() &&
+         ((recurrence = (size_t) strata::kernels::gdn_state_matrix_floats(g.ssm_state_size, g.ssm_v_heads)), false)) ||
         !add(recurrence, convolution) ||
         !product(z.gdn, {(uint64_t) g.n_gdn_layers(), recurrence, sizeof(float)}) ||
         !product(z.ple, {strata::kernels::NG_HIST, strata::kernels::NG_HC_DIM, sizeof(float)}) ||

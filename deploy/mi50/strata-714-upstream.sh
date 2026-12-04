@@ -3,10 +3,23 @@
 #  strata-714-upstream.sh — MI50 (gfx906) 上游 Strata 0.1.70+ 调优部署脚本
 #
 #  用法:
-#    ./strata-714-upstream.sh               # 前台启动（默认 iq3_s, 256K, KV流式32K, 127.0.0.1:8081）
-#    ./strata-714-upstream.sh -d            # 后台启动并等待 /health 就绪
-#    ./strata-714-upstream.sh -H 0.0.0.0 -d # 局域网监听（推荐设置 API_KEY）
+#    ./strata-714-upstream.sh                              # 前台启动（默认 solo: PARALLEL=1, iq3_s, 256K, FP16 KV流式32K）
+#    ./strata-714-upstream.sh -d                           # 后台启动并等待 /health 就绪
+#    ./strata-714-upstream.sh --preset agent-fp16 -d       # 4路纯零损 FP16 均衡档 (P=4, fp16, res=8K)
+#    ./strata-714-upstream.sh --preset agent-compact -d    # 4路高专家槽甜点档 (P=4, k8t4, res=8K, GDN_STATE_FP16=1)
+#    ./strata-714-upstream.sh --preset swarm -d            # 8路蜂群极限档 (P=8, k8t4, res=4K, GDN_STATE_FP16=1)
+#    ./strata-714-upstream.sh --preset swarm12 -d          # 12路蜂群档 (P=12, k8t4, res=4K, GDN_STATE_FP16=1)
+#    ./strata-714-upstream.sh --preset swarm16 -d          # 16路蜂群极限档 (P=16, k8t4, res=4K, GDN_STATE_FP16=1)
+#    ./strata-714-upstream.sh -H 0.0.0.0 -d                # 局域网监听（推荐设置 API_KEY）
 #    ./strata-714-upstream.sh stop | status | logs [engine] | build | perf-max | dpm-high
+#
+#  Stage 12 并发预设档位 (PRESET=... 或 --preset ... 或直接 PARALLEL=1..16):
+#    solo            : PARALLEL=1,  KV_TYPE=fp16, KV_RESIDENT=32768, GDN_STATE_FP16=0  (默认: 单人满血零损 DFlash2, ~13,119 专家槽)
+#    agent-fp16      : PARALLEL=4,  KV_TYPE=fp16, KV_RESIDENT=8192,  GDN_STATE_FP16=0  (日常4路纯零损 FP16 均衡档)
+#    agent-compact   : PARALLEL=4,  KV_TYPE=k8t4, KV_RESIDENT=8192,  GDN_STATE_FP16=1  (日常4路高专家槽甜点档, ~12,300+ 专家槽)
+#    swarm / swarm8  : PARALLEL=8,  KV_TYPE=k8t4, KV_RESIDENT=4096,  GDN_STATE_FP16=1  (8路蜂群高吞吐档, DF2=0 + SELF_COMMIT=1)
+#    swarm12         : PARALLEL=12, KV_TYPE=k8t4, KV_RESIDENT=4096,  GDN_STATE_FP16=1  (12路蜂群档, 原生16行宽窗口)
+#    swarm16         : PARALLEL=16, KV_TYPE=k8t4, KV_RESIDENT=4096,  GDN_STATE_FP16=1  (16路蜂群极限档, 原生16行宽窗口)
 #
 #  常用环境变量覆盖:
 #    QUANT=iq3_s  CTX=262144  KV_TYPE=fp16|int8|k8t4|turbo4 (默认 fp16 零损 KV; k8t4/turbo4 为显式 opt-in 4-bit FWHT+Lloyd-Max KV)  KV_RESIDENT=32768  PORT=8081  HOST=127.0.0.1
@@ -33,11 +46,95 @@ CTR_NAME="${CTR_NAME:-strata714}"
 IMAGE="${IMAGE:-mixa3607/rocm-gfx906:7.14-complete}"
 MODELS_HOST="${MODELS_HOST:-$WORK_ROOT/models}"
 
+# Pre-scan --preset / -P from CLI args so preset defaults apply before derived variables.
+_prev=""
+for _arg in "$@"; do
+  if [[ "$_prev" == "--preset" ]]; then PRESET="$_arg"; _prev=""; continue; fi
+  if [[ "$_prev" == "-P" || "$_prev" == "--parallel" ]]; then PARALLEL="$_arg"; _prev=""; continue; fi
+  case "$_arg" in
+    --preset=*) PRESET="${_arg#*=}" ;;
+    --parallel=*) PARALLEL="${_arg#*=}" ;;
+    --preset|-P|--parallel) _prev="$_arg" ;;
+  esac
+done
+
 QUANT="${QUANT:-iq3_s}"
-CTX="${CTX:-262144}"
+CTX_SET=0; [[ -n "${CTX:-}" ]] && CTX_SET=1
+PRESET="${PRESET:-}"
+PARALLEL_SET=0; [[ -n "${PARALLEL:-}" ]] && PARALLEL_SET=1
 KV_TYPE_SET=0; [[ -n "${KV_TYPE:-}" ]] && KV_TYPE_SET=1
+KV_RESIDENT_SET=0; [[ -n "${KV_RESIDENT:-}" ]] && KV_RESIDENT_SET=1
+GDN_STATE_FP16_SET=0; [[ -n "${GDN_STATE_FP16:-}" ]] && GDN_STATE_FP16_SET=1
+
+case "$PRESET" in
+  ""|solo|default)
+    PARALLEL="${PARALLEL:-1}"
+    ;;
+  agent-fp16|balanced-fp16)
+    [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=4
+    [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE=fp16
+    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=8192
+    [[ "$GDN_STATE_FP16_SET" == "0" ]] && GDN_STATE_FP16=0
+    ;;
+  agent-compact|balanced-compact|agent)
+    [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=4
+    [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE=k8t4
+    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=8192
+    [[ "$GDN_STATE_FP16_SET" == "0" ]] && GDN_STATE_FP16=1
+    ;;
+  swarm|swarm8)
+    [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=8
+    [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE=k8t4
+    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=4096
+    [[ "$GDN_STATE_FP16_SET" == "0" ]] && GDN_STATE_FP16=1
+    ;;
+  swarm12)
+    [[ "$CTX_SET" == "0" ]] && CTX=131072
+    [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=12
+    [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE=k8t4
+    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=4096
+    [[ "$GDN_STATE_FP16_SET" == "0" ]] && GDN_STATE_FP16=1
+    ;;
+  swarm16)
+    [[ "$CTX_SET" == "0" ]] && CTX=131072
+    [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=16
+    [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE=k8t4
+    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=4096
+    [[ "$GDN_STATE_FP16_SET" == "0" ]] && GDN_STATE_FP16=1
+    ;;
+  *)
+    echo "Unknown PRESET: $PRESET (valid: solo, agent-fp16, agent-compact, swarm, swarm12, swarm16)" >&2
+    exit 1
+    ;;
+esac
+
+# Smart defaults when PARALLEL>=2 is passed directly without PRESET
+if [[ "$PARALLEL" -ge 5 ]]; then
+  [[ "$KV_TYPE_SET" == "0" && -z "${KV_TYPE:-}" ]] && KV_TYPE=k8t4
+  [[ "$KV_RESIDENT_SET" == "0" && -z "${KV_RESIDENT:-}" ]] && KV_RESIDENT=4096
+  [[ "$GDN_STATE_FP16_SET" == "0" && -z "${GDN_STATE_FP16:-}" ]] && GDN_STATE_FP16=1
+elif [[ "$PARALLEL" -ge 2 ]]; then
+  [[ "$KV_TYPE_SET" == "0" && -z "${KV_TYPE:-}" ]] && KV_TYPE=k8t4
+  [[ "$KV_RESIDENT_SET" == "0" && -z "${KV_RESIDENT:-}" ]] && KV_RESIDENT=8192
+  [[ "$GDN_STATE_FP16_SET" == "0" && -z "${GDN_STATE_FP16:-}" ]] && GDN_STATE_FP16=1
+fi
+
 KV_TYPE="${KV_TYPE:-fp16}"
+CTX="${CTX:-262144}"
 KV_RESIDENT="${KV_RESIDENT:-32768}"
+
+# Stage 12 multi-slot batch & fast cross-slot checkpoint/copy stack
+BATCH_DF2="${BATCH_DF2:-0}"
+BATCH_SELF_COMMIT="${BATCH_SELF_COMMIT:-1}"
+BATCH_GDN_GROUPS="${BATCH_GDN_GROUPS:-1}"
+BATCH_ATTN_ROWS="${BATCH_ATTN_ROWS:-1}"
+QSA_SLOTS="${QSA_SLOTS:-1}"
+BATCH_QSA_STREAM_OPT="${BATCH_QSA_STREAM_OPT:-1}"
+CKPT_POOL="${CKPT_POOL:-1}"
+CKPT_POOL_READY="${CKPT_POOL_READY:-4}"
+SLOT_CKPT_MOVE="${SLOT_CKPT_MOVE:-1}"
+SLOT_COPY_DIRECT="${SLOT_COPY_DIRECT:-1}"
+SLOT_COPY_BATCHSYNC="${SLOT_COPY_BATCHSYNC:-1}"
 PORT="${PORT:-8081}"
 HOST="${HOST:-127.0.0.1}"
 API_KEY="${API_KEY:-}"
@@ -240,9 +337,19 @@ ensure_container() {
 }
 
 stop_srv() {
-  docker exec "$CTR_NAME" pkill -f 'serve.server' >/dev/null 2>&1 || true
-  docker exec "$CTR_NAME" pkill -f 'build-714/strata' >/dev/null 2>&1 || true
-  sleep 1
+  docker exec "$CTR_NAME" pkill -TERM -f 'serve.server' >/dev/null 2>&1 || true
+  docker exec "$CTR_NAME" pkill -TERM -f 'build-714/strata' >/dev/null 2>&1 || true
+  for _ in $(seq 1 20); do
+    if ! docker exec "$CTR_NAME" pgrep -f 'serve.server|build-714/strata' >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.5
+  done
+  if docker exec "$CTR_NAME" pgrep -f 'serve.server|build-714/strata' >/dev/null 2>&1; then
+    docker exec "$CTR_NAME" pkill -KILL -f 'serve.server' >/dev/null 2>&1 || true
+    docker exec "$CTR_NAME" pkill -KILL -f 'build-714/strata' >/dev/null 2>&1 || true
+    sleep 1
+  fi
   echo "Stopped Strata server (if running)."
 }
 
@@ -353,8 +460,23 @@ cfg = {
     "STRATA_DF2_PROB_DT": "${DF2_PROB_DT}",
     "STRATA_DF2_MIN_T": "${DF2_MIN_T}",
     "STRATA_DF2_LOOKUP_SKIP": "${DF2_LOOKUP_SKIP}",
+    "STRATA_CKPT_POOL": "${CKPT_POOL}",
+    "STRATA_CKPT_POOL_READY": "${CKPT_POOL_READY}",
+    "STRATA_SLOT_CKPT_MOVE": "${SLOT_CKPT_MOVE}",
+    "STRATA_SLOT_COPY_DIRECT": "${SLOT_COPY_DIRECT}",
+    "STRATA_SLOT_COPY_BATCHSYNC": "${SLOT_COPY_BATCHSYNC}",
   }
 }
+if int("${PARALLEL}") >= 2:
+  cfg["args"].extend(["--batch", "${PARALLEL}"])
+  cfg["env"].update({
+    "STRATA_BATCH_DF2": "${BATCH_DF2}",
+    "STRATA_BATCH_SELF_COMMIT": "${BATCH_SELF_COMMIT}",
+    "STRATA_BATCH_GDN_GROUPS": "${BATCH_GDN_GROUPS}",
+    "STRATA_BATCH_ATTN_ROWS": "${BATCH_ATTN_ROWS}",
+    "STRATA_QSA_SLOTS": "${QSA_SLOTS}",
+    "STRATA_BATCH_QSA_STREAM_OPT": "${BATCH_QSA_STREAM_OPT}",
+  })
 if "${BIT_EXACT}" == "1":
   cfg["env"]["STRATA_BIT_EXACT"] = "1"
 if "${EXPERT_PROFILE_SAVE}" == "1":
@@ -449,6 +571,10 @@ while [[ $# -gt 0 ]]; do
     -p) PORT="$2"; shift 2 ;;
     -q) QUANT="$2"; shift 2 ;;
     -c) CTX="$2"; shift 2 ;;
+    --preset) PRESET="$2"; shift 2 ;;
+    --preset=*) PRESET="${1#*=}"; shift ;;
+    -P|--parallel) PARALLEL="$2"; shift 2 ;;
+    --parallel=*) PARALLEL="${1#*=}"; shift ;;
     engine) LOG_TARGET="engine"; shift ;;
     *) echo "Unknown arg: $1"; exit 1 ;;
   esac
@@ -557,7 +683,7 @@ case "$CMD" in
     if [[ "$DETACH" == "1" ]]; then
       nohup "${DOCKER_CMD[@]}" >"$SRV_LOG" 2>&1 </dev/null &
       echo "Started Strata in background (log: $SRV_LOG, engine: $ENG_LOG_HOST)"
-      for _ in $(seq 1 120); do
+      for _ in $(seq 1 240); do
         if curl -fsS "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
           echo "Ready! http://$HOST:$PORT/health"
           exit 0

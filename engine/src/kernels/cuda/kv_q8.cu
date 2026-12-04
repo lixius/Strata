@@ -73,6 +73,48 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
     }
 }
 
+template <bool K_ONLY>
+__global__ void kv_append_q8_slots_kernel(KvAppendQ8Slots slots, const int32_t* __restrict__ steps, int step_stride,
+                                          const float* __restrict__ kcur, const float* __restrict__ vcur, int cur_stride,
+                                          int kv_heads, int head_dim, int page_size) {
+    const int j = K_ONLY ? (int) blockIdx.z : (int) (blockIdx.z >> 1);
+    if (j >= slots.n) return;
+    const bool is_v = K_ONLY ? false : ((blockIdx.z & 1) == 1);
+    const long long pos = (long long) __ldg(steps + (size_t) j * step_stride + kStepPos);
+    const int h = blockIdx.x, g = blockIdx.y, t = threadIdx.x;
+    const int groups = head_dim / KV_Q8_GROUP;
+    const float* cur = (is_v ? vcur : kcur) + (size_t) j * cur_stride;
+    const float x = cur[h * head_dim + g * KV_Q8_GROUP + t];
+    float a = fabsf(x);
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    __shared__ float warp_max[2];
+    if ((t & 31) == 0) warp_max[t >> 5] = a;
+    __syncthreads();
+    const float amax = fmaxf(warp_max[0], warp_max[1]);
+    const uint16_t sbits = f16_from_f32(amax / 127.0f);
+    const float sf = f32_from_f16(sbits);
+    int q = 0;
+    if (sf > 0.0f) {
+        q = __float2int_rn(x / sf);
+        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    }
+    const long long page = (long long) slots.page_table[j][pos / page_size];
+    if (page >= 0) {
+        const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+        int8_t* dst_q = is_v ? slots.v_q[j] : slots.k_q[j];
+        uint16_t* dst_s = is_v ? slots.v_scale[j] : slots.k_scale[j];
+        dst_q[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+        if (t == 0) dst_s[row * groups + g] = sbits;
+    }
+    int8_t* h_q = is_v ? slots.host_v_q[j] : slots.host_k_q[j];
+    if (h_q != nullptr) {
+        uint16_t* h_s = is_v ? slots.host_v_scale[j] : slots.host_k_scale[j];
+        const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+        h_q[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+        if (t == 0) h_s[row * groups + g] = sbits;
+    }
+}
+
 // One thread = 4 consecutive values of one cell and head (as the FP16 gather does with uint2).  This is the gather
 // the ready-made engine runs; the experimental build's 8-wide kernel is below it.
 __global__ void kv_gather_q8_kernel(const int8_t* __restrict__ k_q, const int8_t* __restrict__ v_q,
@@ -200,6 +242,27 @@ void kv_append_q8_steps(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v
         k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
         (int) s.page_size, host ? *host : KvHostPools{}, step_stride, cur_stride);
     check("kv_append_q8 (steps) launch");
+}
+
+void kv_append_q8_slots(const KvAppendQ8Slots& slots, const int32_t* steps, int step_stride,
+                        const float* kcur, const float* vcur, int cur_stride, bool k_only,
+                        const QsaShapes& s, void* stream) {
+    validate(s, "kv_append_q8_slots");
+    if (slots.n < 1) return;
+    if (slots.n > kWindowMaxT) {
+        std::fprintf(stderr, "kv_append_q8_slots: n=%d exceeds %d\n", slots.n, kWindowMaxT);
+        std::exit(1);
+    }
+    if (k_only) {
+        const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), (unsigned) slots.n);
+        kv_append_q8_slots_kernel<true><<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
+            slots, steps, step_stride, kcur, vcur, cur_stride, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
+    } else {
+        const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), (unsigned) (2 * slots.n));
+        kv_append_q8_slots_kernel<false><<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
+            slots, steps, step_stride, kcur, vcur, cur_stride, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
+    }
+    check("kv_append_q8_slots launch");
 }
 
 void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_scale, const uint16_t* v_scale,

@@ -89,6 +89,7 @@
 
 #include "strata/core/geometry.hpp"
 
+#include "strata/kernels/window_limits.hpp"
 #include <cstdint>
 
 namespace strata::kernels {
@@ -375,5 +376,17 @@ void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tabl
 void kv_append_fp16_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* steps,
                           int step_stride, const float* kcur, const float* vcur, int row_stride, int n_tok,
                           const QsaShapes& s, void* stream, const KvHostPools* host = nullptr);
+
+/// Stage 12: multi-slot batched FP16 KV append (1 launch across up to kWindowMaxT rows, incl. pinned host mirror).
+struct KvAppendFp16Slots {
+    uint16_t* k_pool[kWindowMaxT] = {};
+    uint16_t* v_pool[kWindowMaxT] = {};
+    const int32_t* page_table[kWindowMaxT] = {};
+    uint16_t* host_k[kWindowMaxT] = {};
+    uint16_t* host_v[kWindowMaxT] = {};
+    int n = 0;
+};
+void kv_append_fp16_slots(const KvAppendFp16Slots& slots, const int32_t* steps, int step_stride,
+                          const float* kcur, const float* vcur, int row_stride, const QsaShapes& s, void* stream);
 
 }  // namespace strata::kernels

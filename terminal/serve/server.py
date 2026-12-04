@@ -4535,7 +4535,7 @@ class Service:
         self._reply_cache_lock = threading.Lock()
         self._reply_cache: collections.OrderedDict = collections.OrderedDict()
         self._prepared_prompts: collections.OrderedDict = collections.OrderedDict()
-        self._reply_cache_keep = max(32, (conversation_slots(engine) or 8) * 4)
+        self._reply_cache_keep = max(64, (conversation_slots(engine) or 8) * 4, (getattr(engine, "batch", 0) or 0) * 8)
         im_end_toks = tokenizer.encode(IM_END, parse_special=True) if hasattr(tokenizer, "encode") else ()
         self._im_end_id = im_end_toks[0] if len(im_end_toks) == 1 else None
         vs_toks = tokenizer.encode(VISION_START, parse_special=True) if hasattr(tokenizer, "encode") else ()
@@ -5702,8 +5702,9 @@ class Service:
         n = len(ids)
         if n == 0:
             return (0, 0, 0, 0)
-        sample = tuple(ids[:8]) + tuple(ids[-16:])
-        return (n, int(ids[0]), int(ids[-1]), hash(sample))
+        # Hash all token IDs so concurrent subagents sharing a long system prompt
+        # and sending equal-length turns with the same template suffix never collide.
+        return (n, int(ids[0]), int(ids[-1]), hash(tuple(ids)))
 
     def _note_prepared_prompt(self, run_ids: list[int], prompt: str, plain, encoded_ids: list[int]) -> None:
         if not self.exact_reply_cache or not run_ids:

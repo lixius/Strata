@@ -5,6 +5,7 @@
 #include "strata/core/progress.hpp"
 
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
@@ -36,7 +37,7 @@ uint64_t align_up(uint64_t n, uint64_t a) { return (n + a - 1) / a * a; }
 /// `GdnBuffers::state`/`conv_state` point INTO that carve, so a session with 36 GDN layers has to give each one
 /// its own - they cannot share, because the recurrence is the whole point.
 uint64_t gdn_state_floats(const ModelGeometry& g) {
-    return (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
+    return strata::kernels::gdn_state_matrix_floats(g.ssm_state_size, g.ssm_v_heads) +
            (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
 }
 
@@ -183,7 +184,7 @@ void gdn_point_at(const ModelGeometry& g, int64_t layer, SessionState& s) {
     int64_t gdn_index = 0;
     for (int64_t l = 0; l < layer; ++l) if (!is_qsa_layer(g, l)) ++gdn_index;
     s.gdn.state = s.gdn_state + (size_t) (gdn_index - s.gdn_ord0) * gdn_state_floats(g);
-    s.gdn.conv_state = s.gdn.state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+    s.gdn.conv_state = s.gdn.state + strata::kernels::gdn_state_matrix_floats(g.ssm_state_size, g.ssm_v_heads);
 }
 
 /// The per-token staging every QSA layer's captured H2D reads FROM.  Must run before each replay: the graphs
@@ -811,7 +812,7 @@ bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t po
         // every layer start from the previous layer's recurrence, which produces a perfectly finite answer.
         if (!is_qsa_layer(g, l)) {
             s.gdn.state = s.gdn_state + (size_t) gdn_index * gdn_state_floats(g);
-            s.gdn.conv_state = s.gdn.state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+            s.gdn.conv_state = s.gdn.state + strata::kernels::gdn_state_matrix_floats(g.ssm_state_size, g.ssm_v_heads);
             ++gdn_index;
         }
 

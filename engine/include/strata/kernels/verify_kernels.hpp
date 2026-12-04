@@ -17,6 +17,7 @@
 #include "strata/kernels/window_limits.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 
 namespace strata::kernels {
 
@@ -35,6 +36,15 @@ inline constexpr int kVerifyLongT = kVerifyMaxT > kVerifyNarrowT ? kVerifyMaxT :
 /// `fused_gdn_conv_l2` per token.
 void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
                        int qk_heads, float eps, int n_tok, void* stream, int t_begin = 0, bool commit = false);
+/// Stage 12: multi-slot batched gdn_conv_l2_multi (up to kVerifyMaxT slot groups in one launch, bitwise exact).
+struct GdnConvGroups {
+    float* history[kVerifyMaxT] = {};
+    int first[kVerifyMaxT] = {};
+    int ntok[kVerifyMaxT] = {};
+    int n = 0;
+};
+void gdn_conv_l2_groups(const GdnConvGroups& groups, const float* qkv, const float* conv_w, float* h, int channels,
+                        int qk_heads, float eps, bool commit, void* stream);
 /// history <- the last 3 entries of [history | qkv_0 .. qkv_{n-1}], n = *n_keep (0 leaves it as it was).
 void gdn_conv_commit(float* history, const float* qkv, int channels, const int32_t* n_keep, void* stream);
 /// alpha/beta for T columns of x (T, n_embd): gate (T, h_v), beta (T, h_v).  Bitwise `fused_gdn_ab` per column.
@@ -51,17 +61,18 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 /// Batch windows: up to 8 slot groups in one launch - group i is rows [first[i], first[i] + ntok[i]) of the
 /// window's buffers, recurring over its own slot's state[i] (and committing keep[i] tokens when keep is given).
 struct GdnGroups {
-    float* state[8] = {};
-    const int32_t* keep[8] = {};
-    int first[8] = {};
-    int ntok[8] = {};
+    float* state[kVerifyMaxT] = {};
+    const int32_t* keep[kVerifyMaxT] = {};
+    int first[kVerifyMaxT] = {};
+    int ntok[kVerifyMaxT] = {};
     int n = 0;
 };
-/// gdn_step_norm_multi over several slots' groups at once (the generic kernel, grid.y = group; per group the
-/// same arithmetic as one call each: bit-identical).  `commit`: every group keeps *keep[i] tokens, no outputs used.
+/// gdn_step_norm_multi over several slots' groups at once (grid.y = group).
+/// `commit`: every group keeps *keep[i] tokens and writes updated state.
+/// `xq_out` (optional, STRATA_QFUSE=1): writes q8_1 rows at each group's `first[i]` row offset.
 void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
                           const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, bool commit,
-                          void* stream);
+                          void* stream, void* xq_out = nullptr);
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr);
@@ -74,10 +85,32 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
 bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
                        const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
                        int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream);
-/// Track-2 opt-in (STRATA_GDN_STATE_FP16=1, default OFF): per-(head, col) dynamically scaled FP16 GDN state stored
-/// in-place in the first half of the existing 3.00 MiB/layer gdn_state buffer (+0 B per-session VRAM, halves decode
-/// verify/commit state traffic 324 -> 164 MiB/step). Pack after prefill recurrence, unpack before incremental prefill.
-bool gdn_state_fp16_enabled();
+/// Track-2 opt-in (STRATA_GDN_STATE_FP16=1, default OFF): per-(head, col) dynamically scaled FP16 GDN state.
+/// Stage 12: SessionState natively allocates half-size state (S*h_v*S/2 + h_v*S floats = 1.523 MiB/layer vs 3.00 MiB),
+/// reclaiming ~53 MiB/slot VRAM and halving decode HBM2 state traffic.
+inline bool gdn_state_fp16_enabled() {
+#if defined(STRATA_HIP_GFX906)
+    static const bool on = [] {
+        const char* be = std::getenv("STRATA_BIT_EXACT");
+        if (be && be[0] == '1') return false;
+        const char* e = std::getenv("STRATA_GDN_STATE_FP16");
+        return e && e[0] == '1';
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+inline uint64_t gdn_state_matrix_floats(int64_t ssm_state_size, int64_t ssm_v_heads) {
+    if (gdn_state_fp16_enabled()) {
+        return ((uint64_t) ssm_state_size * (uint64_t) ssm_v_heads * (uint64_t) ssm_state_size) / 2 +
+               (uint64_t) ssm_v_heads * (uint64_t) ssm_state_size;
+    }
+    return (uint64_t) ssm_state_size * (uint64_t) ssm_v_heads * (uint64_t) ssm_state_size;
+}
+float* gdn_fp16_prefill_scratch(int64_t ssm_state_size, int64_t ssm_v_heads);
+void gdn_state_pack_fp16_from(const float* src_f32, float* dst_packed, int h_v, void* stream);
+void gdn_state_unpack_fp16_to(const float* src_packed, float* dst_f32, int h_v, void* stream);
 void gdn_state_pack_fp16(float* state, int h_v, void* stream);
 void gdn_state_unpack_fp16(float* state, int h_v, void* stream);
 /// (xq_out, S26 STRATA_QFUSE: also write the q8_1 image of output rows [t_out_begin, n_tok) there - the bytes

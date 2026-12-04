@@ -1,6 +1,7 @@
 // src/kernels/cuda/kv_q4.cu - see include/strata/kernels/kv_q4.hpp. Q4_0 KV with Walsh-Hadamard rotation
 // (from PR #21 by code-martin; KV-streaming integration and the deterministic group maximum added on merge).
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_stream.hpp"
 
@@ -147,6 +148,130 @@ __global__ void kv_append_turbo4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __r
         if (t == 0) blk->norm = nh;
         blk->qs[t] = b0;
         blk->qs[t + 32] = b1;
+    }
+}
+
+template <bool V_ONLY>
+__global__ void kv_append_turbo4_slots_kernel(KvAppendQ4Slots slots, const int32_t* __restrict__ steps, int step_stride,
+                                              const float* __restrict__ kcur, const float* __restrict__ vcur,
+                                              int kv_heads, int head_dim, int page_size) {
+    const int step_idx = V_ONLY ? (int) blockIdx.z : (int) (blockIdx.z >> 1);
+    if (step_idx >= slots.n) return;
+    const bool is_v = V_ONLY ? true : ((blockIdx.z & 1) == 1);
+    const long long pos = (long long) __ldg(steps + (long long) step_idx * step_stride + kStepPos);
+    const int h = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
+    const long long step_off = (long long) step_idx * kv_heads * head_dim;
+    const float* x_blk = (is_v ? vcur : kcur) + step_off + h * head_dim + b * QK_TURBO4;
+    const long long page = (long long) slots.page_table[step_idx][pos / page_size];
+    const long long row_host = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+
+    const float x0 = x_blk[t], x1 = x_blk[t + 32], x2 = x_blk[t + 64], x3 = x_blk[t + 96];
+    const float l2 = sqrtf(turbo4_warp_sum(x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3));
+    const float inv_l2 = l2 > 1e-12f ? (1.0f / l2) : 0.0f;
+    const uint8_t q0 = turbo4_nearest(x0 * inv_l2);
+    const uint8_t q1 = turbo4_nearest(x1 * inv_l2);
+    const uint8_t q2 = turbo4_nearest(x2 * inv_l2);
+    const uint8_t q3 = turbo4_nearest(x3 * inv_l2);
+    const float c0 = d_turbo4_centroids[q0], c1 = d_turbo4_centroids[q1];
+    const float c2 = d_turbo4_centroids[q2], c3 = d_turbo4_centroids[q3];
+    const float recon2 = turbo4_warp_sum(c0 * c0 + c1 * c1 + c2 * c2 + c3 * c3);
+    const float norm_corr = (l2 > 1e-12f && recon2 > 1e-12f) ? (l2 / sqrtf(recon2)) : 0.0f;
+    const uint16_t nh = f16_from_f32(norm_corr);
+    const uint8_t b0 = (uint8_t) (q0 | (q2 << 4));
+    const uint8_t b1 = (uint8_t) (q1 | (q3 << 4));
+
+    if (page >= 0) {
+        const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+        uint8_t* dst = is_v ? slots.v_q4[step_idx] : slots.k_q4[step_idx];
+        block_turbo4* blk = reinterpret_cast<block_turbo4*>(dst + row * 2 * sizeof(block_turbo4)) + b;
+        if (t == 0) blk->norm = nh;
+        blk->qs[t] = b0;
+        blk->qs[t + 32] = b1;
+    }
+    uint8_t* hdst = is_v ? slots.host_v_q4[step_idx] : slots.host_k_q4[step_idx];
+    if (hdst != nullptr) {
+        block_turbo4* blk = reinterpret_cast<block_turbo4*>(hdst + row_host * 2 * sizeof(block_turbo4)) + b;
+        if (t == 0) blk->norm = nh;
+        blk->qs[t] = b0;
+        blk->qs[t + 32] = b1;
+    }
+}
+
+// Fused K8 + V Turbo4 multi-slot append: grid = (kv_heads, k_groups + v_blocks, n_slots), block = 64.
+// blockIdx.y < 4: INT8 K group (64 threads); blockIdx.y >= 4: Turbo4 V block (threads 0..31).
+__launch_bounds__(64)
+__global__ void kv_append_k8t4_slots_kernel(KvAppendK8T4Slots slots, const int32_t* __restrict__ steps, int step_stride,
+                                            const float* __restrict__ kcur, const float* __restrict__ vcur,
+                                            int kv_heads, int head_dim, int page_size) {
+    const int j = (int) blockIdx.z;
+    if (j >= slots.n) return;
+    const int h = (int) blockIdx.x;
+    const int by = (int) blockIdx.y;
+    const int t = (int) threadIdx.x;
+    const long long pos = (long long) __ldg(steps + (long long) j * step_stride + kStepPos);
+    const long long blk_idx = pos / page_size;
+    const long long off = pos - blk_idx * page_size;
+    const long long page = (long long) slots.page_table[j][blk_idx];
+    const long long step_off = (long long) j * kv_heads * head_dim;
+
+    const int k_groups = head_dim / KV_Q8_GROUP;   // 4 for head_dim=256
+    if (by < k_groups) {
+        const float x = kcur[step_off + h * head_dim + by * KV_Q8_GROUP + t];
+        float a = fabsf(x);
+        for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+        __shared__ float warp_max[2];
+        if ((t & 31) == 0) warp_max[t >> 5] = a;
+        __syncthreads();
+        const float amax = fmaxf(warp_max[0], warp_max[1]);
+        const uint16_t sbits = f16_from_f32(amax / 127.0f);
+        const float sf = f32_from_f16(sbits);
+        int q = 0;
+        if (sf > 0.0f) {
+            q = __float2int_rn(x / sf);
+            q = q < -127 ? -127 : (q > 127 ? 127 : q);
+        }
+        if (page >= 0) {
+            const long long row = (page * kv_heads + h) * page_size + off;
+            slots.k_q[j][row * head_dim + by * KV_Q8_GROUP + t] = (int8_t) q;
+            if (t == 0) slots.k_scale[j][row * k_groups + by] = sbits;
+        }
+        if (slots.host_k_q[j] != nullptr) {
+            const long long row = (blk_idx * kv_heads + h) * page_size + off;
+            slots.host_k_q[j][row * head_dim + by * KV_Q8_GROUP + t] = (int8_t) q;
+            if (t == 0) slots.host_k_scale[j][row * k_groups + by] = sbits;
+        }
+    } else {
+        if (t >= 32) return;
+        const int b = by - k_groups;
+        const float* x_blk = vcur + step_off + h * head_dim + b * QK_TURBO4;
+        const float x0 = x_blk[t], x1 = x_blk[t + 32], x2 = x_blk[t + 64], x3 = x_blk[t + 96];
+        const float l2 = sqrtf(turbo4_warp_sum(x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3));
+        const float inv_l2 = l2 > 1e-12f ? (1.0f / l2) : 0.0f;
+        const uint8_t q0 = turbo4_nearest(x0 * inv_l2);
+        const uint8_t q1 = turbo4_nearest(x1 * inv_l2);
+        const uint8_t q2 = turbo4_nearest(x2 * inv_l2);
+        const uint8_t q3 = turbo4_nearest(x3 * inv_l2);
+        const float c0 = d_turbo4_centroids[q0], c1 = d_turbo4_centroids[q1];
+        const float c2 = d_turbo4_centroids[q2], c3 = d_turbo4_centroids[q3];
+        const float recon2 = turbo4_warp_sum(c0 * c0 + c1 * c1 + c2 * c2 + c3 * c3);
+        const float norm_corr = (l2 > 1e-12f && recon2 > 1e-12f) ? (l2 / sqrtf(recon2)) : 0.0f;
+        const uint16_t nh = f16_from_f32(norm_corr);
+        const uint8_t b0 = (uint8_t) (q0 | (q2 << 4));
+        const uint8_t b1 = (uint8_t) (q1 | (q3 << 4));
+        if (page >= 0) {
+            const long long row = (page * kv_heads + h) * page_size + off;
+            block_turbo4* blk = reinterpret_cast<block_turbo4*>(slots.v_q4[j] + row * 2 * sizeof(block_turbo4)) + b;
+            if (t == 0) blk->norm = nh;
+            blk->qs[t] = b0;
+            blk->qs[t + 32] = b1;
+        }
+        if (slots.host_v_q4[j] != nullptr) {
+            const long long row_host = (blk_idx * kv_heads + h) * page_size + off;
+            block_turbo4* blk = reinterpret_cast<block_turbo4*>(slots.host_v_q4[j] + row_host * 2 * sizeof(block_turbo4)) + b;
+            if (t == 0) blk->norm = nh;
+            blk->qs[t] = b0;
+            blk->qs[t + 32] = b1;
+        }
     }
 }
 
@@ -335,6 +460,29 @@ __global__ void kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restr
                  d, byte);
 }
 
+template <bool V_ONLY>
+__global__ void kv_append_q4_slots_kernel(KvAppendQ4Slots slots, const int32_t* __restrict__ steps, int step_stride,
+                                          const float* __restrict__ kcur, const float* __restrict__ vcur,
+                                          int kv_heads, int head_dim, int page_size) {
+    const int step_idx = V_ONLY ? (int) blockIdx.z : (int) (blockIdx.z >> 1);
+    if (step_idx >= slots.n) return;
+    const bool is_v = V_ONLY ? true : ((blockIdx.z & 1) == 1);
+    const long long pos = (long long) __ldg(steps + (long long) step_idx * step_stride + kStepPos);
+    const int h = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
+    const long long step_off = (long long) step_idx * kv_heads * head_dim;
+    const float x = (is_v ? vcur : kcur)[step_off + h * head_dim + b * QK4_0 + t];
+    uint8_t byte;
+    const uint16_t d = q4_group(x, t, byte);
+    const long long page = (long long) slots.page_table[step_idx][pos / page_size];
+    if (page >= 0) {
+        uint8_t* dst = is_v ? slots.v_q4[step_idx] : slots.k_q4[step_idx];
+        q4_store(dst, (page * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
+    }
+    uint8_t* hdst = is_v ? slots.host_v_q4[step_idx] : slots.host_k_q4[step_idx];
+    if (hdst != nullptr)
+        q4_store(hdst, ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
+}
+
 // The prompt path: grid (T, kv_heads, groups), K then V; also into the staging pool (identity layout) when given.
 __global__ void kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
                                           const int32_t* __restrict__ table, int64_t pos0,
@@ -511,6 +659,61 @@ void kv_gather_turbo4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32
         k_q4, v_q4, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, k_scratch,
         v_scratch);
     check("kv_gather_turbo4 launch");
+}
+
+void kv_append_q4_slots(const KvAppendQ4Slots& slots, const int32_t* steps, int step_stride,
+                        const float* kcur, const float* vcur, bool v_only, const QsaShapes& s, void* stream) {
+    if (slots.n <= 0) return;
+    need_256(s, "kv_append_q4_slots");
+    if (slots.n > kWindowMaxT) {
+        std::fprintf(stderr, "kv_append_q4_slots: n=%d exceeds %d\n", slots.n, kWindowMaxT);
+        std::exit(1);
+    }
+    if (v_only) {
+        const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK4_0), (unsigned) slots.n);
+        kv_append_q4_slots_kernel<true><<<grid, 32, 0, (cudaStream_t) stream>>>(
+            slots, steps, step_stride, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
+    } else {
+        const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK4_0), (unsigned) (2 * slots.n));
+        kv_append_q4_slots_kernel<false><<<grid, 32, 0, (cudaStream_t) stream>>>(
+            slots, steps, step_stride, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
+    }
+    check("kv_append_q4_slots launch");
+}
+
+void kv_append_turbo4_slots(const KvAppendQ4Slots& slots, const int32_t* steps, int step_stride,
+                            const float* kcur, const float* vcur, bool v_only, const QsaShapes& s, void* stream) {
+    if (slots.n <= 0) return;
+    need_256(s, "kv_append_turbo4_slots");
+    if (slots.n > kWindowMaxT) {
+        std::fprintf(stderr, "kv_append_turbo4_slots: n=%d exceeds %d\n", slots.n, kWindowMaxT);
+        std::exit(1);
+    }
+    if (v_only) {
+        const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK_TURBO4), (unsigned) slots.n);
+        kv_append_turbo4_slots_kernel<true><<<grid, 32, 0, (cudaStream_t) stream>>>(
+            slots, steps, step_stride, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
+    } else {
+        const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK_TURBO4), (unsigned) (2 * slots.n));
+        kv_append_turbo4_slots_kernel<false><<<grid, 32, 0, (cudaStream_t) stream>>>(
+            slots, steps, step_stride, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
+    }
+    check("kv_append_turbo4_slots launch");
+}
+
+void kv_append_k8t4_slots(const KvAppendK8T4Slots& slots, const int32_t* steps, int step_stride,
+                          const float* kcur, const float* vcur, const QsaShapes& s, void* stream) {
+    if (slots.n <= 0) return;
+    need_256(s, "kv_append_k8t4_slots");
+    if (slots.n > kWindowMaxT) {
+        std::fprintf(stderr, "kv_append_k8t4_slots: n=%d exceeds %d\n", slots.n, kWindowMaxT);
+        std::exit(1);
+    }
+    const unsigned y_blocks = (unsigned) (s.head_dim / KV_Q8_GROUP + s.head_dim / QK_TURBO4);   // 4 + 2 = 6
+    const dim3 grid((unsigned) s.n_head_kv, y_blocks, (unsigned) slots.n);
+    kv_append_k8t4_slots_kernel<<<grid, 64, 0, (cudaStream_t) stream>>>(
+        slots, steps, step_stride, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
+    check("kv_append_k8t4_slots launch");
 }
 
 }  // namespace strata::kernels

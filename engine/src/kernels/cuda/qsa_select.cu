@@ -1044,8 +1044,8 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_kernel(co
 // Queries of different slots, each with its own indexer keys: blockIdx.y is the query, and its CTAs run exactly the
 // single-query call of block_scores_multi_kernel (qsa_block_scores_slots).
 struct ScoreSlotKeys {
-    const float* pooled[MQ];
-    const float* dead[MQ];
+    const float* pooled[kScoreMaxGroups];
+    const float* dead[kScoreMaxGroups];
 };
 __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slots_kernel(ScoreSlotKeys keys,
                                                                               const float* __restrict__ q_idx,
@@ -2002,7 +2002,7 @@ bool qsa_block_scores_slots(const float* const* pooled, const float* const* dead
         std::fprintf(stderr, "qsa_block_scores_slots: unsupported indexer geometry\n");
         std::exit(1);
     }
-    if (nq > MQ || !scores_multi_on()) return false;   // the single-query call would not run the multi kernel
+    if (nq > kScoreMaxGroups || !scores_multi_on()) return false;   // the single-query call would not run the multi kernel
     ScoreSlotKeys keys{};
     for (int64_t z = 0; z < nq; ++z) {
         keys.pooled[z] = pooled[z];

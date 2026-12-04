@@ -386,7 +386,17 @@ bool qsa_slots_on() { static const bool v = env_on("STRATA_QSA_SLOTS"); return v
 // kv_mode==0 resident KV), group contiguous rows of the same slot so scores read idx_pooled once per slot, run top-k
 // once across all rows, resolve distinct streamed slots in parallel in a single epoch per slot (falling back to the
 // per-slot/per-row loop if any slot's ntok*max_pages_per_q exceeds its n_slots), and run batched multi-slot attention.
-bool batch_qsa_stream_opt_on() { static const bool v = env_on("STRATA_BATCH_QSA_STREAM_OPT"); return v; }
+bool batch_qsa_stream_opt_on() {
+    static const bool v = [] {
+#if defined(STRATA_HIP_GFX906)
+        const char* e = std::getenv("STRATA_BATCH_QSA_STREAM_OPT");
+        return e == nullptr || std::atoi(e) != 0;   // Stage 12: default ON on gfx906 (set =0 to disable)
+#else
+        return env_on("STRATA_BATCH_QSA_STREAM_OPT");
+#endif
+    }();
+    return v;
+}
 // STRATA_BATCH_SIDE_MIXER=1 (opt-in, default OFF): enable STRATA_SIDE_MIXER=1/2 branches in batch windows
 // (GDN gates + wg on side_/side2_; QSA indexer + scores + top-k on side_, q_chain on side2_).
 bool batch_side_mixer_on() { static const bool v = env_on("STRATA_BATCH_SIDE_MIXER"); return v; }
@@ -1504,8 +1514,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const int64_t IQ = g.idx_q_heads, ID = g.idx_key_dim, NE = g.n_expert, MT = max_t_;
     const QsaShapes s = shapes_of(g);
     const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
-    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    const uint64_t gdn_mat_floats = strata::kernels::gdn_state_matrix_floats(g.ssm_state_size, g.ssm_v_heads);
+    const uint64_t gdn_floats = gdn_mat_floats + (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
     const int64_t TS = (s.idx_block - 1) * ID;
     const bool ple_on = ss.ple.ready() && ple_stage();
@@ -1547,12 +1557,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (trace_m_ != nullptr) gpu_stamp(trace_m_, (int) ((l * kProfPer + i) * 2 + grp), cs);   // #649
     };
     const int tb_[2] = {0, (T + 1) / 2}, te_[2] = {G == 2 ? (T + 1) / 2 : T, T};
-    const bool dev_hits = !batch_rec_ && device_hits_active();
-    // S26 / Stage 10.4 / Stage 11.1 STRATA_LFUSE=1: shared expert's gate / scale fusions on both all-resident and partial-residency
-    // dev_hits paths for n >= 1 (fixes T=1 single-row regression, 100% bitwise exact).
+    // Stage 12: unlock device_hits_plan + LFUSE for batch_rec_ under --pcie-frac 0 (host batch loops already check sink_.device_hits_only)
+    const bool dev_hits = device_hits_active();
+    // S26 / Stage 10.4 / Stage 11.1 / Stage 12 STRATA_LFUSE=1: shared expert's gate / scale fusions on both all-resident and partial-residency
+    // dev_hits paths for n >= 1..kVerifyMaxT (100% bitwise exact).
     auto lfuse_on = [&](int n) {
-        return g_lfuse() && (ar_on() || dev_hits) && native_moe_combine_enabled() && dec_batch && n >= 1 && n <= 8 &&
-               shared_expert_native_bf16_enabled();
+        return g_lfuse() && (ar_on() || dev_hits) && native_moe_combine_enabled() && dec_batch && n >= 1 &&
+               n <= kVerifyMaxT && shared_expert_native_bf16_enabled();
     };
     bool sg_gated_[2] = {false, false};   // per group: the combine applies the shared gate
     if (!batch_rec_) groups_[T] = G;
@@ -1779,7 +1790,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const char* e = std::getenv("STRATA_DF_PLE");
                 return e != nullptr && std::atoi(e) != 0;
             }();
-            const bool ple_post = ple_batch_kv && ple_post_env && !batch_rec_;
+            PleSlotGroups ple_grp{};
+            bool ple_slots_ok = batch_rec_ && ple_batch_kv && ple_post_env && n >= 1 && n <= kWindowMaxT;
+            if (ple_slots_ok) {
+                for (int t = tb; t < te && ple_slots_ok;) {
+                    const int first = t;
+                    while (t < te && brow_[t] == brow_[first]) ++t;
+                    float* hx = slot_ss(first).ple_hist;
+                    if (!hx || ple_grp.n >= kWindowMaxT) { ple_slots_ok = false; break; }
+                    for (int p = 0; p < ple_grp.n; ++p)
+                        if (ple_grp.history[p] == hx) { ple_slots_ok = false; break; }
+                    if (!ple_slots_ok) break;
+                    ple_grp.history[ple_grp.n] = hx;
+                    ple_grp.first[ple_grp.n] = first - tb;
+                    ple_grp.ntok[ple_grp.n] = t - first;
+                    ++ple_grp.n;
+                }
+            }
+            const bool ple_post = ple_batch_kv && ple_post_env && (!batch_rec_ || ple_slots_ok);
             // #783 PR-g (stuchapin909): the window's residual writes in one launch (STRATA_NO_MULTI_GR=1: per token)
             const bool multi_write = !ple_post && dec_batch && !g_no_multi_gr && n >= 1;
             if (multi_write) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
@@ -1793,8 +1821,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                              N, HC, cs);
                     else
                         for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
-                    native_ple_postops_batch_snap(xn_ + (size_t) tb * HC * N, Rt(tb), z_ + (size_t) tb * N, ss.ple.hist,
-                                                  ss.ple.w, qn, gated, pgate, n, hist_snap_ + (size_t) tb * HS, cs);
+                    if (batch_rec_)
+                        native_ple_postops_slots_snap(xn_ + (size_t) tb * HC * N, Rt(tb), z_ + (size_t) tb * N, ple_grp,
+                                                      ss.ple.w, qn, gated, pgate, n,
+                                                      keep_rows ? nullptr : (hist_snap_ + (size_t) tb * HS), cs);
+                    else
+                        native_ple_postops_batch_snap(xn_ + (size_t) tb * HC * N, Rt(tb), z_ + (size_t) tb * N, ss.ple.hist,
+                                                      ss.ple.w, qn, gated, pgate, n, hist_snap_ + (size_t) tb * HS, cs);
                 } catch (const std::exception& e) {
                     err = std::string("verify PLE (window): ") + e.what();
                     return false;
@@ -1900,7 +1933,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     return false;
                 const int64_t gi = gdn_idx[(size_t) l];
                 float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
-                float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                float* conv = state + gdn_mat_floats;
                 float* qkv = qkv_L_ + (size_t) gi * MT * C;
                 float* hb = h_L_ + (size_t) gi * MT * C;
                 float* gate = gate_L_ + (size_t) gi * MT * HV;
@@ -1976,13 +2009,45 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                 }
                 stamp(l, 2, grp);
-                if (batch_rec_) {   // contiguous rows may be proposals for the same slot
+                if (batch_rec_) {   // Stage 12: merge per-slot conv_l2 into 1 launch per GDN layer (bitwise exact)
+                    if (dec_batch && te - tb <= strata::kernels::kVerifyMaxT) {
+                        strata::kernels::GdnConvGroups cg{};
+                        bool cg_ok = true;
+                        for (int t = tb; t < te;) {
+                            const int first = t;
+                            while (t < te && brow_[t] == brow_[first]) ++t;
+                            SessionState& sx = slot_ss(first);
+                            float* cx = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats + gdn_mat_floats;
+                            if (cg.n >= strata::kernels::kVerifyMaxT) { cg_ok = false; break; }
+                            for (int p = 0; p < cg.n; ++p)
+                                if (cg.history[p] == cx) { cg_ok = false; break; }
+                            if (!cg_ok) break;
+                            cg.history[cg.n] = cx;
+                            cg.first[cg.n] = first - tb;
+                            cg.ntok[cg.n] = t - first;
+                            ++cg.n;
+                        }
+                        if (cg_ok && cg.n > 0) {
+                            strata::kernels::gdn_conv_l2_groups(cg, qkv + (size_t) tb * C, (const float*) wc->data,
+                                                                hb + (size_t) tb * C, (int) C, (int) (2 * HK), EPS,
+                                                                keep_rows, cs);
+                        } else {
+                            for (int t = tb; t < te;) {
+                                const int first = t;
+                                while (t < te && brow_[t] == brow_[first]) ++t;
+                                SessionState& sx = slot_ss(first);
+                                const float* cx = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats + gdn_mat_floats;
+                                gdn_conv_l2_multi(cx, qkv + (size_t) first * C, (const float*) wc->data,
+                                                  hb + (size_t) first * C, (int) C, (int) (2 * HK), EPS, t - first, cs,
+                                                  0, keep_rows);
+                            }
+                        }
+                    } else
                     for (int t = tb; t < te;) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
                         SessionState& sx = slot_ss(first);
-                        const float* cx = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats +
-                                          (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                        const float* cx = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats + gdn_mat_floats;
                         gdn_conv_l2_multi(cx, qkv + (size_t) first * C, (const float*) wc->data,
                                           hb + (size_t) first * C, (int) C, (int) (2 * HK), EPS, t - first, cs, 0,
                                           keep_rows);
@@ -2019,20 +2084,26 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 }
                 // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
-                if (batch_rec_ && g_batch_gdn_groups && te - tb <= 8) {
+                bool qfused_gdn = false;
+                if (batch_rec_ && g_batch_gdn_groups && te - tb <= strata::kernels::kVerifyMaxT) {
                     strata::kernels::GdnGroups gg;
                     for (int t = tb; t < te;) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
                         SessionState& sx = slot_ss(first);
                         gg.state[gg.n] = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats;
-                        gg.first[gg.n] = first;
+                        gg.first[gg.n] = first - tb;
                         gg.ntok[gg.n] = t - first;
                         gg.keep[gg.n] = keep_rows ? one_ : nullptr;   // STRATA_BATCH_SELF_COMMIT: the window keeps its one-row groups itself
                         ++gg.n;
                     }
-                    strata::kernels::gdn_step_norm_groups(gg, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
-                                                          y_, (int) HK, (int) HV, keep_rows, cs);
+                    void* xq_dst = g_qfuse() ? (void*) xq_ : nullptr;
+                    strata::kernels::gdn_step_norm_groups(gg, hb + (size_t) tb * C, (int) C,
+                                                          gate + (size_t) tb * HV, beta + (size_t) tb * HV,
+                                                          z_ + (size_t) tb * ZV, (const float*) wnm->data, EPS,
+                                                          y_ + (size_t) tb * ZV, (int) HK, (int) HV, keep_rows, cs,
+                                                          xq_dst);
+                    qfused_gdn = (xq_dst != nullptr);
                 } else
                 if (batch_rec_) {   // each slot's recurrence over its own proposed-token group
                     for (int t = tb; t < te;) {
@@ -2045,13 +2116,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                             (const float*) wnm->data, EPS, y_ + (size_t) first * ZV,
                                             (int) HK, (int) HV, t - first, keep_rows ? one_ : nullptr, cs, 0);
                     }
-                } else
-                gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
-                                    (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
+                } else {
+                    gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
+                                        (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
+                    qfused_gdn = g_qfuse();
+                }
                 stamp(l, 6, grp);
-                // STRATA_QFUSE: done above by gdn_step_norm_multi - but a batch's per-slot recurrence passes it no q8_1
-                // destination (#1139: the out-projection read stale bytes), so that case quantizes here as without it
-                if (!g_qfuse() || batch_rec_) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
+                // Stage 12: STRATA_QFUSE now active for batched gdn_step_norm_groups as well (saves 36 quant launches/win)
+                if (!qfused_gdn) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
                 else il_ready = false;
                 mm(wout, bo_ + tb * N, (int) ZV, (int) N);
                 }
@@ -2148,8 +2220,34 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     } else for (int t = tb; t < te; ++t)
                         bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, ns);
                 };
+                QsaIndexerGroups idx_grp{};
+                bool idx_grp_ok = batch_rec_ && dec_batch && !g_no_batch_kv && n >= 1 && n <= kWindowMaxT;
+                if (idx_grp_ok) {
+                    for (int t = tb; t < te && idx_grp_ok;) {
+                        const int first = t;
+                        while (t < te && brow_[t] == brow_[first]) ++t;
+                        const QsaState& sx = slot_ss(first).qsa_states[qi];
+                        if (idx_grp.n >= kWindowMaxT || !sx.idx_tail || !sx.idx_dead || !sx.idx_pooled || !sx.idx_block_pos) {
+                            idx_grp_ok = false;
+                            break;
+                        }
+                        for (int p = 0; p < idx_grp.n; ++p)
+                            if (idx_grp.tail[p] == sx.idx_tail) { idx_grp_ok = false; break; }
+                        if (!idx_grp_ok) break;
+                        idx_grp.tail[idx_grp.n] = sx.idx_tail;
+                        idx_grp.dead[idx_grp.n] = sx.idx_dead;
+                        idx_grp.pooled[idx_grp.n] = sx.idx_pooled;
+                        idx_grp.block_pos[idx_grp.n] = sx.idx_block_pos;
+                        idx_grp.tail_snap[idx_grp.n] = keep_rows ? nullptr : (tail_snap_b_ + ((size_t) brow_[first] * nQall + qi) * TS);
+                        idx_grp.first[idx_grp.n] = first - tb;
+                        idx_grp.ntok[idx_grp.n] = t - first;
+                        idx_grp.max_cells[idx_grp.n] = (int) sx.max_cells;
+                        ++idx_grp.n;
+                    }
+                }
                 auto idx_snap = [&](cudaStream_t ns) {
                     if (batch_rec_) {   // snapshot each slot's indexer tail before its first proposed row
+                        if (idx_grp_ok) return;   // fused into native_qsa_indexer_append_groups
                         for (int t = tb; t < te && !keep_rows; ++t)
                             if (t == tb || brow_[t] != brow_[t - 1])
                                 copy_from_mapped(tail_snap_b_ + ((size_t) brow_[t] * nQall + qi) * TS,
@@ -2163,6 +2261,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         native_qsa_indexer_append_steps(idx_raw + tb * ID, step_ + tb * kStepCount + kStepPos, kStepCount,
                                                         n, 0, (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                         rope_scaling(), ns);
+                    } else if (idx_grp_ok) {
+                        native_qsa_indexer_append_groups(idx_raw + tb * ID, step_ + tb * kStepCount + kStepPos,
+                                                         kStepCount, 0, (const float*) wikn->data, EPS, idx_grp, s,
+                                                         rope_scaling(), ns);
                     } else {
                         for (int t = tb; t < te;) {
                             const int first = t;
@@ -2219,9 +2321,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         sg.ntok[sg.ng] = ntok;
                         ++sg.ng;
                         if (sx.kv_mode == 1) {
-                            // Never split one slot across two concurrent resolve groups; if ntok*max_pages_per_q
-                            // exceeds this slot's resident capacity (or n_slots < 1024), fall back to the default loop.
-                            const int64_t min_slots = std::max<int64_t>((int64_t) ntok * max_pages_per_q, 1024);
+                            // Never split one slot across two concurrent resolve groups; ensure enough resident page
+                            // slots for all pages touched by this slot's rows plus safety margin (Stage 12: unlock res=4K..32K).
+                            const int64_t min_slots = (int64_t) ntok * max_pages_per_q + 16;
                             if (rg.ng >= strata::kernels::kKvResolveMaxGroups ||
                                 sx.n_slots < min_slots || !sx.map.page_table || !sx.map.ctl) {
                                 stream_opt_ok = false;
@@ -2453,6 +2555,94 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     else
                         kv_append_fp16_steps(st.k_pool, st.v_pool, st.page_table, step_b, kStepCount, kc_b, vc_b,
                                              (int) (NKV * HD), n, s, cs, &st.host);
+                } else if (batch_rec_ && dec_batch && !g_no_batch_kv && n >= 1 && n <= kWindowMaxT) {
+                    // Stage 12: multi-slot batched KV append (1 launch/layer for fp16 & k8t4, bitwise exact, incl. pinned host mirror)
+                    const int32_t* step_b = step_ + tb * kStepCount;
+                    const float* kc_b = kcur_ + tb * NKV * HD;
+                    const float* vc_b = vcur_ + tb * NKV * HD;
+                    const QsaState& st0 = slot_ss(tb).qsa_states[qi];
+                    bool uniform_kv = true;
+                    for (int t = tb + 1; t < te && uniform_kv; ++t) {
+                        const QsaState& sx = slot_ss(t).qsa_states[qi];
+                        uniform_kv = (sx.kv_hybrid == st0.kv_hybrid && sx.kv_turbo4 == st0.kv_turbo4 &&
+                                      sx.kv_q4 == st0.kv_q4 && sx.kv_int8 == st0.kv_int8);
+                    }
+                    if (uniform_kv && st0.kv_hybrid && st0.kv_turbo4) {
+                        KvAppendK8T4Slots ks{};
+                        ks.n = n;
+                        for (int i = 0; i < n; ++i) {
+                            const QsaState& sx = slot_ss(tb + i).qsa_states[qi];
+                            ks.k_q[i] = sx.k_q;
+                            ks.k_scale[i] = sx.k_scale;
+                            ks.v_q4[i] = sx.v_q4;
+                            ks.page_table[i] = sx.page_table;
+                            if (sx.host.present()) {
+                                ks.host_k_q[i] = sx.host.k_q;
+                                ks.host_k_scale[i] = sx.host.k_scale;
+                                ks.host_v_q4[i] = sx.host.v_q4;
+                            }
+                        }
+                        kv_append_k8t4_slots(ks, step_b, kStepCount, kc_b, vc_b, s, cs);
+                    } else if (uniform_kv && st0.kv_hybrid) {
+                        KvAppendQ8Slots qs{};
+                        KvAppendQ4Slots vs{};
+                        qs.n = vs.n = n;
+                        for (int i = 0; i < n; ++i) {
+                            const QsaState& sx = slot_ss(tb + i).qsa_states[qi];
+                            qs.k_q[i] = sx.k_q; qs.k_scale[i] = sx.k_scale; qs.page_table[i] = sx.page_table;
+                            vs.v_q4[i] = sx.v_q4; vs.page_table[i] = sx.page_table;
+                            if (sx.host.present()) {
+                                qs.host_k_q[i] = sx.host.k_q; qs.host_k_scale[i] = sx.host.k_scale;
+                                vs.host_v_q4[i] = sx.host.v_q4;
+                            }
+                        }
+                        kv_append_q8_slots(qs, step_b, kStepCount, kc_b, kc_b, (int) (NKV * HD), true, s, cs);
+                        kv_append_q4_slots(vs, step_b, kStepCount, vc_b, vc_b, true, s, cs);
+                    } else if (uniform_kv && st0.kv_turbo4) {
+                        KvAppendQ4Slots qs{};
+                        qs.n = n;
+                        for (int i = 0; i < n; ++i) {
+                            const QsaState& sx = slot_ss(tb + i).qsa_states[qi];
+                            qs.k_q4[i] = sx.k_q4; qs.v_q4[i] = sx.v_q4; qs.page_table[i] = sx.page_table;
+                            qs.host_k_q4[i] = sx.host.k_q4; qs.host_v_q4[i] = sx.host.v_q4;
+                        }
+                        kv_append_turbo4_slots(qs, step_b, kStepCount, kc_b, vc_b, false, s, cs);
+                    } else if (uniform_kv && st0.kv_q4) {
+                        KvAppendQ4Slots qs{};
+                        qs.n = n;
+                        for (int i = 0; i < n; ++i) {
+                            const QsaState& sx = slot_ss(tb + i).qsa_states[qi];
+                            qs.k_q4[i] = sx.k_q4; qs.v_q4[i] = sx.v_q4; qs.page_table[i] = sx.page_table;
+                            qs.host_k_q4[i] = sx.host.k_q4; qs.host_v_q4[i] = sx.host.v_q4;
+                        }
+                        kv_append_q4_slots(qs, step_b, kStepCount, kc_b, vc_b, false, s, cs);
+                    } else if (uniform_kv && st0.kv_int8) {
+                        KvAppendQ8Slots qs{};
+                        qs.n = n;
+                        for (int i = 0; i < n; ++i) {
+                            const QsaState& sx = slot_ss(tb + i).qsa_states[qi];
+                            qs.k_q[i] = sx.k_q; qs.v_q[i] = sx.v_q; qs.k_scale[i] = sx.k_scale; qs.v_scale[i] = sx.v_scale;
+                            qs.page_table[i] = sx.page_table;
+                            qs.host_k_q[i] = sx.host.k_q; qs.host_v_q[i] = sx.host.v_q;
+                            qs.host_k_scale[i] = sx.host.k_scale; qs.host_v_scale[i] = sx.host.v_scale;
+                        }
+                        kv_append_q8_slots(qs, step_b, kStepCount, kc_b, vc_b, (int) (NKV * HD), false, s, cs);
+                    } else if (uniform_kv) {
+                        KvAppendFp16Slots fs{};
+                        fs.n = n;
+                        for (int i = 0; i < n; ++i) {
+                            const QsaState& sx = slot_ss(tb + i).qsa_states[qi];
+                            fs.k_pool[i] = sx.k_pool; fs.v_pool[i] = sx.v_pool; fs.page_table[i] = sx.page_table;
+                            fs.host_k[i] = sx.host.k_pool; fs.host_v[i] = sx.host.v_pool;
+                        }
+                        kv_append_fp16_slots(fs, step_b, kStepCount, kc_b, vc_b, (int) (NKV * HD), s, cs);
+                    } else {
+                        for (int t = tb; t < te; ++t) {
+                            const QsaState& sx = slot_ss(t).qsa_states[qi];
+                            kv_append_step(sx.k_pool, sx.v_pool, sx.page_table, step_ + t * kStepCount,
+                                           kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, &sx.host);
+                        }
+                    }
                 } else
                 for (int t = tb; t < te;) {
                     const int first = t;
@@ -2842,7 +3032,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
             try {
 #if defined(STRATA_HIP_GFX906)
-                const bool sh_pair = dec_batch && g_lfuse_pair() && n >= 1 && n <= 8;
+                const bool sh_pair = dec_batch && g_lfuse_pair() && n >= 1 && n <= kVerifyMaxT;
 #else
                 const bool sh_pair = lfuse_on(n) && g_lfuse_pair();
 #endif
@@ -2958,7 +3148,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             else
                 copy_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
             hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && dec_batch && n >= 1 &&
-                              native_moe_combine_enabled() && n <= 8 &&
+                              native_moe_combine_enabled() && n <= kVerifyMaxT &&
                               native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
             if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
         } else {
@@ -3037,7 +3227,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
             // 143-amdk: the add of the GPU's hit rows is done by the combine that follows (one launch fewer)
             hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && dec_batch && n >= 1 &&
-                              native_moe_combine_enabled() && n <= 8 &&
+                              native_moe_combine_enabled() && n <= kVerifyMaxT &&
                               native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
             strata::dispatch::notef("experts layer: cpu rows via %ld (1 = fused wait+copy, 0 = wait then copy), hits in combine=%ld", (long) (fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr), (long) hits_in_combine);
             if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
@@ -3548,8 +3738,8 @@ bool Verifier::capture_commit(std::string& err) {
     SessionState& ss = *ss_;
     const QsaShapes s = shapes_of(g);
     const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ID = g.idx_key_dim, MT = max_t_;
-    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    const uint64_t gdn_mat_floats = strata::kernels::gdn_state_matrix_floats(g.ssm_state_size, g.ssm_v_heads);
+    const uint64_t gdn_floats = gdn_mat_floats + (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
@@ -3582,7 +3772,7 @@ bool Verifier::capture_commit(std::string& err) {
             else if (n_gdn > 0)
                 gdn_batched = gdn_commit_layers(
                     ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats, (int64_t) gdn_floats,
-                    (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, qkv_L_ + (size_t) gdn_index * MT * C,
+                    (int64_t) gdn_mat_floats, qkv_L_ + (size_t) gdn_index * MT * C,
                     MT * C, h_L_ + (size_t) gdn_index * MT * C, MT * C, gate_L_ + (size_t) gdn_index * MT * HV,
                     beta_L_ + (size_t) gdn_index * MT * HV, MT * HV, (int) C, (int) g.ssm_k_heads, (int) HV, (int) MT,
                     (int) n_gdn, commit_, cs_);
@@ -3630,7 +3820,7 @@ bool Verifier::capture_commit(std::string& err) {
                 const WeightRef* wnm = need(v, "ssm_norm.weight", err);
                 if (!wnm) { ok = false; break; }
                 float* state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;
-                float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                float* conv = state + gdn_mat_floats;
                 const float* qkv = qkv_L_ + (size_t) gdn_index * MT * C;
                 gdn_conv_commit(conv, qkv, (int) C, commit_, cs_);
                 gdn_step_norm_multi(state, h_L_ + (size_t) gdn_index * MT * C, (int) C, gate_L_ + (size_t) gdn_index * MT * HV,
@@ -4471,7 +4661,7 @@ void Verifier::set_plan_slot(int grp) {
     const int G = last_batch_ ? 1 : (groups_[last_t_] > 0 ? groups_[last_t_] : 1);
     const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
     sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * strata::kernels::cpu::expert_layout().max_blob);
-    sink_.device_hits_only = !last_batch_ && device_hits_active();
+    sink_.device_hits_only = device_hits_active();
     sink_.staging_cap = per;
     const int tb = G == 2 && grp == 1 ? (last_t_ + 1) / 2 : 0;
     // STRATA_P2P_DECODE_SCATTER=1 (opt-in; #6023 had it always on): the decode peer writes its experts' outputs straight into this
@@ -4835,8 +5025,8 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
     const QsaShapes s = shapes_of(g);
     const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ZV = g.ssm_value_dim, ID = g.idx_key_dim, MT = max_t_;
     const int64_t CB = 2 + MT, nQ = g.n_qsa_layers();
-    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    const uint64_t gdn_mat_floats = strata::kernels::gdn_state_matrix_floats(g.ssm_state_size, g.ssm_v_heads);
+    const uint64_t gdn_floats = gdn_mat_floats + (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
@@ -4857,7 +5047,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                 if (!wnm) { ok = false; break; }
                 // STRATA_BATCH_GDN_GROUPS=1: one-row groups (no --batch-mtp proposals) commit their recurrence
                 // in one launch for all slots; the conv commits stay per slot
-                bool one_row = S <= 8;
+                bool one_row = S <= strata::kernels::kVerifyMaxT;
                 for (int t = 1; one_row && t < S; ++t) one_row = rows[t] != rows[t - 1];
                 strata::kernels::GdnGroups gg;
                 for (int t = 0; t < S;) {
@@ -4866,7 +5056,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                     SessionState& sx = *slots_[(size_t) rows[first]];
                     const int32_t* keep = commitb_ + (size_t) rows[first] * CB;
                     float* state = sx.gdn_state + (size_t) (gdn_index - sx.gdn_ord0) * gdn_floats;
-                    float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                    float* conv = state + gdn_mat_floats;
                     gdn_conv_commit(conv, qkv_L_ + (size_t) gdn_index * MT * C + (size_t) first * C,
                                     (int) C, keep, cs_);
                     if (g_batch_gdn_groups && one_row) {
@@ -4984,8 +5174,8 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
     const QsaShapes s = shapes_of(g);
     const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ZV = g.ssm_value_dim, ID = g.idx_key_dim, MT = max_t_;
     const int64_t R = dc_rows_, CB = 2 + MT, nQ = g.n_qsa_layers();
-    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    const uint64_t gdn_mat_floats = strata::kernels::gdn_state_matrix_floats(g.ssm_state_size, g.ssm_v_heads);
+    const uint64_t gdn_floats = gdn_mat_floats + (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
     const bool ple = ss_->ple.ready() && ple_stage();
@@ -5059,7 +5249,7 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                         SessionState& sx = *slots_[(size_t) rows[first]];
                         const int32_t* keep = commitd_ + (size_t) rows[first] * CB;
                         float* state = sx.gdn_state + (size_t) (gdn_index - sx.gdn_ord0) * gdn_floats;
-                        float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                        float* conv = state + gdn_mat_floats;
                         const int64_t row = gdn_index * R + hbase + first;
                         gdn_conv_commit(conv, dc_qkv_ + (size_t) row * C, (int) C, keep, cs_);
                         // z only feeds the norm's output, which the commit discards (y_dummy_): the window scratch will do

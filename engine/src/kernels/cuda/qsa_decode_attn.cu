@@ -518,10 +518,10 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_gfx906(
 // Mode 2 (INT8_Q=false: V_DOT2+, 48 VGPRs / 5 waves/SIMD) & Mode 3 (INT8_Q=true: V_DOT4 per-head INT8-Q, <=40 VGPRs / 6 waves/SIMD):
 // Transposed sph_t[CHUNK/2][G] (3x broadcast ds_read_b128) + pipelined V global loads.
 template <bool INT8_Q, bool V_TURBO4 = false>
-__global__ void __launch_bounds__(THREADS, 2) attn_chunk_kernel_gfx906_opt(
-    const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
+__device__ __forceinline__ void attn_chunk_gfx906_opt_body(
+    const float* __restrict__ q, const QsaAttnPools& p, const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
     int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc, float* __restrict__ part_m,
-    float* __restrict__ part_l, int n_chunks, int cap = 0, long long scratch_stride = 0) {
+    float* __restrict__ part_l, int n_chunks, int cap, long long scratch_stride) {
     constexpr int NG = HD / KV_Q8_GROUP;
     constexpr float kProbScale = 256.0f;
 
@@ -767,14 +767,32 @@ __global__ void __launch_bounds__(THREADS, 2) attn_chunk_kernel_gfx906_opt(
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h] * inv;
 }
 
+template <bool INT8_Q, bool V_TURBO4 = false>
+__global__ void __launch_bounds__(THREADS, 2) attn_chunk_kernel_gfx906_opt(
+    const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
+    int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc, float* __restrict__ part_m,
+    float* __restrict__ part_l, int n_chunks, int cap = 0, long long scratch_stride = 0) {
+    attn_chunk_gfx906_opt_body<INT8_Q, V_TURBO4>(q, p, ids, step, n_kv_heads, page_size, scale,
+                                                 part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
+}
+
+template <bool INT8_Q, bool V_TURBO4 = false>
+__global__ void __launch_bounds__(THREADS, 2) attn_chunk_gfx906_opt_slots_kernel(
+    const float* __restrict__ q, QsaAttnSlotPools ps, const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
+    int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc, float* __restrict__ part_m,
+    float* __restrict__ part_l, int n_chunks, int cap, long long scratch_stride) {
+    attn_chunk_gfx906_opt_body<INT8_Q, V_TURBO4>(q, ps.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale,
+                                                 part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
+}
+
 // Zero-loss (100% bit-for-bit identical to attn_chunk_kernel<0>) gfx906 Wave64 FP16-KV decode attention:
 // - XOR-swizzled sq[G][HD] eliminates 2-way LDS bank conflicts across all 96 Q loads/CTA;
 // - 2-stage software-pipelined uint4 global K loads + 16-exchange DPP/swizzle reduce12_gfx906 (replaces 60 shuffles);
 // - Transposed cell-major spt[CHUNK][G] (3x uniform ds_read_b128 broadcasts/cell) + 4-way software-pipelined V loads.
-__global__ void __launch_bounds__(THREADS, 4) attn_chunk_f16_gfx906_kernel(
-    const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
+__device__ __forceinline__ void attn_chunk_f16_gfx906_body(
+    const float* __restrict__ q, const QsaAttnPools& p, const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
     int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc, float* __restrict__ part_m,
-    float* __restrict__ part_l, int n_chunks, int cap = 0, long long scratch_stride = 0) {
+    float* __restrict__ part_l, int n_chunks, int cap, long long scratch_stride) {
     q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
     ids += (size_t) blockIdx.z * (size_t) cap;
     step += (size_t) blockIdx.z * kStepCount;
@@ -899,6 +917,22 @@ __global__ void __launch_bounds__(THREADS, 4) attn_chunk_f16_gfx906_kernel(
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
 }
 
+__global__ void __launch_bounds__(THREADS, 4) attn_chunk_f16_gfx906_kernel(
+    const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
+    int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc, float* __restrict__ part_m,
+    float* __restrict__ part_l, int n_chunks, int cap = 0, long long scratch_stride = 0) {
+    attn_chunk_f16_gfx906_body(q, p, ids, step, n_kv_heads, page_size, scale,
+                               part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
+}
+
+__global__ void __launch_bounds__(THREADS, 4) attn_chunk_f16_gfx906_slots_kernel(
+    const float* __restrict__ q, QsaAttnSlotPools ps, const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
+    int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc, float* __restrict__ part_m,
+    float* __restrict__ part_l, int n_chunks, int cap, long long scratch_stride) {
+    attn_chunk_f16_gfx906_body(q, ps.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale,
+                               part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
+}
+
 bool gfx906_f16_attn_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_GFX906_ATTN_F16");
@@ -909,6 +943,8 @@ bool gfx906_f16_attn_on() {
 
 int gfx906_dot2_attn_mode() {
     static const int mode = [] {
+        const char* be = std::getenv("STRATA_BIT_EXACT");
+        if (be && be[0] == '1') return 0;
         const char* v = std::getenv("STRATA_GFX906_ATTN_DOT2");
         if (!v || !*v) return 0;
         const int m = std::atoi(v);
@@ -1790,10 +1826,16 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
     }
 #endif
 #if defined(STRATA_HIP_GFX906)
+    const bool gfx906_dev = !lane_cell && query_swizzle_gfx906_device();
+    const int dm906 = gfx906_dev ? gfx906_dot2_attn_mode() : 0;
+    const bool use_gfx906_f16 = gfx906_dev && kv_mode == 0 && gfx906_f16_attn_on();
+    const bool use_gfx906_k8t4 = gfx906_dev && kv_mode == 5 && dm906 > 0;
+    const bool use_gfx906_q8_opt = gfx906_dev && kv_mode == 1 && dm906 >= 2;
     static const bool query_swizzle = [] {
         const char* v = std::getenv("STRATA_GFX906_ATTN_QUERY_SWIZZLE"); return v && v[0] == '1';
     }();
-    if (query_swizzle && !lane_cell && kv_mode == 1 && query_swizzle_gfx906_device()) return false;
+    if (!use_gfx906_q8_opt && query_swizzle && gfx906_dev && kv_mode == 1) return false;
+    if (gfx906_dev && kv_mode == 1 && dm906 == 1) return false;
 #endif
     const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
     const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
@@ -1803,6 +1845,26 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
     cudaStream_t st = (cudaStream_t) stream;
+#if defined(STRATA_HIP_GFX906)
+    if (use_gfx906_f16) {
+        attn_chunk_f16_gfx906_slots_kernel<<<grid, THREADS, 0, st>>>(
+            q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+            part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+    } else if (use_gfx906_k8t4) {
+        attn_chunk_gfx906_opt_slots_kernel<false, true><<<grid, THREADS, 0, st>>>(
+            q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+            part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+    } else if (use_gfx906_q8_opt) {
+        if (dm906 == 3)
+            attn_chunk_gfx906_opt_slots_kernel<true, false><<<grid, THREADS, 0, st>>>(
+                q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+        else
+            attn_chunk_gfx906_opt_slots_kernel<false, false><<<grid, THREADS, 0, st>>>(
+                q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+    } else
+#endif
 #if defined(STRATA_ATTN_PRE75_BUILT)
     if (use_pre75) {
 #if defined(__HIPCC__)
@@ -1881,6 +1943,11 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
     }
 #endif
 #if defined(STRATA_HIP_GFX906)
+    if (!per_row && n_q <= kQsaAttnMaxSlots) {
+        QsaAttnSlotPools sp{};
+        for (int64_t r = 0; r < n_q; ++r) sp.p[r] = rows.p[r];
+        if (qsa_decode_attn_slots(q, sp, ids, steps, cap, s, scratch, attn, n_q, stream)) return;
+    }
     per_row = true;
 #if defined(STRATA_ATTN_PRE75_BUILT)
     use_pre75 = false;

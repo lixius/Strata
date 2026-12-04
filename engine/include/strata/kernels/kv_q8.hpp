@@ -37,6 +37,23 @@ void kv_append_q8_step(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_
                        const int32_t* step, const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
                        const KvHostPools* host = nullptr);
 
+/// Stage 12: multi-slot batched INT8 KV append (1 launch across up to kWindowMaxT rows; k_only=true skips V plane).
+struct KvAppendQ8Slots {
+    int8_t* k_q[kWindowMaxT] = {};
+    int8_t* v_q[kWindowMaxT] = {};
+    uint16_t* k_scale[kWindowMaxT] = {};
+    uint16_t* v_scale[kWindowMaxT] = {};
+    const int32_t* page_table[kWindowMaxT] = {};
+    int8_t* host_k_q[kWindowMaxT] = {};
+    int8_t* host_v_q[kWindowMaxT] = {};
+    uint16_t* host_k_scale[kWindowMaxT] = {};
+    uint16_t* host_v_scale[kWindowMaxT] = {};
+    int n = 0;
+};
+void kv_append_q8_slots(const KvAppendQ8Slots& slots, const int32_t* steps, int step_stride,
+                        const float* kcur, const float* vcur, int cur_stride, bool k_only,
+                        const QsaShapes& s, void* stream);
+
 /// Gather step[kStepWidth] cells named by `ids` into FP16 scratch `[id][kv_head][head_dim]`; the grid is sized by
 /// `max_ids` (capacity), the kernel reads the real count from `step`.
 void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_scale, const uint16_t* v_scale,

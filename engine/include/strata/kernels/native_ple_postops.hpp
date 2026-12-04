@@ -1,5 +1,6 @@
 #pragma once
 #include "strata/kernels/ple.hpp"
+#include "strata/kernels/window_limits.hpp"
 
 namespace strata::kernels {
 
@@ -41,5 +42,16 @@ void native_ple_postops_batch(float* key, float* hidden, const float* value, flo
 /// as the per-token path's copies leave it for the commit.
 void native_ple_postops_batch_snap(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
                                    float* query_norm, float* gated, float* gate, int T, float* snap, void* stream);
+
+/// Stage 12: multi-slot batched PLE post-ops for batch windows (bitwise exact to per-slot loop).
+struct PleSlotGroups {
+    float* history[kWindowMaxT] = {};
+    int first[kWindowMaxT] = {};
+    int ntok[kWindowMaxT] = {};
+    int n = 0;
+};
+void native_ple_postops_slots_snap(float* key, float* hidden, const float* value, const PleSlotGroups& groups,
+                                   const PleWeights& w, float* query_norm, float* gated, float* gate, int T,
+                                   float* snap, void* stream);
 
 } // namespace strata::kernels

@@ -129,14 +129,16 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     const int need = s_nmiss, n = (int) m.n_slots;
     const int rec = need < n ? need : n;
     int hand = m.ctl[1], got = 0;
-    for (int scanned = 0; got < rec && scanned < 3 * n; scanned += RT) {
-        const int j = (int) (((long long) hand + threadIdx.x) % n);
-        const bool mine = m.slot_stamp[j] == epoch;
-        const bool cand = !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
+    const int step = n < RT ? n : RT;
+    for (int scanned = 0; got < rec && scanned < 3 * n; scanned += step) {
+        const bool in = threadIdx.x < step;
+        const int j = in ? (int) (((long long) hand + threadIdx.x) % n) : 0;
+        const bool mine = in && m.slot_stamp[j] == epoch;
+        const bool cand = in && !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
         int total = 0;
         const int rank = block_scan(cand ? 1 : 0, warp_sums, total);
         const int want = rec - got;
-        if (threadIdx.x == 0) s_cut = RT;
+        if (threadIdx.x == 0) s_cut = step;
         __syncthreads();
         if (cand && rank == want - 1) s_cut = threadIdx.x + 1;   // the hand stops just past the last slot taken
         __syncthreads();
@@ -195,7 +197,10 @@ struct KvCopyGroups {
     int32_t* ctl[kKvResolveMaxGroups];
     int32_t* miss_block[kKvResolveMaxGroups];
     int32_t* miss_slot[kKvResolveMaxGroups];
-    Runs runs[kKvResolveMaxGroups];
+    const uint8_t* src[kKvResolveMaxGroups][4];
+    uint8_t* dst[kKvResolveMaxGroups][4];
+    int len[4];
+    int n_runs;
     int ng;
 };
 static_assert(sizeof(KvCopyGroups) <= 2048, "sm_86 4KB kernel param limit");
@@ -212,32 +217,51 @@ __global__ void __launch_bounds__(RT) resolve_groups_kernel(KvResolveMapGroups m
 }
 
 // One block-row per distinct streamed slot (blockIdx.y = g): copies that slot's missed blocks from host into VRAM.
-__global__ void copy_groups_kernel(KvCopyGroups cg) {
+__global__ void __launch_bounds__(128) copy_groups_kernel(KvCopyGroups cg) {
     const unsigned g = blockIdx.y;
     if ((int) g >= cg.ng) return;
     const int need = cg.ctl[g][2];
     if (need <= 0) return;
     const int32_t* miss_block = cg.miss_block[g];
     const int32_t* miss_slot = cg.miss_slot[g];
-    const Runs r = cg.runs[g];
+    const int nr = cg.n_runs;
+    const uint8_t* const s0p = cg.src[g][0]; uint8_t* const d0p = cg.dst[g][0]; const int l0 = cg.len[0];
+    const uint8_t* const s1p = cg.src[g][1]; uint8_t* const d1p = cg.dst[g][1]; const int l1 = cg.len[1];
+    const uint8_t* const s2p = cg.src[g][2]; uint8_t* const d2p = cg.dst[g][2]; const int l2 = cg.len[2];
+    const uint8_t* const s3p = cg.src[g][3]; uint8_t* const d3p = cg.dst[g][3]; const int l3 = cg.len[3];
     for (int k = blockIdx.x; k < need; k += gridDim.x) {
         const long long b = miss_block[k], sl = miss_slot[k];
-        if (r.n == 2 && r.len[0] == r.len[1]) {
-            const int n4 = (int) (r.len[0] / 16);
-            const uint4* s0 = reinterpret_cast<const uint4*>(r.src[0] + b * r.len[0]);
-            const uint4* s1 = reinterpret_cast<const uint4*>(r.src[1] + b * r.len[1]);
-            uint4* d0 = reinterpret_cast<uint4*>(r.dst[0] + sl * r.len[0]);
-            uint4* d1 = reinterpret_cast<uint4*>(r.dst[1] + sl * r.len[1]);
+        if (nr == 2 && l0 == l1) {
+            const int n4 = l0 / 16;
+            const uint4* s0 = reinterpret_cast<const uint4*>(s0p + b * l0);
+            const uint4* s1 = reinterpret_cast<const uint4*>(s1p + b * l1);
+            uint4* d0 = reinterpret_cast<uint4*>(d0p + sl * l0);
+            uint4* d1 = reinterpret_cast<uint4*>(d1p + sl * l1);
             for (int i = threadIdx.x; i < n4; i += blockDim.x) {
                 const uint4 v0 = s0[i], v1 = s1[i];
                 d0[i] = v0;
                 d1[i] = v1;
             }
         } else {
-            for (int a = 0; a < r.n; ++a) {
-                const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
-                uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
-                for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
+            if (nr > 0) {
+                const uint4* s = reinterpret_cast<const uint4*>(s0p + b * l0);
+                uint4* d = reinterpret_cast<uint4*>(d0p + sl * l0);
+                for (int i = threadIdx.x; i < l0 / 16; i += blockDim.x) d[i] = s[i];
+            }
+            if (nr > 1) {
+                const uint4* s = reinterpret_cast<const uint4*>(s1p + b * l1);
+                uint4* d = reinterpret_cast<uint4*>(d1p + sl * l1);
+                for (int i = threadIdx.x; i < l1 / 16; i += blockDim.x) d[i] = s[i];
+            }
+            if (nr > 2) {
+                const uint4* s = reinterpret_cast<const uint4*>(s2p + b * l2);
+                uint4* d = reinterpret_cast<uint4*>(d2p + sl * l2);
+                for (int i = threadIdx.x; i < l2 / 16; i += blockDim.x) d[i] = s[i];
+            }
+            if (nr > 3) {
+                const uint4* s = reinterpret_cast<const uint4*>(s3p + b * l3);
+                uint4* d = reinterpret_cast<uint4*>(d3p + sl * l3);
+                for (int i = threadIdx.x; i < l3 / 16; i += blockDim.x) d[i] = s[i];
             }
         }
     }
@@ -316,9 +340,8 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     // one sweep step looks at RT consecutive slots `(hand + thread) % n_slots`; with fewer slots than RT two
     // threads see the same slot and may both take it for two different misses.  The engine never streams with fewer
     // than qsa_kv_resident_min() / page_size = 5,120 slots, so this is a guard, not a limit.
-    if (m.n_slots < RT) {
-        std::fprintf(stderr, "kv_stream: %lld slots is fewer than the resolve block (%d): the clock sweep would take a "
-                             "slot twice\n", (long long) m.n_slots, RT);
+    if (m.n_slots < 1) {
+        std::fprintf(stderr, "kv_stream: %lld slots must be >= 1\n", (long long) m.n_slots);
         std::exit(1);
     }
     resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
@@ -346,7 +369,7 @@ void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
     KvCopyGroups cg{};
     mg.ng = cg.ng = g.ng;
     for (int i = 0; i < g.ng; ++i) {
-        if (g.ntok[i] < 1 || g.map[i].n_slots < RT || !g.map[i].page_table || !g.map[i].ctl) {
+        if (g.ntok[i] < 1 || g.map[i].n_slots < 1 || !g.map[i].page_table || !g.map[i].ctl) {
             std::fprintf(stderr, "kv_stream_resolve_groups: invalid group %d (ntok=%d, n_slots=%lld)\n", i, g.ntok[i],
                          (long long) g.map[i].n_slots);
             std::exit(1);
@@ -364,7 +387,18 @@ void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
         cg.ctl[i] = g.map[i].ctl;
         cg.miss_block[i] = g.map[i].miss_block;
         cg.miss_slot[i] = g.map[i].miss_slot;
-        cg.runs[i] = runs_of(g.slots[i], g.host[i], g.fmt[i], s);
+        const Runs r = runs_of(g.slots[i], g.host[i], g.fmt[i], s);
+        if (i == 0) {
+            cg.n_runs = r.n;
+            for (int a = 0; a < 4; ++a) cg.len[a] = r.len[a];
+        } else if (r.n != cg.n_runs) {
+            std::fprintf(stderr, "kv_stream_resolve_groups: mixed KV formats across groups\n");
+            std::exit(1);
+        }
+        for (int a = 0; a < 4; ++a) {
+            cg.src[i][a] = r.src[a];
+            cg.dst[i][a] = r.dst[a];
+        }
     }
     const cudaStream_t cs = (cudaStream_t) stream;
     resolve_groups_kernel<<<(unsigned) g.ng, RT, 0, cs>>>(mg, ids, steps, (int) cap, (int) s.page_size);

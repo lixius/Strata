@@ -209,6 +209,55 @@ __global__ void history_batch_snap_kernel(float* history, const float* normalize
     }
 }
 
+__global__ void conv_residual_slots_kernel(PleSlotGroups grp, const float* normalized, const uint16_t* weights,
+                                           float* hidden, const float* gated) {
+    const int gi = (int) blockIdx.z;
+    const int tl = (int) blockIdx.y;
+    const int c = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    if (gi >= grp.n || tl >= grp.ntok[gi] || c >= D) return;
+    const int f = grp.first[gi];
+    const float* hist = grp.history[gi];
+    float sum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int p = tl - 9 + 3 * k;
+        const float x = p >= 0 ? normalized[size_t(f + p) * D + c] : hist[size_t(c) * HISTORY + (9 + p)];
+        const float wk = __half2float(__ushort_as_half(weights[c * 4 + k]));
+        const float term = __fmul_rn(x, wk);
+        sum = k == 0 ? term : __fadd_rn(sum, term);
+    }
+    const float activation = sum / (1.0f + expf(-sum));
+    const size_t idx = size_t(f + tl) * D + c;
+    hidden[idx] = __fadd_rn(hidden[idx], __fadd_rn(gated[idx], activation));
+}
+
+__global__ void history_slots_snap_kernel(PleSlotGroups grp, const float* normalized, float* snap) {
+    const int gi = (int) blockIdx.y;
+    const int c = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    if (gi >= grp.n || c >= D) return;
+    const int f = grp.first[gi];
+    const int nt = grp.ntok[gi];
+    float* hist = grp.history[gi] + size_t(c) * HISTORY;
+    if (snap != nullptr) {
+        for (int tl = 0; tl < nt; ++tl) {
+            float* out = snap + size_t(f + tl) * HISTORY * D + size_t(c) * HISTORY;
+#pragma unroll
+            for (int r = 0; r < HISTORY; ++r) {
+                const int p = r + tl + 1 - HISTORY;
+                out[r] = p >= 0 ? normalized[size_t(f + p) * D + c] : hist[r + tl + 1];
+            }
+        }
+    }
+    float h_new[HISTORY];
+#pragma unroll
+    for (int r = 0; r < HISTORY; ++r) {
+        const int p = r + nt - HISTORY;
+        h_new[r] = p >= 0 ? normalized[size_t(f + p) * D + c] : hist[r + nt];
+    }
+#pragma unroll
+    for (int r = 0; r < HISTORY; ++r) hist[r] = h_new[r];
+}
+
 struct Span { const void* p; size_t bytes; size_t alignment; };
 bool overlaps(Span a, Span b) {
     const auto x = reinterpret_cast<uintptr_t>(a.p), y = reinterpret_cast<uintptr_t>(b.p);
@@ -286,6 +335,32 @@ void native_ple_postops_batch_snap(float* key, float* hidden, const float* value
     rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm, N, NG_RMS_EPS);
     conv_residual_batch_kernel<<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T);
     history_batch_snap_kernel<<<D / 256, 256, 0, st>>>(history, query_norm, T, snap);
+    launch_check();
+}
+
+void native_ple_postops_slots_snap(float* key, float* hidden, const float* value, const PleSlotGroups& groups,
+                                   const PleWeights& w, float* query_norm, float* gated, float* gate, int T,
+                                   float* snap, void* stream) {
+    if (!stream || T <= 0 || groups.n < 1 || groups.n > kWindowMaxT || !key || !hidden || !value || !query_norm ||
+        !gated || !gate)
+        throw std::invalid_argument("native PLE postops slots: null input or empty batch");
+    int max_nt = 1;
+    for (int i = 0; i < groups.n; ++i) {
+        if (!groups.history[i] || groups.ntok[i] < 1)
+            throw std::invalid_argument("native PLE postops slots: invalid group");
+        if (groups.ntok[i] > max_nt) max_nt = groups.ntok[i];
+    }
+    auto st = static_cast<cudaStream_t>(stream);
+    const unsigned rows = unsigned(T) * H;
+    const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
+    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(key, w.norm_key, key, N, NG_RMS_EPS);
+    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm, N, NG_RMS_EPS);
+    gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
+    broadcast_batch_kernel<<<blocks, 256, 0, st>>>(value, gate, gated, T);
+    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm, N, NG_RMS_EPS);
+    conv_residual_slots_kernel<<<dim3(D / 256, unsigned(max_nt), unsigned(groups.n)), 256, 0, st>>>(
+        groups, query_norm, w.conv1d_f16, hidden, gated);
+    history_slots_snap_kernel<<<dim3(D / 256, unsigned(groups.n)), 256, 0, st>>>(groups, query_norm, snap);
     launch_check();
 }
 } // namespace strata::kernels

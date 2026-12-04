@@ -78,6 +78,16 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_multi_kernel(float* hist, const
     gdn_conv_l2_body(blockIdx.x, blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit);
 }
 
+__global__ void __launch_bounds__(S) gdn_conv_l2_groups_kernel(GdnConvGroups grp, const float* __restrict__ qkv,
+                                                               const float* __restrict__ w, float* __restrict__ h,
+                                                               int C, int qk_heads, float eps, bool commit) {
+    const int gi = (int) blockIdx.z;
+    if (gi >= grp.n || (int) blockIdx.y >= grp.ntok[gi]) return;
+    const size_t f = (size_t) grp.first[gi];
+    gdn_conv_l2_body((int) blockIdx.x, (int) blockIdx.y, grp.history[gi], qkv + f * (size_t) C, w,
+                     h + f * (size_t) C, C, qk_heads, eps, 0, commit && grp.ntok[gi] == 1);
+}
+
 __global__ void gdn_conv_commit_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int C,
                                        const int32_t* __restrict__ n_keep) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -433,6 +443,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
         beta += (size_t) f * h_v;
         z += (size_t) f * S * h_v;
         y += (size_t) f * S * h_v;
+        if (xq) xq += (size_t) f * (S * h_v / 32);
         T = grp.ntok[gi];
         n_keep = grp.keep[gi];
     }
@@ -651,7 +662,7 @@ __global__ void __launch_bounds__(128) gdn_state_unpack_fp16_kernel(const float*
 }
 
 template <bool COMMIT, bool Q, bool FP16_STATE = false>
-__global__ void __launch_bounds__(S * RG8, 1) gdn_step_norm_multi_fast_kernel(
+__device__ __forceinline__ void gdn_step_norm_fast_body(
     float* __restrict__ state, const float* __restrict__ hbuf, int C,
     const float* __restrict__ gate, const float* __restrict__ beta,
     const float* __restrict__ z, const float* __restrict__ gamma, float eps,
@@ -744,6 +755,35 @@ __global__ void __launch_bounds__(S * RG8, 1) gdn_step_norm_multi_fast_kernel(
         y[y_idx] = yv;
         if constexpr (Q) gdn_q8_1_store_dpp(xq, (size_t) (t - t_out_begin) * value_dim + head * S + col, yv);
     }
+}
+
+template <bool COMMIT, bool Q, bool FP16_STATE = false>
+__global__ void __launch_bounds__(S * RG8, 1) gdn_step_norm_multi_fast_kernel(
+    float* __restrict__ state, const float* __restrict__ hbuf, int C,
+    const float* __restrict__ gate, const float* __restrict__ beta,
+    const float* __restrict__ z, const float* __restrict__ gamma, float eps,
+    float* __restrict__ y, int h_k, int h_v, int T,
+    const int32_t* __restrict__ n_keep, int t_out_begin, GdnQ81* __restrict__ xq) {
+    gdn_step_norm_fast_body<COMMIT, Q, FP16_STATE>(
+        state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, T, n_keep, t_out_begin, xq);
+}
+
+template <bool COMMIT, bool Q, bool FP16_STATE = false>
+__global__ void __launch_bounds__(S * RG8, 1) gdn_step_norm_groups_fast_kernel(
+    GdnGroups grp, const float* __restrict__ hbuf, int C,
+    const float* __restrict__ gate, const float* __restrict__ beta,
+    const float* __restrict__ z, const float* __restrict__ gamma, float eps,
+    float* __restrict__ y, int h_k, int h_v, GdnQ81* __restrict__ xq) {
+    const int gi = blockIdx.y;
+    const int f = grp.first[gi];
+    const int value_dim = S * h_v;
+    gdn_step_norm_fast_body<COMMIT, Q, FP16_STATE>(
+        grp.state[gi], hbuf + (size_t) f * C, C,
+        gate + (size_t) f * h_v, beta + (size_t) f * h_v,
+        z + (size_t) f * value_dim, gamma, eps,
+        y + (size_t) f * value_dim, h_k, h_v, grp.ntok[gi],
+        grp.keep[gi], 0,
+        Q ? (xq + (size_t) f * (value_dim / 32)) : nullptr);
 }
 
 // Stage 11.4 Track-1 RG=8 Commit (48 VGPR = 5w/SIMD, 0 spill, 1 barrier/token -> -14%..-16% commit latency!):
@@ -1631,6 +1671,27 @@ void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv
     check("gdn_conv_l2_multi");
 }
 
+void gdn_conv_l2_groups(const GdnConvGroups& groups, const float* qkv, const float* conv_w, float* h, int channels,
+                        int qk_heads, float eps, bool commit, void* stream) {
+    if (groups.n < 1 || groups.n > kVerifyMaxT || !qkv || !conv_w || !h || channels % S != 0) {
+        std::fprintf(stderr, "gdn_conv_l2_groups: invalid arguments\n");
+        std::exit(1);
+    }
+    int max_nt = 1;
+    for (int i = 0; i < groups.n; ++i) {
+        if (!groups.history[i] || groups.ntok[i] < 1 || groups.ntok[i] > kVerifyMaxT ||
+            (commit && groups.ntok[i] != 1)) {
+            std::fprintf(stderr, "gdn_conv_l2_groups: invalid group %d\n", i);
+            std::exit(1);
+        }
+        if (groups.ntok[i] > max_nt) max_nt = groups.ntok[i];
+    }
+    const dim3 grid((unsigned) (channels / S), (unsigned) max_nt, (unsigned) groups.n);
+    gdn_conv_l2_groups_kernel<<<grid, S, 0, (cudaStream_t) stream>>>(
+        groups, qkv, conv_w, h, channels, qk_heads, eps, commit);
+    check("gdn_conv_l2_groups");
+}
+
 void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
                        float eps, int n_tok, int t_begin, bool commit, const float* x, const uint16_t* w_alpha,
                        const uint16_t* w_beta, const float* dt, const float* ssm_a, float* gate, float* beta, int n_embd,
@@ -1663,37 +1724,59 @@ void gdn_conv_commit(float* history, const float* qkv, int channels, const int32
     check("gdn_conv_commit");
 }
 
-bool gdn_state_fp16_enabled() {
 #if defined(STRATA_HIP_GFX906)
-    static const bool on = [] {
-        const char* be = std::getenv("STRATA_BIT_EXACT");
-        if (be && be[0] == '1') return false;
-        const char* e = std::getenv("STRATA_GDN_STATE_FP16");
-        return e && e[0] == '1';
-    }();
-    return on;
+static float* gdn_fp16_scratch_buf(size_t floats) {
+    constexpr int kMaxDevs = 16;
+    static float* bufs[kMaxDevs] = {};
+    static size_t caps[kMaxDevs] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= kMaxDevs) dev = 0;
+    if (floats > caps[dev]) {
+        if (bufs[dev]) cudaFree(bufs[dev]);
+        bufs[dev] = nullptr;
+        caps[dev] = 0;
+        if (cudaMalloc(&bufs[dev], floats * sizeof(float)) != cudaSuccess) {
+            std::fprintf(stderr, "gdn_state_fp16: scratch cudaMalloc(%zu B) failed\n", floats * sizeof(float));
+            std::exit(1);
+        }
+        caps[dev] = floats;
+    }
+    return bufs[dev];
+}
+#endif
+
+float* gdn_fp16_prefill_scratch(int64_t ssm_state_size, int64_t ssm_v_heads) {
+#if defined(STRATA_HIP_GFX906)
+    const size_t f32_floats = (size_t) ssm_state_size * (size_t) ssm_v_heads * (size_t) ssm_state_size;
+    return gdn_fp16_scratch_buf(f32_floats);
 #else
-    return false;
+    (void) ssm_state_size; (void) ssm_v_heads;
+    return nullptr;
 #endif
 }
 
+void gdn_state_pack_fp16_from(const float* src_f32, float* dst_packed, int h_v, void* stream) {
 #if defined(STRATA_HIP_GFX906)
-static float* gdn_fp16_scratch_buf(size_t packed_floats) {
-    static float* buf = nullptr;
-    static size_t cap = 0;
-    if (packed_floats > cap) {
-        if (buf) cudaFree(buf);
-        buf = nullptr;
-        cap = 0;
-        if (cudaMalloc(&buf, packed_floats * sizeof(float)) != cudaSuccess) {
-            std::fprintf(stderr, "gdn_state_fp16: scratch cudaMalloc(%zu B) failed\n", packed_floats * sizeof(float));
-            std::exit(1);
-        }
-        cap = packed_floats;
-    }
-    return buf;
-}
+    if (!src_f32 || !dst_packed || h_v <= 0) return;
+    cudaStream_t st = (cudaStream_t) stream;
+    gdn_state_pack_fp16_kernel<<<(unsigned) h_v, S, 0, st>>>(src_f32, dst_packed, h_v);
+    check("gdn_state_pack_fp16_from");
+#else
+    (void) src_f32; (void) dst_packed; (void) h_v; (void) stream;
 #endif
+}
+
+void gdn_state_unpack_fp16_to(const float* src_packed, float* dst_f32, int h_v, void* stream) {
+#if defined(STRATA_HIP_GFX906)
+    if (!src_packed || !dst_f32 || h_v <= 0) return;
+    cudaStream_t st = (cudaStream_t) stream;
+    gdn_state_unpack_fp16_kernel<<<(unsigned) h_v, S, 0, st>>>(src_packed, dst_f32, h_v);
+    check("gdn_state_unpack_fp16_to");
+#else
+    (void) src_packed; (void) dst_f32; (void) h_v; (void) stream;
+#endif
+}
 
 void gdn_state_pack_fp16(float* state, int h_v, void* stream) {
 #if defined(STRATA_HIP_GFX906)
@@ -1819,8 +1902,9 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 
 void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
                           const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, bool commit,
-                          void* stream) {
-    if (groups.n < 1 || groups.n > 8 || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k) {
+                          void* stream, void* xq_out) {
+    GdnQ81* const xq = static_cast<GdnQ81*>(xq_out);
+    if (groups.n < 1 || groups.n > kVerifyMaxT || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k) {
         std::fprintf(stderr, "gdn_step_norm_groups: invalid arguments\n");
         std::exit(1);
     }
@@ -1829,20 +1913,62 @@ void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_chan
             std::fprintf(stderr, "gdn_step_norm_groups: invalid group %d\n", i);
             std::exit(1);
         }
+#if defined(STRATA_HIP_GFX906)
+    const dim3 fg((unsigned) h_v, (unsigned) groups.n), fb(S, RG8);
     if (gdn_state_fp16_enabled()) {
-        const int value_dim = S * h_v;
-        for (int i = 0; i < groups.n; ++i) {
-            const size_t f = (size_t) groups.first[i];
-            gdn_step_norm_multi(groups.state[i], h + f * conv_channels, conv_channels, gate + f * h_v, beta + f * h_v,
-                                z + f * value_dim, gamma, eps, y + f * value_dim, h_k, h_v, groups.ntok[i],
-                                commit ? groups.keep[i] : nullptr, stream, commit ? groups.ntok[i] : 0, nullptr);
+        if (xq) {
+            if (commit)
+                gdn_step_norm_groups_fast_kernel<true, true, true><<<fg, fb, 0, (cudaStream_t) stream>>>(
+                    groups, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, xq);
+            else
+                gdn_step_norm_groups_fast_kernel<false, true, true><<<fg, fb, 0, (cudaStream_t) stream>>>(
+                    groups, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, xq);
+        } else {
+            if (commit)
+                gdn_step_norm_groups_fast_kernel<true, false, true><<<fg, fb, 0, (cudaStream_t) stream>>>(
+                    groups, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, nullptr);
+            else
+                gdn_step_norm_groups_fast_kernel<false, false, true><<<fg, fb, 0, (cudaStream_t) stream>>>(
+                    groups, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, nullptr);
         }
+        check("gdn_step_norm_groups_fast_fp16");
         return;
     }
+    static const bool gdn_fast_grp = [] {
+        const char* be = std::getenv("STRATA_BIT_EXACT");
+        if (be && be[0] == '1') return false;
+        const char* e = std::getenv("STRATA_GDN_RG8");
+        return !(e && e[0] == '0');
+    }();
+    if (gdn_fast_grp) {
+        if (xq) {
+            if (commit)
+                gdn_step_norm_groups_fast_kernel<true, true, false><<<fg, fb, 0, (cudaStream_t) stream>>>(
+                    groups, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, xq);
+            else
+                gdn_step_norm_groups_fast_kernel<false, true, false><<<fg, fb, 0, (cudaStream_t) stream>>>(
+                    groups, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, xq);
+        } else {
+            if (commit)
+                gdn_step_norm_groups_fast_kernel<true, false, false><<<fg, fb, 0, (cudaStream_t) stream>>>(
+                    groups, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, nullptr);
+            else
+                gdn_step_norm_groups_fast_kernel<false, false, false><<<fg, fb, 0, (cudaStream_t) stream>>>(
+                    groups, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, nullptr);
+        }
+        check("gdn_step_norm_groups_fast");
+        return;
+    }
+#endif
     const dim3 g1((unsigned) h_v, (unsigned) groups.n), b1(S, RG);
-    // the kernel gdn_step_norm_multi picks for these calls: a window's rows (all outputs, no keep) or a commit of
-    // one-row groups (keep, t_out_begin 0)
-    if (commit)
+    if (xq) {
+        if (commit)
+            gdn_step_norm_multi_kernel<false, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, 0, xq, groups);
+        else
+            gdn_step_norm_multi_kernel<true, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, 0, xq, groups);
+    } else if (commit)
         gdn_step_norm_multi_kernel<false, false><<<g1, b1, 0, (cudaStream_t) stream>>>(
             nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, 0, nullptr, groups);
     else

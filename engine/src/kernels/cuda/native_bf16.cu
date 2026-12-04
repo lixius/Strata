@@ -409,10 +409,15 @@ bool bf16_gemv_fp32_mmvf_multi_pair(const float* x, int64_t ldx, const uint16_t*
                                     int64_t n_out1, const uint16_t* w2, float* y2, int64_t ldy2, int64_t n_out2,
                                     int64_t n_in, int n_tok, void* stream) {
     const bool rows = mmvf_rows();
-    if (!rows || n_out1 < 64 || n_out2 <= 0 || n_tok < 1 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 ||
+    if (!rows || n_out1 < 64 || n_out2 <= 0 || n_tok < 1 || n_tok > STRATA_VERIFY_MAX_T || n_in <= 0 || (n_in & 1) != 0 ||
         (ldx & 1) != 0 || x == nullptr || w1 == nullptr || y1 == nullptr || w2 == nullptr || y2 == nullptr ||
         (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         return false;
+    if (n_tok > 8) {
+        return bf16_gemv_fp32_mmvf_multi_pair(x, ldx, w1, y1, ldy1, n_out1, w2, y2, ldy2, n_out2, n_in, 8, stream) &&
+               bf16_gemv_fp32_mmvf_multi_pair(x + (size_t) 8 * ldx, ldx, w1, y1 + (size_t) 8 * ldy1, ldy1, n_out1,
+                                              w2, y2 + (size_t) 8 * ldy2, ldy2, n_out2, n_in, n_tok - 8, stream);
+    }
     const cudaStream_t st = (cudaStream_t) stream;
     const int ni = (int) n_in, no1 = (int) n_out1, no2 = (int) n_out2;
     switch (mmvf_block_size(n_in)) {
@@ -445,7 +450,12 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows (16 in a wide build), even n_in/ldx, aligned pointers");
     const cudaStream_t st = (cudaStream_t) stream;
     const bool rows = mmvf_rows();
-    if (rows && n_out >= 64 && n_tok <= 8) {   // (the opt-in rows kernels hold 8 columns: a wider window takes the switch below)
+    if (rows && n_out >= 64 && n_tok > 8 && n_tok <= STRATA_VERIFY_MAX_T) {
+        bf16_gemv_fp32_mmvf_multi(x, ldx, w, y, ldy, n_in, n_out, 8, stream);
+        bf16_gemv_fp32_mmvf_multi(x + (size_t) 8 * ldx, ldx, w, y + (size_t) 8 * ldy, ldy, n_in, n_out, n_tok - 8, stream);
+        return;
+    }
+    if (rows && n_out >= 64 && n_tok <= 8) {
         const int ni = (int) n_in, no = (int) n_out;
         switch (mmvf_block_size(n_in)) {
             case 32: launch_rows<32>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
