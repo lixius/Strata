@@ -403,6 +403,179 @@ int mmvf_block_size(int64_t n_in) {
     return best;
 }
 
+#if defined(STRATA_HIP_GFX906)
+typedef uint32_t bf16_u32x4a4 __attribute__((ext_vector_type(4), aligned(4)));
+
+__device__ __forceinline__ float bf16_w64_dpp_sum(float v) {
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xb1, 0xf, 0xf, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4e, 0xf, 0xf, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x141, 0xf, 0xf, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x140, 0xf, 0xf, false));
+    const int b = __builtin_bit_cast(int, v);
+    return (__builtin_bit_cast(float, __builtin_amdgcn_readlane(b, 0)) +
+            __builtin_bit_cast(float, __builtin_amdgcn_readlane(b, 16))) +
+           (__builtin_bit_cast(float, __builtin_amdgcn_readlane(b, 32)) +
+            __builtin_bit_cast(float, __builtin_amdgcn_readlane(b, 48)));
+}
+
+// Stage Q4-3 (gfx906): 1-Wave64-per-row (NT<=3) / 2-rows-per-Wave64 (NT>=4) BF16 GEMV
+// (4-byte aligned u32x4a4 = 8 BF16s/lane -> 1,024 B coalesced burst, 0 LDS, 0 __syncthreads(), 0 spills, DPP sum).
+template <int NT, int RPB, bool AUX>
+__launch_bounds__(64, (NT * RPB <= 8) ? 4 : 2)
+__global__ void bf16_f32_mmvf_wave64_kernel(
+    const float* __restrict__ x, int64_t ldx,
+    const uint16_t* __restrict__ w1, float* __restrict__ y1, int64_t ldy1, int n_out1,
+    const uint16_t* __restrict__ w2, float* __restrict__ y2, int64_t ldy2, int n_out2, int b1, int n_in) {
+    const int l = int(threadIdx.x);
+    int bx = int(blockIdx.x);
+    const uint16_t* w = w1;
+    float* y = y1;
+    int64_t ldy = ldy1;
+    int n_out = n_out1;
+    if constexpr (AUX) {
+        if (bx >= b1) {
+            bx -= b1;
+            w = w2;
+            y = y2;
+            ldy = ldy2;
+            n_out = n_out2;
+        }
+    }
+    const int row0 = bx * RPB;
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    const int64_t ldx4 = ldx >> 2;
+    const int n_it = n_in >> 9;   // 512 elements per Wave64 step (64 lanes x 8 BF16s)
+
+    if constexpr (RPB == 1) {
+        const bf16_u32x4a4* w4 = reinterpret_cast<const bf16_u32x4a4*>(w + (size_t) row0 * (size_t) n_in) + l;
+        float acc[NT];
+#pragma unroll
+        for (int k = 0; k < NT; ++k) acc[k] = 0.0f;
+
+        auto eval_w = [&](bf16_u32x4a4 wv, int it) {
+            const float w0 = __uint_as_float(wv[0] << 16), w1f = __uint_as_float(wv[0] & 0xffff0000u);
+            const float w2f = __uint_as_float(wv[1] << 16), w3 = __uint_as_float(wv[1] & 0xffff0000u);
+            const float w4f = __uint_as_float(wv[2] << 16), w5 = __uint_as_float(wv[2] & 0xffff0000u);
+            const float w6 = __uint_as_float(wv[3] << 16), w7 = __uint_as_float(wv[3] & 0xffff0000u);
+            const int xoff = (it << 7) + (l << 1);
+#pragma unroll
+            for (int k = 0; k < NT; ++k) {
+                const float4* xp = x4 + (size_t) k * (size_t) ldx4 + xoff;
+                const float4 xa = xp[0];
+                const float4 xb = xp[1];
+                float a = acc[k];
+                a = fmaf(w0, xa.x, a); a = fmaf(w1f, xa.y, a);
+                a = fmaf(w2f, xa.z, a); a = fmaf(w3, xa.w, a);
+                a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
+                a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
+                acc[k] = a;
+            }
+        };
+
+        int it = 0;
+        for (; it + 1 < n_it; it += 2) {
+            const bf16_u32x4a4 wa = w4[it * 64];
+            const bf16_u32x4a4 wb = w4[(it + 1) * 64];
+            __builtin_amdgcn_sched_barrier(0);
+            eval_w(wa, it);
+            eval_w(wb, it + 1);
+            __builtin_amdgcn_sched_barrier(0);
+        }
+        if (it < n_it) {
+            const bf16_u32x4a4 wa = w4[it * 64];
+            __builtin_amdgcn_sched_barrier(0);
+            eval_w(wa, it);
+        }
+#pragma unroll
+        for (int k = 0; k < NT; ++k) {
+            const float s = bf16_w64_dpp_sum(acc[k]);
+            if (l == 0) y[(size_t) k * (size_t) ldy + row0] = s;
+        }
+    } else {
+        const bool two = (row0 + 1 < n_out);
+        const bf16_u32x4a4* wa4 = reinterpret_cast<const bf16_u32x4a4*>(w + (size_t) row0 * (size_t) n_in) + l;
+        const bf16_u32x4a4* wb4 = two ? reinterpret_cast<const bf16_u32x4a4*>(w + (size_t) (row0 + 1) * (size_t) n_in) + l : wa4;
+        float acc0[NT], acc1[NT];
+#pragma unroll
+        for (int k = 0; k < NT; ++k) { acc0[k] = 0.0f; acc1[k] = 0.0f; }
+        for (int it = 0; it < n_it; ++it) {
+            const bf16_u32x4a4 wva = wa4[it * 64];
+            const bf16_u32x4a4 wvb = wb4[it * 64];
+            __builtin_amdgcn_sched_barrier(0);
+            const float a0 = __uint_as_float(wva[0] << 16), a1 = __uint_as_float(wva[0] & 0xffff0000u);
+            const float a2 = __uint_as_float(wva[1] << 16), a3 = __uint_as_float(wva[1] & 0xffff0000u);
+            const float a4 = __uint_as_float(wva[2] << 16), a5 = __uint_as_float(wva[2] & 0xffff0000u);
+            const float a6 = __uint_as_float(wva[3] << 16), a7 = __uint_as_float(wva[3] & 0xffff0000u);
+            const float b0 = __uint_as_float(wvb[0] << 16), b1f = __uint_as_float(wvb[0] & 0xffff0000u);
+            const float b2 = __uint_as_float(wvb[1] << 16), b3 = __uint_as_float(wvb[1] & 0xffff0000u);
+            const float b4 = __uint_as_float(wvb[2] << 16), b5 = __uint_as_float(wvb[2] & 0xffff0000u);
+            const float b6 = __uint_as_float(wvb[3] << 16), b7 = __uint_as_float(wvb[3] & 0xffff0000u);
+            const int xoff = (it << 7) + (l << 1);
+#pragma unroll
+            for (int k = 0; k < NT; ++k) {
+                const float4* xp = x4 + (size_t) k * (size_t) ldx4 + xoff;
+                const float4 xa = xp[0];
+                const float4 xb = xp[1];
+                float u0 = acc0[k], u1 = acc1[k];
+                u0 = fmaf(a0, xa.x, u0); u0 = fmaf(a1, xa.y, u0);
+                u0 = fmaf(a2, xa.z, u0); u0 = fmaf(a3, xa.w, u0);
+                u0 = fmaf(a4, xb.x, u0); u0 = fmaf(a5, xb.y, u0);
+                u0 = fmaf(a6, xb.z, u0); u0 = fmaf(a7, xb.w, u0);
+                u1 = fmaf(b0, xa.x, u1); u1 = fmaf(b1f, xa.y, u1);
+                u1 = fmaf(b2, xa.z, u1); u1 = fmaf(b3, xa.w, u1);
+                u1 = fmaf(b4, xb.x, u1); u1 = fmaf(b5, xb.y, u1);
+                u1 = fmaf(b6, xb.z, u1); u1 = fmaf(b7, xb.w, u1);
+                acc0[k] = u0; acc1[k] = u1;
+            }
+            __builtin_amdgcn_sched_barrier(0);
+        }
+#pragma unroll
+        for (int k = 0; k < NT; ++k) {
+            const float s0 = bf16_w64_dpp_sum(acc0[k]);
+            const float s1 = bf16_w64_dpp_sum(acc1[k]);
+            if (l == 0) {
+                y[(size_t) k * (size_t) ldy + row0] = s0;
+                if (two) y[(size_t) k * (size_t) ldy + row0 + 1] = s1;
+            }
+        }
+    }
+}
+
+bool bf16_w64_on() {
+    static const bool on = [] {
+        const char* be = std::getenv("STRATA_BIT_EXACT");
+        if (be && be[0] == '1' && be[1] == '\0') return false;
+        const char* v = std::getenv("STRATA_BF16_W64");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    return on;
+}
+
+template <bool AUX>
+void launch_w64_bf16(const float* x, int64_t ldx, const uint16_t* w1, float* y1, int64_t ldy1, int n_out1,
+                     const uint16_t* w2, float* y2, int64_t ldy2, int n_out2, int n_in, int n_tok, cudaStream_t st) {
+    if (n_tok <= 3) {
+        const unsigned grid = (unsigned) (AUX ? (n_out1 + n_out2) : n_out1);
+        switch (n_tok) {
+            case 1: bf16_f32_mmvf_wave64_kernel<1, 1, AUX><<<grid, 64, 0, st>>>(x, ldx, w1, y1, ldy1, n_out1, w2, y2, ldy2, n_out2, n_out1, n_in); break;
+            case 2: bf16_f32_mmvf_wave64_kernel<2, 1, AUX><<<grid, 64, 0, st>>>(x, ldx, w1, y1, ldy1, n_out1, w2, y2, ldy2, n_out2, n_out1, n_in); break;
+            default: bf16_f32_mmvf_wave64_kernel<3, 1, AUX><<<grid, 64, 0, st>>>(x, ldx, w1, y1, ldy1, n_out1, w2, y2, ldy2, n_out2, n_out1, n_in); break;
+        }
+    } else {
+        const int b1 = (n_out1 + 1) / 2;
+        const int b2 = AUX ? ((n_out2 + 1) / 2) : 0;
+        const unsigned grid = (unsigned) (b1 + b2);
+        switch (n_tok) {
+            case 4: bf16_f32_mmvf_wave64_kernel<4, 2, AUX><<<grid, 64, 0, st>>>(x, ldx, w1, y1, ldy1, n_out1, w2, y2, ldy2, n_out2, b1, n_in); break;
+            case 5: bf16_f32_mmvf_wave64_kernel<5, 2, AUX><<<grid, 64, 0, st>>>(x, ldx, w1, y1, ldy1, n_out1, w2, y2, ldy2, n_out2, b1, n_in); break;
+            case 6: bf16_f32_mmvf_wave64_kernel<6, 2, AUX><<<grid, 64, 0, st>>>(x, ldx, w1, y1, ldy1, n_out1, w2, y2, ldy2, n_out2, b1, n_in); break;
+            case 7: bf16_f32_mmvf_wave64_kernel<7, 2, AUX><<<grid, 64, 0, st>>>(x, ldx, w1, y1, ldy1, n_out1, w2, y2, ldy2, n_out2, b1, n_in); break;
+            default: bf16_f32_mmvf_wave64_kernel<8, 2, AUX><<<grid, 64, 0, st>>>(x, ldx, w1, y1, ldy1, n_out1, w2, y2, ldy2, n_out2, b1, n_in); break;
+        }
+    }
+}
+#endif
+
 }  // namespace
 
 bool bf16_gemv_fp32_mmvf_multi_pair(const float* x, int64_t ldx, const uint16_t* w1, float* y1, int64_t ldy1,
@@ -420,6 +593,18 @@ bool bf16_gemv_fp32_mmvf_multi_pair(const float* x, int64_t ldx, const uint16_t*
     }
     const cudaStream_t st = (cudaStream_t) stream;
     const int ni = (int) n_in, no1 = (int) n_out1, no2 = (int) n_out2;
+#if defined(STRATA_HIP_GFX906)
+    if (bf16_w64_on() && (n_in % 512) == 0 && (ldx & 3) == 0 &&
+        (reinterpret_cast<uintptr_t>(x) & 15u) == 0 &&
+        (reinterpret_cast<uintptr_t>(w1) & 3u) == 0 &&
+        (reinterpret_cast<uintptr_t>(w2) & 3u) == 0) {
+        launch_w64_bf16<true>(x, ldx, w1, y1, ldy1, no1, w2, y2, ldy2, no2, ni, n_tok, st);
+        const cudaError_t result = cudaGetLastError();
+        if (result != cudaSuccess)
+            throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi_pair w64 launch: ") + cudaGetErrorString(result));
+        return true;
+    }
+#endif
     switch (mmvf_block_size(n_in)) {
         case 32: launch_rows<32>(x, ldx, w1, y1, ldy1, ni, no1, n_tok, st, w2, y2, ldy2, no2); break;
         case 64: launch_rows<64>(x, ldx, w1, y1, ldy1, ni, no1, n_tok, st, w2, y2, ldy2, no2); break;
@@ -457,6 +642,17 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
     }
     if (rows && n_out >= 64 && n_tok <= 8) {
         const int ni = (int) n_in, no = (int) n_out;
+#if defined(STRATA_HIP_GFX906)
+        if (bf16_w64_on() && (n_in % 512) == 0 && (ldx & 3) == 0 &&
+            (reinterpret_cast<uintptr_t>(x) & 15u) == 0 &&
+            (reinterpret_cast<uintptr_t>(w) & 3u) == 0) {
+            launch_w64_bf16<false>(x, ldx, w, y, ldy, no, nullptr, nullptr, 0, 0, ni, n_tok, st);
+            const cudaError_t result = cudaGetLastError();
+            if (result != cudaSuccess)
+                throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi w64 launch: ") + cudaGetErrorString(result));
+            return;
+        }
+#endif
         switch (mmvf_block_size(n_in)) {
             case 32: launch_rows<32>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
             case 64: launch_rows<64>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;

@@ -205,6 +205,108 @@ __global__ void route_topk(const float* __restrict__ logits, int32_t* __restrict
     const float inverse_selected_sum = 1.0f / selected_sum;
     if (lane < K) weights[lane] = selected * inverse_selected_sum;
 }
+#if defined(STRATA_HIP_GFX906)
+__device__ __forceinline__ float r906_dpp_max64(float v) {
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xb1, 0xf, 0xf, false)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4e, 0xf, 0xf, false)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x141, 0xf, 0xf, false)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x140, 0xf, 0xf, false)));
+    const int b = __builtin_bit_cast(int, v);
+    const float r0 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(b, 0));
+    const float r1 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(b, 16));
+    const float r2 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(b, 32));
+    const float r3 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(b, 48));
+    return fmaxf(fmaxf(r0, r1), fmaxf(r2, r3));
+}
+__device__ __forceinline__ float r906_dpp_sum64(float v) {
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xb1, 0xf, 0xf, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4e, 0xf, 0xf, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x141, 0xf, 0xf, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x140, 0xf, 0xf, false));
+    const int b = __builtin_bit_cast(int, v);
+    return (__builtin_bit_cast(float, __builtin_amdgcn_readlane(b, 0)) +
+            __builtin_bit_cast(float, __builtin_amdgcn_readlane(b, 16))) +
+           (__builtin_bit_cast(float, __builtin_amdgcn_readlane(b, 32)) +
+            __builtin_bit_cast(float, __builtin_amdgcn_readlane(b, 48)));
+}
+template <int DPP>
+__device__ __forceinline__ void r906_argmax_step(float& best, int& expert) {
+    const float ov = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, best), DPP, 0xf, 0xf, false));
+    const int oi = __builtin_amdgcn_mov_dpp(expert, DPP, 0xf, 0xf, false);
+    if (ov > best || (ov == best && oi < expert)) { best = ov; expert = oi; }
+}
+__device__ __forceinline__ void r906_argmax64(float& best, int& expert) {
+    r906_argmax_step<0xb1>(best, expert);
+    r906_argmax_step<0x4e>(best, expert);
+    r906_argmax_step<0x141>(best, expert);
+    r906_argmax_step<0x140>(best, expert);
+    const int bv = __builtin_bit_cast(int, best);
+    float b0 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(bv, 0));
+    int e0 = __builtin_amdgcn_readlane(expert, 0);
+    const float b1 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(bv, 16));
+    const int e1 = __builtin_amdgcn_readlane(expert, 16);
+    if (b1 > b0 || (b1 == b0 && e1 < e0)) { b0 = b1; e0 = e1; }
+    const float b2 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(bv, 32));
+    const int e2 = __builtin_amdgcn_readlane(expert, 32);
+    if (b2 > b0 || (b2 == b0 && e2 < e0)) { b0 = b2; e0 = e2; }
+    const float b3 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(bv, 48));
+    const int e3 = __builtin_amdgcn_readlane(expert, 48);
+    if (b3 > b0 || (b3 == b0 && e3 < e0)) { b0 = b3; e0 = e3; }
+    best = b0; expert = e0;
+}
+
+// Stage Q4-3 (gfx906): 1 Wave64 per token for NE=256/K=8 (4 vals/lane, 0 ds_bpermute, 1 block per token).
+template <int NE, int K>
+__launch_bounds__(64, 4)
+__global__ void route_topk_w64_gfx906(const float* __restrict__ logits, int32_t* __restrict__ ids,
+                                      float* __restrict__ weights, int n_tok) {
+    static_assert(NE % 64 == 0 && K <= 64, "Wave64 route_topk requires NE % 64 == 0");
+    constexpr int V = NE / 64;
+    const int tk = int(blockIdx.x);
+    if (tk >= n_tok) return;
+    logits += (size_t) tk * NE; ids += (size_t) tk * K; weights += (size_t) tk * K;
+    const int lane = int(threadIdx.x);
+    float values[V];
+#pragma unroll
+    for (int i = 0; i < V; ++i) values[i] = logits[lane + i * 64];
+    float maximum = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < V; ++i) maximum = fmaxf(maximum, values[i]);
+    maximum = r906_dpp_max64(maximum);
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+        values[i] = expf(values[i] - maximum);
+        sum += values[i];
+    }
+    const float reciprocal = 1.0f / r906_dpp_sum64(sum);
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+        values[i] *= reciprocal;
+        if (__isnanf(values[i])) values[i] = -FLT_MAX;
+    }
+    float selected = 0.0f, selected_sum = 0.0f;
+    for (int rank = 0; rank < K; ++rank) {
+        float best = values[0];
+        int expert = lane;
+#pragma unroll
+        for (int i = 1; i < V; ++i) {
+            if (values[i] > best) { best = values[i]; expert = lane + i * 64; }
+        }
+        r906_argmax64(best, expert);
+        if ((expert & 63) == lane) {
+            values[expert >> 6] = -INFINITY;
+            ids[rank] = expert;
+            selected_sum += best;
+        }
+        if (rank == lane) selected = best;
+    }
+    selected_sum = fmaxf(r906_dpp_sum64(selected_sum), 6.103515625e-5f);
+    const float inverse_selected_sum = 1.0f / selected_sum;
+    if (lane < K) weights[lane] = selected * inverse_selected_sum;
+}
+#endif
+
 bool valid(const void* p, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(p);
     return p && address % 4 == 0 && bytes <= UINTPTR_MAX - address;
@@ -244,8 +346,13 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
         !valid(logits, (size_t) n_tok * n_expert * 4) || !valid(ids, (size_t) n_tok * k * 4) ||
         !valid(weights, (size_t) n_tok * k * 4))
         throw std::invalid_argument("native_router_topk: a stream, a supported (experts, k) and aligned buffers");
+#if defined(STRATA_HIP_GFX906)
+    route_topk_w64_gfx906<256, 8><<<(unsigned) n_tok, 64, 0, static_cast<cudaStream_t>(stream)>>>(
+        logits, ids, weights, n_tok);
+#else
     route_topk<256, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
         logits, ids, weights, n_tok);
+#endif
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
