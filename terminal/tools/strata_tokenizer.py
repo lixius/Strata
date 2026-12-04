@@ -141,7 +141,8 @@ def pre_tokenizer_kind(pre) -> str | None:
     """The splitting rule `pre` (the GGUF's tokenizer.ggml.pre, or a pack's tokenizer.json "pre") stands for: "qwen35", "qwen2", "deepseek3", "o200k", or
     None for a type this file does not know.  An empty or missing value is the qwen35 default, as it always was."""
     p = "qwen35" if pre is None or pre == "" else str(pre)
-    if p == "qwen35":
+    # QWEN4_COMPAT: Qwen4 uses the qwen35 pre-tokenizer regex with ignore_merges=True (llama.cpp#33626)
+    if p in ("qwen35", "qwen4"):
         return "qwen35"
     if p == "qwen2":
         return "qwen2"
@@ -157,7 +158,7 @@ class Tokenizer:
                  pre: str = "qwen35", special_ids: dict[str, int] | None = None):
         self.tokens = tokens
         self.pre = pre
-        self.ignore_merges = pre in O200K_PRES
+        self.ignore_merges = (pre in O200K_PRES) or (pre == "qwen4")
         if pre_tokenizer_kind(pre) is None:
             # Not a fallback: another model's pre-tokenizer splits text differently, so encoding with the qwen35 rule would
             # change every prompt without any error (llama.cpp has one rule per `tokenizer.ggml.pre` type for the same reason).

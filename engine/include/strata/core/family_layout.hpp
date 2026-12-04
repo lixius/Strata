@@ -73,6 +73,8 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
         g.hc = g.hc_lr = 0;                 // a plain pre-norm residual
         g.idx_q_heads = g.idx_key_dim = 0;  // dense attention, no sparse indexer
     } else {
+        // QWEN4_COMPAT: Qwen4-35B-A3B embeds nextn_predict_layers=1 after the 40-layer trunk
+        num("nextn_predict_layers", g.n_mtp_layers);
         num("hyper_connection.count", g.hc);
         num("hyper_connection.low_rank", g.hc_lr);
         num("attention.indexer.head_count", g.idx_q_heads);
@@ -132,7 +134,7 @@ inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
         {"hyper_connection.low_rank", g.hc_lr, c.hc_lr},
         {"expert_feed_forward_length", g.n_ff, c.n_ff},
         {"expert_shared_feed_forward_length", g.n_ff_shexp, c.n_ff_shexp},
-        {"the in-file MTP layers", g.n_mtp_layers, c.n_mtp_layers},
+        {"the in-file MTP layers", (g.family == strata::ModelFamily::Qwen4Exp && c.n_mtp_layers == 0) ? 0 : g.n_mtp_layers, c.n_mtp_layers},
     };
     for (const F& f : fields)
         if (f.got != f.want) {

@@ -3646,6 +3646,8 @@ __global__ void __launch_bounds__(256, 2) gr_down_silu_inj_gfx906_kernel(
             *reinterpret_cast<uint2*>(lo16 + t * LR + col0) = make_uint2(
                 (uint32_t) h[0] | ((uint32_t) h[1] << 16),
                 (uint32_t) h[2] | ((uint32_t) h[3] << 16));
+        } else if (col0 == LR) {   // MI50_Q4LITE_HC_DOWN_INJ: LR=256 lands inj on col0 (bn=2, tx=0)
+            *reinterpret_cast<float4*>(inj + t * HC) = make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
         }
         if (col1 < LR) {
             uint16_t h[4];

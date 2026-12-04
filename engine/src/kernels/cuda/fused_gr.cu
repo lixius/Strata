@@ -4762,7 +4762,9 @@ __global__ void __launch_bounds__(THREADS, (T <= 6) ? 4 : 3) gr_down_q8_gfx906_f
 
     const float4 wn0 = (!inj || have_inj) ? *reinterpret_cast<const float4*>(m.a[0].w_norm + col_base + tid * 4)
                                           : make_float4(0.f, 0.f, 0.f, 0.f);
-    const float4 wn1 = ((!inj || have_inj) && tid < 64)
+    // MI50_Q4LITE_GR: generalize slice tail (SL=1280 -> 64, SL=1024 -> 0)
+    constexpr int TAIL4 = SL / 4 - THREADS;
+    const float4 wn1 = (TAIL4 > 0 && (!inj || have_inj) && tid < TAIL4)
                            ? *reinterpret_cast<const float4*>(m.a[0].w_norm + col_base + (tid + 256) * 4)
                            : make_float4(0.f, 0.f, 0.f, 0.f);
 
@@ -4784,7 +4786,7 @@ __global__ void __launch_bounds__(THREADS, (T <= 6) ? 4 : 3) gr_down_q8_gfx906_f
             }
             r0_c[ck] = r0;
             float ss = fmaf(r0.x, r0.x, fmaf(r0.y, r0.y, fmaf(r0.z, r0.z, r0.w * r0.w)));
-            if (tid < 64) {
+            if constexpr (TAIL4 > 0) if (tid < TAIL4) {
                 float4 r1 = *reinterpret_cast<const float4*>(a.R + col_base + (tid + 256) * 4);
                 if (a.apply) {
                     const float4 b1 = *reinterpret_cast<const float4*>(a.bo_prev + bo_base + (tid + 256) * 4);
@@ -4819,7 +4821,7 @@ __global__ void __launch_bounds__(THREADS, (T <= 6) ? 4 : 3) gr_down_q8_gfx906_f
             const float4 r0 = r0_c[ck];
             xs_h2[k][tid * 2 + 0] = gr906_f32x2_to_h2((r0.x * sc) * wn0.x, (r0.y * sc) * wn0.y);
             xs_h2[k][tid * 2 + 1] = gr906_f32x2_to_h2((r0.z * sc) * wn0.z, (r0.w * sc) * wn0.w);
-            if (tid < 64) {
+            if constexpr (TAIL4 > 0) if (tid < TAIL4) {
                 const float4 r1 = r1_c[ck];
                 const int u = (tid + 256) * 2;
                 xs_h2[k][u + 0] = gr906_f32x2_to_h2((r1.x * sc) * wn1.x, (r1.y * sc) * wn1.y);
@@ -4985,6 +4987,7 @@ __global__ void __launch_bounds__(THREADS, 4) gr_down_q8_gfx906_s8_2k_kernel(GrM
     const int c = sl >> 1, col_base = sl * SL, bo_base = (sl & 1) * SL;
     const bool have_inj = (m.a[0].q8_inject != nullptr || m.a[0].w_inject != nullptr);
 
+    constexpr int TAIL4 = SL / 4 - THREADS;
     if (rg == 0) {
         // Dedicated exact-FP32 ssg + inject CTA (only 8 CTAs across grid; #pragma nounroll avoids inflating VGPRs for rg=1..20!)
 #pragma nounroll
@@ -4998,7 +5001,7 @@ __global__ void __launch_bounds__(THREADS, 4) gr_down_q8_gfx906_s8_2k_kernel(GrM
                 r0.z = fmaf(b0.z, gw, r0.z); r0.w = fmaf(b0.w, gw, r0.w);
             }
             float ss = fmaf(r0.x, r0.x, fmaf(r0.y, r0.y, fmaf(r0.z, r0.z, r0.w * r0.w)));
-            if (tid < 64) {
+            if constexpr (TAIL4 > 0) if (tid < TAIL4) {
                 const int idx4 = tid + 256;
                 float4 r1 = *reinterpret_cast<const float4*>(a.R + col_base + idx4 * 4);
                 if (a.apply) {
@@ -5070,8 +5073,8 @@ __global__ void __launch_bounds__(THREADS, 4) gr_down_q8_gfx906_s8_2k_kernel(GrM
     }
 
     const float4 wn0 = *reinterpret_cast<const float4*>(m.a[0].w_norm + col_base + tid * 4);
-    const float4 wn1 = (tid < 64) ? *reinterpret_cast<const float4*>(m.a[0].w_norm + col_base + (tid + 256) * 4)
-                                  : make_float4(0.f, 0.f, 0.f, 0.f);
+    const float4 wn1 = (TAIL4 > 0 && tid < TAIL4) ? *reinterpret_cast<const float4*>(m.a[0].w_norm + col_base + (tid + 256) * 4)
+                                                  : make_float4(0.f, 0.f, 0.f, 0.f);
 
     auto stage_q_chunk = [&](auto k0_tag, auto kc_tag) {
         constexpr int K0 = decltype(k0_tag)::value;
@@ -5093,7 +5096,7 @@ __global__ void __launch_bounds__(THREADS, 4) gr_down_q8_gfx906_s8_2k_kernel(GrM
             reinterpret_cast<int32_t*>(xs_q[k])[tid] = am0 > 0.0f ? gr906_pack4_i8(v0, 127.0f / am0) : 0;
             if (sub8 == 0) xs_d[k][tid >> 3] = am0 * (1.0f / 127.0f);
 
-            if (tid < 64) {
+            if constexpr (TAIL4 > 0) if (tid < TAIL4) {
                 const int idx4 = tid + 256;
                 float4 r1 = *reinterpret_cast<const float4*>(a.R + col_base + idx4 * 4);
                 if (a.apply) {
@@ -5484,8 +5487,9 @@ __global__ void __launch_bounds__(THREADS, 4) gr_up_bf16_gfx906_kernel(GrMulti m
 template <int T>
 __global__ void __launch_bounds__(THREADS, (T <= 4) ? 4 : ((T <= 7) ? 3 : 2)) gr_down_bf16_f32_gfx906_kernel(GrMulti m, float* __restrict__ part,
                                                                                             float* __restrict__ ssg) {
-    constexpr int SL = Q8_906_SL8;               // 1280 cols per slice (KS=8 -> 2 slices per stream)
-    constexpr int TILE = 640;                    // 640 floats = 160 float4s (1 float4 per tid < 160)
+    constexpr int SL = Q8_906_SL8;               // 1280 (flash_next) or 1024 (q4_lite) cols per slice
+    constexpr int TILE = SL / 2;                 // 640 (flash_next) or 512 (q4_lite)
+    constexpr int TAIL4 = SL / 4 - THREADS;
     constexpr int RPW = 2;                       // 16 rows/CTA -> 1 inject + 20 down = 21 x 8 = 168 CTAs
     __shared__ alignas(16) float xs_f[T][TILE];
     __shared__ float red_ss[8][T];
@@ -5509,7 +5513,7 @@ __global__ void __launch_bounds__(THREADS, (T <= 4) ? 4 : ((T <= 7) ? 3 : 2)) gr
                 r0.z = fmaf(b0.z, gw, r0.z); r0.w = fmaf(b0.w, gw, r0.w);
             }
             float ss = fmaf(r0.x, r0.x, fmaf(r0.y, r0.y, fmaf(r0.z, r0.z, r0.w * r0.w)));
-            if (tid < 64) {
+            if constexpr (TAIL4 > 0) if (tid < TAIL4) {
                 const int idx4 = tid + 256;
                 float4 r1 = *reinterpret_cast<const float4*>(a.R + col_base + idx4 * 4);
                 if (a.apply) {
@@ -5664,7 +5668,7 @@ __device__ __forceinline__ float gr906_dot4v(float w0, float w1, float w2, float
 
 template <int T>
 __global__ void __launch_bounds__(THREADS, 4) gr_norm_bf16_hcf_gfx906_kernel(GrMulti m) {
-    static_assert(N == 2560 && THREADS == 256, "gr_norm_bf16_hcf_gfx906 geometry");
+    static_assert((N == 2048 || N == 2560) && THREADS == 256, "gr_norm_bf16_hcf_gfx906 geometry");
     __shared__ float red[4];
     __shared__ float s_rs;
     const int tid = int(threadIdx.x), lane64 = tid & 63, w64 = tid >> 6;
@@ -5694,7 +5698,7 @@ __global__ void __launch_bounds__(THREADS, 4) gr_norm_bf16_hcf_gfx906_kernel(GrM
     const float4 xv0 = load_one(tid);
     const float4 xv1 = load_one(tid + 256);
     float4 xv2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if (tid < 128) xv2 = load_one(tid + 512);
+    if constexpr (N > 2048) if (tid < (N / 4 - 512)) xv2 = load_one(tid + 512);
 
     const float vss = gr906_dpp_sum64(ss);
     if (lane64 == 0) red[w64] = vss;
@@ -5709,7 +5713,7 @@ __global__ void __launch_bounds__(THREADS, 4) gr_norm_bf16_hcf_gfx906_kernel(GrM
     const float rs = s_rs;
     Xn4[tid] = make_float4(xv0.x * rs, xv0.y * rs, xv0.z * rs, xv0.w * rs);
     Xn4[tid + 256] = make_float4(xv1.x * rs, xv1.y * rs, xv1.z * rs, xv1.w * rs);
-    if (tid < 128) Xn4[tid + 512] = make_float4(xv2.x * rs, xv2.y * rs, xv2.z * rs, xv2.w * rs);
+    if constexpr (N > 2048) if (tid < (N / 4 - 512)) Xn4[tid + 512] = make_float4(xv2.x * rs, xv2.y * rs, xv2.z * rs, xv2.w * rs);
 }
 
 // XOR-swizzled 16,384 B exact TILE=512 LDS, KS=4 (1 stream/slice, 5 tiles), 4 Wave64s/CTA x 2 rows/wave (164 CTAs),
@@ -5846,7 +5850,7 @@ __global__ void __launch_bounds__(LR) gr_mid_hcf_ks_gfx906_kernel(GrMulti m) {
 
 template <int T, bool FUSED_MID, int KS>
 __global__ void __launch_bounds__(THREADS, 5) gr_up_hcf_gfx906_kernel(GrMulti m) {
-    static_assert(LR == 320 && HC == 4 && UP8_COLS == 8 && THREADS == 256, "gr_up_hcf_gfx906 geometry");
+    static_assert(LR % 64 == 0 && LR >= 128 && HC == 4 && UP8_COLS == 8 && THREADS == 256, "gr_up_hcf_gfx906 geometry");
     __shared__ alignas(16) float lo_a[T][LR / 2];   // even float4s
     __shared__ alignas(16) float lo_b[T][LR / 2];   // odd  float4s (j^4 swizzled -> 0 bank conflicts, 0 padding)
     __shared__ float g_out[T][HC][UP8_COLS];
@@ -6009,7 +6013,7 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
                                   int stamp_i0) {
 #if defined(STRATA_HIP_GFX906)
     const int gfx906_mode = hc_q8_gfx906_mode();
-    if ((gfx906_mode == 1 || gfx906_mode == 3) && (LR == 320) && (D % Q8_906_SL8 == 0) && (N % 512 == 0) && (HC == 4) && (N % UP8_COLS == 0)) {
+    if ((gfx906_mode == 1 || gfx906_mode == 3) && (LR % 64 == 0 && LR >= 128) && (D % Q8_906_SL8 == 0) && (N % 512 == 0) && (HC == 4) && (N % UP8_COLS == 0)) {
         auto align16 = [](size_t x) { return (x + 15u) & ~size_t(15u); };
         uint8_t* base = reinterpret_cast<uint8_t*>(part);
         size_t off = 0;
@@ -6517,7 +6521,7 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
             seen.emplace_back(dev, st);
             return n;
         }();
-        if (gr_gfx906_bf16_mode() > 0 && (LR == 320) && (D % Q8_906_SL8 == 0) && (N % 512 == 0) && (HC == 4) && (N % UP8_COLS == 0)) {
+        if (gr_gfx906_bf16_mode() > 0 && (LR % 64 == 0 && LR >= 128) && (D % Q8_906_SL8 == 0) && (N % 512 == 0) && (HC == 4) && (N % UP8_COLS == 0)) {
             launch_bf16_gfx906(m, xn_scratch, st, stamp_buf, stamp_i0);
             const cudaError_t eb = cudaGetLastError();
             if (eb != cudaSuccess) {
