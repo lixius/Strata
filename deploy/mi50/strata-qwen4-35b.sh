@@ -31,6 +31,7 @@
 #    DRAFT_CONF=0.30  DF2_ATTN_MODE=causal|noncausal  DF2_PROB=1  DF2_HEAD=native|pruned (默认 native 全量 248K SoA 零漏词最优)
 #    SPEC=8 (DFlash2 默认 8, MTP 默认 3)  SPEC_COST=0|1  HC_Q8_MODE=4|1|2
 #    VISION=cpu|off (默认 cpu: 0 显存占用, 需存在 mmproj-Qwen4-35B-A3B-BF16.gguf 与 strata-vision)  VISION_THREADS=18  VISION_MAX_TOKENS=1024
+#    PLE_Q8=auto|1|0 (默认 auto: 存在 Qwen4-35B-A3B-GGUF/engram/Qwen4-35B-A3B-PLE-Q8_0.gguf 时自动启用 8-bit Q8_0 Engram 表, 0 额外显存)
 #    RAM+SSD 两级会话缓存 (默认全档开启, 与 Qwen3.8 独立目录互不覆盖):
 #      CONV_CACHE_MIB=32768  CONV_CACHE_SLOTS=48  CONV_SPILL_MIB=204800  CONV_SPILL_PERSIST=1
 #      CONV_SPILL_DIR=/work/Strata-data/conversation-spill-qwen4/<quant>  EXACT_REPLY_CACHE=1
@@ -321,18 +322,32 @@ if [[ "$VISION" == "cpu" ]] && [[ -f "$VISION_MMPROJ_HOST" ]] && [[ "$ACTION" ==
   ACTIVE_VISION="cpu"
 fi
 
+PLE_Q8="${PLE_Q8:-auto}"
+PLE_Q8_HOST="${PLE_Q8_HOST:-$WORK_ROOT/models/Qwen4-35B-A3B-GGUF/engram/Qwen4-35B-A3B-PLE-Q8_0.gguf}"
+PLE_Q8_CTR="${PLE_Q8_CTR:-/models/Qwen4-35B-A3B-GGUF/engram/Qwen4-35B-A3B-PLE-Q8_0.gguf}"
+G2_SET=0; [[ -n "${G2_CTR:-}" ]] && G2_SET=1
+ACTIVE_PLE="default"
+
 if [[ "$QUANT" == "q5_k_xl" ]]; then
   PACK_CTR="${PACK_CTR:-/work/Strata-data/packs/qwen4_q5kxl}"
   G1_CTR="${G1_CTR:-/models/Qwen4-35B-A3B-GGUF/UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf}"
   G2_CTR="${G2_CTR:-/models/Qwen4-35B-A3B-GGUF/UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf}"
   MTP_CTR="${MTP_CTR:-/work/Strata-data/mtp/qwen4_q5kxl_rt}"
   MODEL_NAME="${MODEL_NAME:-qwen4-35b-a3b-q5}"
+  ACTIVE_PLE="q5_1"
 else
   PACK_CTR="${PACK_CTR:-/work/Strata-data/packs/qwen4_q4kxl}"
   G1_CTR="${G1_CTR:-/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf}"
   G2_CTR="${G2_CTR:-/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf}"
   MTP_CTR="${MTP_CTR:-/work/Strata-data/mtp/qwen4_rt}"
   MODEL_NAME="${MODEL_NAME:-qwen4-35b-a3b-q4}"
+  ACTIVE_PLE="iq4_nl"
+fi
+if [[ "$G2_SET" == "0" ]]; then
+  if [[ "$PLE_Q8" == "1" ]] || { [[ "$PLE_Q8" == "auto" ]] && [[ -f "$PLE_Q8_HOST" ]]; }; then
+    G2_CTR="$PLE_Q8_CTR"
+    ACTIVE_PLE="q8_0"
+  fi
 fi
 
 RUN_HOST="$WORK_ROOT/run"
@@ -586,7 +601,7 @@ DRAFTER_DESC="$ACTIVE_DRAFTER"
 if [[ "$ACTIVE_DRAFTER" == "dflash2" ]]; then
   DRAFTER_DESC="dflash2(head=${ACTIVE_DF2_HEAD},conf=${DRAFT_CONF},attn=${DF2_ATTN_MODE},prob=${DF2_PROB})"
 fi
-echo "Starting Qwen4-35B-A3B [preset=$PRESET quant=$QUANT P=$PARALLEL ctx=$CTX kv=$KV_TYPE kv_res=$KV_RESIDENT drafter=$DRAFTER_DESC spec=$SPEC vision=$ACTIVE_VISION hc_q8_mode=$HC_Q8_MODE conv_ram=${CONV_CACHE_MIB}MiB/${CONV_CACHE_SLOTS}slots spill=${CONV_SPILL_MIB}MiB(persist=$CONV_SPILL_PERSIST)] on http://${HOST}:${PORT}"
+echo "Starting Qwen4-35B-A3B [preset=$PRESET quant=$QUANT ple=$ACTIVE_PLE P=$PARALLEL ctx=$CTX kv=$KV_TYPE kv_res=$KV_RESIDENT drafter=$DRAFTER_DESC spec=$SPEC vision=$ACTIVE_VISION hc_q8_mode=$HC_Q8_MODE conv_ram=${CONV_CACHE_MIB}MiB/${CONV_CACHE_SLOTS}slots spill=${CONV_SPILL_MIB}MiB(persist=$CONV_SPILL_PERSIST)] on http://${HOST}:${PORT}"
 if [[ "$DAEMON" == "1" ]]; then
   nohup "${SRV_CMD[@]}" > "$SRV_LOG_HOST" 2>&1 < /dev/null &
   for _ in $(seq 1 240); do
