@@ -116,7 +116,47 @@
 
 ---
 
-## 5. Strata MI50 本地优化版 vs llama.cpp 选型结论
+## 5. 超长上下文（`256K / 512K / 1M`）与 RAM+SSD 两级会话缓存实测
+
+Qwen4-35B-A3B GGUF 原生声明 `qwen4exp.context_length = 1,048,576`（1M 原生训练，`rope.freq_base = 10,000,000`，无需 YaRN 外推），且 40 层中仅 10 层为 QSA 注意力层（`n_head_kv = 2, head_dim = 256`），FP16 KV 仅 **`20 KiB/token`**。借助 Strata 原生 **流式 KV 缓存（`--kv-resident 32768`）**，仅将热点 32K FP16 KV（`640 MiB`）与全量索引池（`idx_pooled`）常驻显存，完整全量 FP16 KV 存放在锁页主机内存中按需经 PCIe 零拷贝流式拉取，**32 GiB MI50 无需牺牲 10,240/10,240 全专家驻留，即可零损 FP16 KV 开启 256K / 512K / 1M 原生上下文**。
+
+### 5.1 新增 Q5 超长上下文预设与显存/锁页内存预算
+
+| 预设名 | 上下文上限 | KV 精度 & 驻显存窗 | 锁页内存 (Pinned RAM) | 全专家驻留 | 空闲显存（实测 / 估算） | 短上下文基线 (384 tok) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`q5-256k`** | `262,144` (256K) | `fp16`, `--kv-resident 32768` | **`5.00 GiB`** (实测) | `10,240 / 10,240` | **`4,499 MiB`** (实测，加载后 `4,545 MiB`) | **`146.80 tok/s`** |
+| **`q5-512k`** | `524,288` (512K) | `fp16`, `--kv-resident 32768` | **`10.00 GiB`** (实测) | `10,240 / 10,240` | **`4,109 MiB`** (实测，加载后 `4,155 MiB`) | **`146.94 tok/s`** |
+| **`q5-1m`** | `1,048,576` (1M) | `fp16`, `--kv-resident 32768` | `20.00 GiB` (估算) | `10,240 / 10,240` | `~3,300 MiB` (估算) | 同 `q5-256k/512k` |
+
+> **关键发现**：开启 `256K` / `512K` 流式 FP16 KV 后，剩余空闲显存（`4,499 / 4,109 MiB`）甚至与 64K 非流式档（`4,127 MiB`）持平或更宽裕，且短上下文解码速度零回退（`146.80` vs `146.94 tok/s`）。
+
+### 5.2 `q5-256k` 实测：超长文本预填充、流式解码与大海捞针（NIAH）
+
+> 测试构造为完全非重复的真实感运维日志（杜绝后缀投机作弊），口令针埋于 **25% 深度**（距结尾 `96K–184K` tokens，100% 已被逐出 32K 显存窗、必须由显存 `idx_pooled` 定位并经 PCIe 从锁页内存流式拉回），`temperature=0`、`enable_thinking=false`、生成 `256` tokens。
+
+| 测试点 | 实际 `prompt_tokens` | 预填充速度 (引擎 / HTTP 端到端) | Prefill 耗时 / TTFT | 流式解码速度 | 显存块命中率 / PCIe 读量 | NIAH 召回 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **128K NIAH** | `128,085` | **`1,785.0`** / `1,780.5 tok/s` | `71.94 s` | **`107.73 tok/s`** (256 tok) | `91.58%` / `658.1 MiB` | **100% 精准命中** |
+| **245K 满载 NIAH**（93.4% 256K） | `244,858` | **`1,741.2`** / `1,737.3 tok/s` | `140.94 s` | **`107.37 tok/s`** (252 tok) | `88.72%` / `809.6 MiB` | **100% 精准命中** |
+| **245K 多轮追问（前缀复用）** | `245,147`（复用 `245,109`） | — | **`0.328 s`**（328 ms!） | **`129.51 tok/s`** (33 tok) | `89.42%` | **100% 精准复述口令+档案号** |
+
+> 即使在 **245K** 深度上下文中，仅靠 `32K` 显存驻留窗就取得了 **`88.72%`** 的显存块命中率，流式解码仍稳居 **`107.4 tok/s`**，且 245K 多轮追问首字延迟直降至 **`0.328 秒`**！
+
+### 5.3 RAM + NVMe SSD 两级会话缓存实测（独立隔离，不覆盖 Qwen3.8 缓存）
+
+全预设默认开启两级会话缓存（均可通过环境变量覆盖）：
+- **一级 RAM 缓存**：`CONV_CACHE_MIB=32768`（32 GiB 按需分配）、`CONV_CACHE_SLOTS=48`、`EXACT_REPLY_CACHE=1`
+- **二级 NVMe SSD 持久化缓存**：`CONV_SPILL_MIB=204800`（200 GiB）、`CONV_SPILL_PERSIST=1`、目录按量化独立隔离至 `CONV_SPILL_DIR=/work/Strata-data/conversation-spill-qwen4/<quant>`（避免 `--conversation-spill-persist` 清理 Qwen3.8 的 `/work/Strata-data/conversation-spill/fp-*` 目录）
+
+| 两级缓存场景（`q5-256k` 实测） | 会话长度 / 快照大小 | 写/换出耗时 | 恢复耗时 | 端到端 TTFT（对比冷读） | 精度验证 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **RAM 换出（245K / 128K）** | `245,179` (`6.31 GB`) / `128,340` (`3.39 GB`) | `2.36 s` / `1.89 s` | — | 后台常驻内存 | — |
+| **RAM 多会话切换恢复**（A→B→A） | `40,541 tok` (`1.16 GB`) | `599 ms` | **`143.5 ms`** | **`0.97 s`**（冷读 `23.72 s`，**提速 24.4×**） | **100% 准确** |
+| **RAM→NVMe SSD 淘汰落盘 + 重启后冷盘恢复** | `40,541 tok` (`1,110 MiB`) | **`1.635 s`** (`679 MiB/s`) | **`1.013 s` 读盘** (`1,096 MiB/s`) + `450 ms` 状态恢复 | **`1.71 s`**（冷读 `21.07 s`，**重启后仍提速 12.3×**） | 启动自动 `1 conversation adopted`，**100% 准确** |
+
+---
+
+## 6. Strata MI50 本地优化版 vs llama.cpp 选型结论
 
 对于 `Qwen4-35B-A3B` 在 MI50 (`gfx906`, 32 GiB) 上运行，**本地优化版 Strata 仍是无可替代的最优推理引擎**：
 1. **原生架构契合度**：Qwen4-35B-A3B 包含 **4 路 Hyper-Connection + 30 层 GDN 线性注意力 + 10 层 QSA 稀疏索引注意力 + 160M 行 Engram RAM 表 + 内嵌 `blk.40` MTP**。Strata 针对 `gfx906` 编写了全链路零拷贝融合核（WY Chunked GDN、Flash QSA、纯 FP32 `Q8_0` HCF、`i8b64` V4 K-quant 预填充、`64-row SoA` `Q6_K/Q8_0` 词表头），`llama.cpp` 的通用 ROCm 后端在 `gfx906` 上既缺乏 MXINT8 `sdot4` 预填充（预填充慢 2–3×），也缺乏 `blk.40` 原生投机与 HC 融合核。
@@ -125,25 +165,33 @@
 
 ---
 
-## 6. 一键生产部署指南
+## 7. 一键生产部署指南
 
-已提供生产级一键启停与构建脚本 [`deploy/mi50/strata-qwen4-35b.sh`](../deploy/mi50/strata-qwen4-35b.sh)：
+已提供生产级一键启停与构建脚本 [`deploy/mi50/strata-qwen4-35b.sh`](../deploy/mi50/strata-qwen4-35b.sh)（全档默认启用 RAM 32 GiB + NVMe SSD 200 GiB 持久化两级会话缓存与 `EXACT_REPLY_CACHE=1`）：
 
 ```bash
 # 1. 推荐默认档（UD-Q5_K_XL + 内置 MTP spec=3，64K FP16 KV，~159 tok/s 解码 / ~1,918 tok/s 预填充，余 4.1 GiB 显存）
 ./deploy/mi50/strata-qwen4-35b.sh -d
 
-# 2. UD-Q4_K_XL 极速单路档（~160–162 tok/s 解码 / ~1,948 tok/s 预填充，余 7.0 GiB 显存）
+# 2. UD-Q5_K_XL 超长上下文三档（零损 FP16 流式 KV --kv-resident 32768 + 内置 MTP，100% 全专家常驻显存）
+./deploy/mi50/strata-qwen4-35b.sh --preset q5-256k -d   # 256K (5 GiB 锁页内存, 余 4.5 GiB 显存, 245K 解码 ~107 tok/s)
+./deploy/mi50/strata-qwen4-35b.sh --preset q5-512k -d   # 512K (10 GiB 锁页内存, 余 4.1 GiB 显存)
+./deploy/mi50/strata-qwen4-35b.sh --preset q5-1m -d     # 1M 原生满上下文 (20 GiB 锁页内存, 余 ~3.3 GiB 显存)
+
+# 3. 自定义两级会话缓存配额示例（可选：如需关闭 SSD 持久化设 CONV_SPILL_PERSIST=0 或 CONV_SPILL_MIB=0）
+CONV_CACHE_MIB=24576 CONV_SPILL_MIB=102400 ./deploy/mi50/strata-qwen4-35b.sh --preset q5-256k -d
+
+# 4. UD-Q4_K_XL 极速单路档（~160–162 tok/s 解码 / ~1,948 tok/s 预填充，余 7.0 GiB 显存）
 ./deploy/mi50/strata-qwen4-35b.sh --preset q4-mtp -d
 
-# 3. 4 路并发零损 FP16 档（UD-Q4_K_XL，~197 tok/s 聚合）或高精度 4 路档（UD-Q5_K_XL k8t4，~180 tok/s 聚合）
+# 5. 4 路并发零损 FP16 档（UD-Q4_K_XL，~197 tok/s 聚合）或高精度 4 路档（UD-Q5_K_XL k8t4，~180 tok/s 聚合）
 ./deploy/mi50/strata-qwen4-35b.sh --preset q4-p4 -d
 ./deploy/mi50/strata-qwen4-35b.sh --preset q5-p4 -d
 
-# 4. 8 路并发极速吞吐档（UD-Q4_K_XL k8t4，~238 tok/s 聚合）
+# 6. 8 路并发极速吞吐档（UD-Q4_K_XL k8t4，~238 tok/s 聚合）
 ./deploy/mi50/strata-qwen4-35b.sh --preset q4-p8 -d
 
-# 5. 局域网监听 + 查看状态/日志/停止/重编译
+# 7. 局域网监听 + 查看状态/日志/停止/重编译
 API_KEY="your-secret" ./deploy/mi50/strata-qwen4-35b.sh -H 0.0.0.0 -p 8082 -d
 ./deploy/mi50/strata-qwen4-35b.sh status
 ./deploy/mi50/strata-qwen4-35b.sh logs engine

@@ -8,6 +8,9 @@
 #  用法:
 #    ./strata-qwen4-35b.sh                          # 前台启动默认档 (q5-mtp: UD-Q5_K_XL + 内置MTP, 64K FP16 KV)
 #    ./strata-qwen4-35b.sh -d                       # 后台启动并等待 /health 就绪
+#    ./strata-qwen4-35b.sh --preset q5-256k -d      # UD-Q5_K_XL + MTP 256K 零损 FP16 KV 流式档 (32K 驻显存 + 5 GiB 锁页内存)
+#    ./strata-qwen4-35b.sh --preset q5-512k -d      # UD-Q5_K_XL + MTP 512K 零损 FP16 KV 流式档 (32K 驻显存 + 10 GiB 锁页内存)
+#    ./strata-qwen4-35b.sh --preset q5-1m -d        # UD-Q5_K_XL + MTP 1M 原生满上下文零损 FP16 KV 流式档 (32K 驻显存 + 20 GiB 锁页内存)
 #    ./strata-qwen4-35b.sh --preset q4-mtp -d       # UD-Q4_K_XL + 内置 MTP 极速单路档 (余 7.0 GiB 显存)
 #    ./strata-qwen4-35b.sh --preset q5-solo -d      # UD-Q5_K_XL 纯单路零投机档 (余 5.0 GiB 显存, 可扩 128K FP16)
 #    ./strata-qwen4-35b.sh --preset q4-p4 -d        # UD-Q4_K_XL 4路并发零损 FP16 KV 档 (~197 tok/s 聚合)
@@ -17,8 +20,13 @@
 #    ./strata-qwen4-35b.sh stop | status | logs [engine] | build
 #
 #  常用环境变量覆盖:
-#    PRESET=q5-mtp|q4-mtp|q5-solo|q4-solo|q4-p4|q5-p4|q4-p8
-#    CTX=65536  KV_TYPE=fp16|k8t4  SPEC=3  SPEC_COST=0|1  HC_Q8_MODE=4|1|2
+#    PRESET=q5-mtp|q5-256k|q5-512k|q5-1m|q4-mtp|q5-solo|q4-solo|q4-p4|q5-p4|q4-p8
+#    CTX=65536|262144|524288|1048576  KV_TYPE=fp16|k8t4  KV_RESIDENT=0|32768 (0=全显存, >0=流式KV驻显存窗)
+#    SPEC=3  SPEC_COST=0|1  HC_Q8_MODE=4|1|2
+#    RAM+SSD 两级会话缓存 (默认全档开启, 与 Qwen3.8 独立目录互不覆盖):
+#      CONV_CACHE_MIB=32768  CONV_CACHE_SLOTS=48  CONV_SPILL_MIB=204800  CONV_SPILL_PERSIST=1
+#      CONV_SPILL_DIR=/work/Strata-data/conversation-spill-qwen4/<quant>  EXACT_REPLY_CACHE=1
+#      CONV_CACHE_MIN_FREE_MIB=""  CONV_CACHE_MIN_TOKENS=""
 #    HOST=127.0.0.1  PORT=8082  API_KEY=""  CTR_NAME=strata714
 #    WORK_ROOT=$HOME/mi50-rocm  REPO_CTR=/work/Strata-mi50-q4  BUILD_DIR=$REPO_CTR/build-q4lite-mi50
 # =============================================================================
@@ -50,7 +58,7 @@ while [[ $# -gt 0 ]]; do
     -p|--port) PORT="$2"; shift 2 ;;
     -d|--daemon) DAEMON=1; shift ;;
     -h|--help)
-      sed -n '2,28p' "$0"
+      sed -n '2,35p' "$0"
       exit 0 ;;
     *) ARGS+=("$1"); shift ;;
   esac
@@ -60,6 +68,7 @@ done
 QUANT_SET=0; [[ -n "${QUANT:-}" ]] && QUANT_SET=1
 PARALLEL_SET=0; [[ -n "${PARALLEL:-}" ]] && PARALLEL_SET=1
 KV_TYPE_SET=0; [[ -n "${KV_TYPE:-}" ]] && KV_TYPE_SET=1
+KV_RESIDENT_SET=0; [[ -n "${KV_RESIDENT:-}" ]] && KV_RESIDENT_SET=1
 CTX_SET=0; [[ -n "${CTX:-}" ]] && CTX_SET=1
 USE_MTP_SET=0; [[ -n "${USE_MTP:-}" ]] && USE_MTP_SET=1
 SPEC_SET=0; [[ -n "${SPEC:-}" ]] && SPEC_SET=1
@@ -70,7 +79,38 @@ case "$PRESET" in
     [[ "$QUANT_SET" == "0" ]] && QUANT="q5_k_xl"
     [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=1
     [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="fp16"
+    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=0
     [[ "$CTX_SET" == "0" ]] && CTX=65536
+    [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=1
+    [[ "$SPEC_SET" == "0" ]] && SPEC=3
+    [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
+    ;;
+  q5-256k|256k)
+    [[ "$QUANT_SET" == "0" ]] && QUANT="q5_k_xl"
+    [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=1
+    [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="fp16"
+    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=32768
+    [[ "$CTX_SET" == "0" ]] && CTX=262144
+    [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=1
+    [[ "$SPEC_SET" == "0" ]] && SPEC=3
+    [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
+    ;;
+  q5-512k|512k)
+    [[ "$QUANT_SET" == "0" ]] && QUANT="q5_k_xl"
+    [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=1
+    [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="fp16"
+    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=32768
+    [[ "$CTX_SET" == "0" ]] && CTX=524288
+    [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=1
+    [[ "$SPEC_SET" == "0" ]] && SPEC=3
+    [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
+    ;;
+  q5-1m|1m)
+    [[ "$QUANT_SET" == "0" ]] && QUANT="q5_k_xl"
+    [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=1
+    [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="fp16"
+    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=32768
+    [[ "$CTX_SET" == "0" ]] && CTX=1048576
     [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=1
     [[ "$SPEC_SET" == "0" ]] && SPEC=3
     [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
@@ -79,6 +119,7 @@ case "$PRESET" in
     [[ "$QUANT_SET" == "0" ]] && QUANT="q4_k_xl"
     [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=1
     [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="fp16"
+    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=0
     [[ "$CTX_SET" == "0" ]] && CTX=65536
     [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=1
     [[ "$SPEC_SET" == "0" ]] && SPEC=3
@@ -88,6 +129,7 @@ case "$PRESET" in
     [[ "$QUANT_SET" == "0" ]] && QUANT="q5_k_xl"
     [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=1
     [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="fp16"
+    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=0
     [[ "$CTX_SET" == "0" ]] && CTX=65536
     [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=0
     [[ "$SPEC_SET" == "0" ]] && SPEC=4
@@ -97,6 +139,7 @@ case "$PRESET" in
     [[ "$QUANT_SET" == "0" ]] && QUANT="q4_k_xl"
     [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=1
     [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="fp16"
+    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=0
     [[ "$CTX_SET" == "0" ]] && CTX=65536
     [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=0
     [[ "$SPEC_SET" == "0" ]] && SPEC=4
@@ -106,6 +149,7 @@ case "$PRESET" in
     [[ "$QUANT_SET" == "0" ]] && QUANT="q4_k_xl"
     [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=4
     [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="fp16"
+    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=0
     [[ "$CTX_SET" == "0" ]] && CTX=65536
     [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=0
     [[ "$SPEC_SET" == "0" ]] && SPEC=4
@@ -115,6 +159,7 @@ case "$PRESET" in
     [[ "$QUANT_SET" == "0" ]] && QUANT="q5_k_xl"
     [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=4
     [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="k8t4"
+    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=0
     [[ "$CTX_SET" == "0" ]] && CTX=65536
     [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=0
     [[ "$SPEC_SET" == "0" ]] && SPEC=4
@@ -124,13 +169,14 @@ case "$PRESET" in
     [[ "$QUANT_SET" == "0" ]] && QUANT="q4_k_xl"
     [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=8
     [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="k8t4"
+    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=0
     [[ "$CTX_SET" == "0" ]] && CTX=65536
     [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=0
     [[ "$SPEC_SET" == "0" ]] && SPEC=4
     [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
     ;;
   *)
-    echo "Unknown PRESET: $PRESET (valid: q5-mtp, q4-mtp, q5-solo, q4-solo, q4-p4, q5-p4, q4-p8)" >&2
+    echo "Unknown PRESET: $PRESET (valid: q5-mtp, q5-256k, q5-512k, q5-1m, q4-mtp, q5-solo, q4-solo, q4-p4, q5-p4, q4-p8)" >&2
     exit 1 ;;
 esac
 
@@ -139,6 +185,17 @@ POOL_WORKERS="${POOL_WORKERS:-18}"
 AUX_CPUS="${AUX_CPUS:-19,39}"
 VRAM_RESERVE_MIB="${VRAM_RESERVE_MIB:-656}"
 EXPERT_PROFILE="${EXPERT_PROFILE:-/work/run/qwen4-all-experts.bin}"
+
+# RAM + NVMe SSD two-tier conversation cache (isolated per quant from Qwen3.8 spill root)
+CONV_CACHE_MIB="${CONV_CACHE_MIB:-32768}"
+CONV_CACHE_SLOTS="${CONV_CACHE_SLOTS:-48}"
+CONV_SPILL_MIB="${CONV_SPILL_MIB:-204800}"
+CONV_SPILL_DIR="${CONV_SPILL_DIR:-/work/Strata-data/conversation-spill-qwen4/${QUANT}}"
+CONV_SPILL_PERSIST="${CONV_SPILL_PERSIST:-1}"
+CONV_CACHE_MIN_FREE_MIB="${CONV_CACHE_MIN_FREE_MIB:-}"
+CONV_CACHE_MIN_TOKENS="${CONV_CACHE_MIN_TOKENS:-}"
+EXACT_REPLY_CACHE="${EXACT_REPLY_CACHE:-1}"
+SHORT_READ="${SHORT_READ:-128}"
 
 if [[ "$QUANT" == "q5_k_xl" ]]; then
   PACK_CTR="${PACK_CTR:-/work/Strata-data/packs/qwen4_q5kxl}"
@@ -161,11 +218,29 @@ ENG_LOG_HOST="$RUN_HOST/qwen4-35b-prod-engine.log"
 ENG_LOG_CTR="/work/run/qwen4-35b-prod-engine.log"
 SRV_LOG_HOST="$RUN_HOST/qwen4-35b-prod-server.log"
 
+stop_srv() {
+  docker exec "$CTR_NAME" pkill -TERM -f "serve\.server.*qwen4-35b-prod" 2>/dev/null || true
+  for _ in $(seq 1 20); do
+    if ! docker exec "$CTR_NAME" pgrep -f "(serve\.server.*qwen4-35b-prod|build-q4lite-mi50/strata)" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  docker exec "$CTR_NAME" pkill -TERM -f "build-q4lite-mi50/strata" 2>/dev/null || true
+  for _ in $(seq 1 10); do
+    if ! docker exec "$CTR_NAME" pgrep -f "(serve\.server.*qwen4-35b-prod|build-q4lite-mi50/strata)" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  docker exec "$CTR_NAME" pkill -KILL -f "serve\.server.*qwen4-35b-prod" 2>/dev/null || true
+  docker exec "$CTR_NAME" pkill -KILL -f "build-q4lite-mi50/strata" 2>/dev/null || true
+  sleep 1
+}
+
 case "$ACTION" in
   stop)
-    docker exec "$CTR_NAME" pkill -TERM -f "serve\.server.*qwen4-35b-prod" 2>/dev/null || true
-    docker exec "$CTR_NAME" pkill -TERM -f "build-q4lite-mi50/strata" 2>/dev/null || true
-    sleep 1
+    stop_srv
     echo "Stopped Qwen4-35B-A3B server."
     exit 0 ;;
   status)
@@ -216,7 +291,24 @@ args = [
     "--pool-workers", "$POOL_WORKERS",
     "--aux-cpus", "$AUX_CPUS",
     "--pcie-frac", "0",
+    "--short-read", "$SHORT_READ",
 ]
+if int("$KV_RESIDENT") > 0:
+    args += ["--kv-resident", "$KV_RESIDENT"]
+if "$CONV_CACHE_MIB":
+    args += ["--conversation-cache-mib", "$CONV_CACHE_MIB"]
+if "$CONV_CACHE_SLOTS":
+    args += ["--conversation-cache-slots", "$CONV_CACHE_SLOTS"]
+if "$CONV_SPILL_MIB":
+    args += ["--conversation-spill-mib", "$CONV_SPILL_MIB"]
+if "$CONV_SPILL_DIR":
+    args += ["--conversation-spill-dir", "$CONV_SPILL_DIR"]
+if "$CONV_SPILL_PERSIST" == "1":
+    args += ["--conversation-spill-persist"]
+if "$CONV_CACHE_MIN_FREE_MIB":
+    args += ["--conversation-cache-min-free-mib", "$CONV_CACHE_MIN_FREE_MIB"]
+if "$CONV_CACHE_MIN_TOKENS":
+    args += ["--conversation-cache-min-tokens", "$CONV_CACHE_MIN_TOKENS"]
 if "$USE_MTP" == "1":
     args += ["--mtp", "$MTP_CTR", "--mtp-hnorm", "stream"]
 
@@ -299,13 +391,13 @@ with open("$CFG_HOST", "w") as f:
 PY
 
 # Stop any prior qwen4 prod instance cleanly
-docker exec "$CTR_NAME" pkill -TERM -f "serve\.server.*qwen4-35b-prod" 2>/dev/null || true
-docker exec "$CTR_NAME" pkill -TERM -f "build-q4lite-mi50/strata" 2>/dev/null || true
-sleep 1
+stop_srv
 
 SRV_CMD=(
   docker exec -u "$(id -u):$(id -g)" -e HOME=/tmp
-  -e "PYTHONPATH=${REPO_CTR}/terminal" -w "$REPO_CTR" "$CTR_NAME"
+  -e "PYTHONPATH=${REPO_CTR}/terminal"
+  -e "STRATA_EXACT_REPLY_CACHE=${EXACT_REPLY_CACHE}"
+  -w "$REPO_CTR" "$CTR_NAME"
   "$VENV_PY" -m serve.server
   --engine strata --config "$CFG_CTR"
   --host "$HOST" --port "$PORT"
@@ -315,10 +407,10 @@ if [[ -n "$API_KEY" ]]; then
   SRV_CMD+=(--api-key "$API_KEY")
 fi
 
-echo "Starting Qwen4-35B-A3B [preset=$PRESET quant=$QUANT P=$PARALLEL ctx=$CTX kv=$KV_TYPE mtp=$USE_MTP spec=$SPEC hc_q8_mode=$HC_Q8_MODE] on http://${HOST}:${PORT}"
+echo "Starting Qwen4-35B-A3B [preset=$PRESET quant=$QUANT P=$PARALLEL ctx=$CTX kv=$KV_TYPE kv_res=$KV_RESIDENT mtp=$USE_MTP spec=$SPEC hc_q8_mode=$HC_Q8_MODE conv_ram=${CONV_CACHE_MIB}MiB/${CONV_CACHE_SLOTS}slots spill=${CONV_SPILL_MIB}MiB(persist=$CONV_SPILL_PERSIST)] on http://${HOST}:${PORT}"
 if [[ "$DAEMON" == "1" ]]; then
   nohup "${SRV_CMD[@]}" > "$SRV_LOG_HOST" 2>&1 < /dev/null &
-  for _ in $(seq 1 180); do
+  for _ in $(seq 1 240); do
     if curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
       echo "Ready on http://${HOST}:${PORT} (logs: $SRV_LOG_HOST / $ENG_LOG_HOST)"
       exit 0
