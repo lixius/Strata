@@ -16970,6 +16970,16 @@ int main(int argc, char** argv) {
             const char* e = std::getenv("STRATA_BATCH_DF2_CONF");
             return e != nullptr && e[0] != '\0' ? std::atof(e) : (o.draft_conf > 0.0 ? o.draft_conf : 0.35);
         }();
+        // When only 1 slot is active in batch mode (e.g. a long thinking turn that stayed in its slot after
+        // SOLO_AGAIN_MAX), at most win_cap (8) single-slot graphs exist per slot (same as solo), so applying
+        // --draft-conf avoids running full 8-row windows during high-entropy thinking without multi-slot graph churn.
+        const double df2_solo_conf = [&] {
+            if (const char* e = std::getenv("STRATA_BATCH_DF2_FIXED"); e != nullptr && e[0] != '\0' && e[0] != '0')
+                return 0.0;
+            if (const char* c = std::getenv("STRATA_BATCH_DF2_CONF"); c != nullptr && c[0] != '\0')
+                return std::max(0.0, std::atof(c));
+            return o.draft_conf > 0.0 ? o.draft_conf : 0.0;
+        }();
         const int df2_cap = [] {
             const char* e = std::getenv("STRATA_BATCH_DF2_MAXX");
             if (e == nullptr || e[0] == '\0') e = std::getenv("STRATA_BATCH_DF2_MAX_DRAFT");
@@ -17326,10 +17336,11 @@ int main(int argc, char** argv) {
                     want = std::min<int>(want, (int) std::max<int64_t>(0, (int64_t) o.max_context - q.p - 2));
                     if (q.draft_ready) {
                         want = std::min(want, std::max(0, q.n_drafts));
-                        if (df2_conf > 0.0) {   // a draft row is worth its cost where the chain so far is likely: the product of the selector's probabilities
+                        const double active_conf = (nact == 1 && df2_solo_conf > 0.0) ? df2_solo_conf : df2_conf;
+                        if (active_conf > 0.0) {   // a draft row is worth its cost where the chain so far is likely: the product of the selector's probabilities
                             double chain = 1.0;
                             int keep_n = 0;
-                            while (keep_n < want && (chain *= (double) q.dprob[(size_t) keep_n]) >= df2_conf) ++keep_n;
+                            while (keep_n < want && (chain *= (double) q.dprob[(size_t) keep_n]) >= active_conf) ++keep_n;
                             want = keep_n;
                         }
                     }
@@ -17508,6 +17519,7 @@ int main(int argc, char** argv) {
             };
             std::vector<PendingSlotMtp> pending_mtp;
             if (try_fused_mtp) pending_mtp.reserve((size_t) A);
+            int pushed[strata::kernels::kVerifyMaxT] = {};
             for (int t = 0; t < A; ++t) {
                 const int b = active[t];
                 BSlot& sl = bs[(size_t) b];
@@ -17528,6 +17540,7 @@ int main(int argc, char** argv) {
                 for (int j = 0; j < keep[b]; ++j) {
                     const int32_t y = outb[first[t] + j];
                     sl.ids.push_back(tok[first[t] + j]);
+                    ++pushed[t];
                     std::printf("BT %d %d\n", b, (int) y);
                     ++sl.produced;
                     strata::core::slot_hold_emitted(sl.hold, (int64_t) y);
@@ -17582,10 +17595,33 @@ int main(int argc, char** argv) {
                 struct Df2Cand { int t = 0; int b = -1; int kp = 1; int nd = 1; };
                 std::vector<Df2Cand> df2_cands;
                 df2_cands.reserve((size_t) A);
+                static const bool batch_df2_end_update =
+                    std::getenv("STRATA_DF2_END_UPDATE") == nullptr || std::getenv("STRATA_DF2_END_UPDATE")[0] != '0';
                 for (int t = 0; t < A; ++t) {
                     const int b = active[t];
                     BSlot& sl = bs[(size_t) b];
-                    if (!sl.active) continue;
+                    if (!sl.active) {
+                        // Mirror the solo loop's df2_end_update: a finishing/yielded slot pushed `pushed[t]` rows
+                        // into sl.ids; update its drafter's ring and ring log before copy_from_slot -> begin_request,
+                        // otherwise cur_.hist lags sl.ids and invalidates the entire 2048-row context ring.
+                        if (batch_df2_end_update && sl.cached && pushed[t] > 0) {
+                            strata::core::Dflash2Drafter& d = *slot_df2[(size_t) b];
+                            d.note_rows(tok + first[t], pushed[t], pos[first[t]]);
+                            if (d.has_deferred() && !d.catch_up(pos[first[t]], err)) {
+                                drain_async_commit();
+                                std::printf("ERR batch DFlash2 slot %d end catch-up: %s\n", b, err.c_str());
+                                return false;
+                            }
+                            d.clear_deferred();
+                            if (!ver.gather_taps(d.landing(), d.device(), first[t], pushed[t], 0, d.stream(), err) ||
+                                !d.context(d.landing(), pushed[t], pos[first[t]], err)) {
+                                drain_async_commit();
+                                std::printf("ERR batch DFlash2 slot %d end context: %s\n", b, err.c_str());
+                                return false;
+                            }
+                        }
+                        continue;
+                    }
                     // The slot's committed rows' taps (every stage's share, landed on the drafter's card) are its drafter's next context; its drafts follow
                     // from the last committed token.  The window's host sync is behind us, so the taps are final (and untouched by async_commit).
                     strata::core::Dflash2Drafter& d = *slot_df2[(size_t) b];

@@ -183,6 +183,23 @@
 
 > **关键发现**：在 `q5-p2` / `q5-p4` 上保持默认 **`SPEC=8`** 时，仅 1 人对话时单个槽位独享完整 8-token 窗口，**单对话速度与 `P=1` 基本零损耗（`231.4` vs `231.0 tok/s`，代码 `246 tok/s`，思考 `298 tok/s`）**；多人同时请求时自动按剩余行预算切分窗口并发输出（`P=2` 达 `181 tok/s`，`P=4` 达 `225 tok/s`）。如需追求极致满并发聚合吞吐，可手动传 `SPEC=6`（`q5-p2` 达 `194.3 tok/s`）或 `SPEC=4`（`q5-p4` 达 `230.4 tok/s`）。
 
+#### 真实长上下文多轮 2 并发压测与专项修复（`q5-p2-512k`，实测）
+
+针对真实双 Agent 长上下文（`35K–63.6K` tokens）多轮交错并发场景中的 3 个瓶颈，已完成引擎源码修复与部署脚本补齐：
+1. **DFlash2 批槽收尾/让渡 ring-log 补写**（`engine/src/program/generate.cpp`、`engine/src/core/dflash2.cpp`）：修复批槽在 `EOS`/`BSTOP` 结束时跳过最后窗口 `note_rows` + `context` 导致回切 solo 时全量清空 2,048 行上下文的问题，并在 `copy_log_state_from` 时保留 solo 先前对话到 `stash_`。
+2. **流式 KV 零中转多线程拷贝 + 显存驻留迁移 + 并行核全开**（`engine/src/core/conversation_snapshot.cpp`、`deploy/mi50/strata-qwen4-35b.sh`）：为 `conversation_kv_copy` 增加 `parallel_host_memcpy` 通道（与 GPU 显存 D2D 驻留表迁移并发执行），并在部署脚本显式开启 `STRATA_SLOT_COPY_DIRECT/BATCHSYNC/CKPT_KV_DIRECT/KV_COPY_RESIDENT/PARK_HOST_MEMCPY/BATCH_GDN_GROUPS/BATCH_ATTN_ROWS/QSA_SLOTS`。
+3. **Batch 单槽滞留动态置信度截断**（`engine/src/program/generate.cpp`）：在 `nact == 1`（长思考触发 `SOLO_AGAIN_MAX=2` 后单槽滞留 batch）时启用 `--draft-conf` 动态窗口长度（最多 8 张单槽图），`nact >= 2` 保持定长图零开销。
+
+| 实测指标（`q5-p2-512k`，`35K + 23K` 双会话多轮交错） | 修复前（真实日志） | 修复后（实测） | 改善 |
+| :--- | :---: | :---: | :---: |
+| `DFlash2: 2046 context rows` 清空次数 | `37 次` | **`0 次`**（5/5 缓存恢复 `11.9–16.1 ms` 重建） | **彻底清零** |
+| `KV streaming: 0.00% hit VRAM` 驻留丢失 | `4 次` | **`0 次`**（交接后即维持 `93.8%–99.7%`） | **彻底清零** |
+| `slot gave back` 耗时（`25K–36K` / `40K–57K`） | `548 – 1,445 ms` | **`67 – 182 ms`**（35K 最快 `71.9 ms`） | **快 6–12×** |
+| `slot takes` 拷贝耗时（`35K` / `50 tok`） | `596 – 962 ms` / `42–95 ms` | **`94 – 96 ms`** / **`4.1 ms`** | **快 6–20×** |
+| `conversation cache: parked`（`25K–35K`） | `300 – 778 ms` | **`42 – 217 ms`** | **快 2.5–4×** |
+| 单槽滞留 batch 长思考窗口耗时 (`nact == 1`) | `27.16 ms/win` (`118.9 tok/s`) | **`20.79 ms/win`** (`148.1 tok/s` 纯解码) | **`-23.5%` 延迟 / `+24.6%` 速率** |
+| 批后恢复 solo / 缓存还原解码速度 (`temp=0.6`) | `84 – 133 tok/s` | **`153.0 – 213.8 tok/s`** | **显著回升** |
+
 ---
 
 ## 5. 超长上下文（`256K / 512K / 1M`）与 RAM+SSD 两级会话缓存实测

@@ -1003,6 +1003,13 @@ void Dflash2Drafter::reset() {
 }
 
 void Dflash2Drafter::copy_log_state_from(const Dflash2Drafter& src) {
+    // Keep the solo drafter's previous lineage in the stash when a batch slot hands back another conversation,
+    // unless src already strictly extends cur_ (same conversation returning with more tokens).
+    if (!blob_shared_ && this != &src && log_on_ && !cur_.hist.empty()) {
+        const bool extended_by_src = cur_.hist.size() <= src.cur_.hist.size() &&
+                                     std::equal(cur_.hist.begin(), cur_.hist.end(), src.cur_.hist.begin());
+        if (!extended_by_src) stash_push(std::move(cur_));
+    }
     cur_.hist = src.cur_.hist;
     cur_.chunks = src.cur_.chunks;
     std::memcpy(slot_pos_, src.slot_pos_, sizeof(slot_pos_));

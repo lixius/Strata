@@ -649,9 +649,15 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     const auto src = pools(from);
     const auto dst = pools(to);
     const std::array<size_t,5> sizes = {lf.data, lf.value_data, lf.scales, lf.value_scales, lf.pooled};
+    const bool fast_host = park_host_memcpy_on() && from.kv_mode != 0 && to.kv_mode != 0;
+    std::vector<HostCopySpan> host_spans;
     for (size_t i = 0; i < sizes.size(); ++i) {
         if (!sizes[i]) continue;
         if (!src[i] || !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
+        if (fast_host && i < 4) {
+            host_spans.push_back({static_cast<uint8_t*>(dst[i]), static_cast<const uint8_t*>(src[i]), sizes[i]});
+            continue;
+        }
         const cudaError_t e = conversation_detail::copy_nonblocking(dst[i], src[i], sizes[i], queued);
         if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
     }
@@ -661,6 +667,7 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     }
     bool resident = false;
     if (!copy_residency(from, to, g, queued, resident, error)) return false;
+    if (!host_spans.empty()) parallel_host_memcpy(host_spans);
     if (resident) {
         const auto status = cudaGetLastError();
         if (status == cudaSuccess) return true;
