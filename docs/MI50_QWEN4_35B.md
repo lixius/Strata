@@ -2,9 +2,12 @@
 
 > **硬件环境**：AMD Instinct MI50 32 GiB HBM2 (`gfx906`, `pp_table` 超频 `1850/1175 MHz`, 实测 D2D `876.7 GB/s`, `FCLK 1278 MHz`) + Dual Xeon E5-2680 v4 + 123.4 GiB RAM + ROCm 7.14 Docker (`strata714`)  
 > **目标模型**：`unsloth/Qwen4-35B-A3B-GGUF`（**`UD-Q4_K_XL`** 与 **`UD-Q5_K_XL`**），**10,240 / 10,240 全权重常驻 32 GiB HBM2 显存（0% CPU 专家未命中）**，Engram（`per_layer_token_embd.weight`）常驻主机内存（`--ple-io ram`）。  
-> **核心战绩（端到端 OpenAI HTTP Server 实测）**：
-> - **`UD-Q4_K_XL`**：16K/32K 预填充 **`1,947.7` / `1,944.2 tok/s`**（chunk 峰值 **`2,059.1 tok/s`，2.01× 官方原版**），单路纯解码 **`108.2 tok/s`**，+ 内置 MTP (`--spec 3`) **`160.3` 均值 / `162.4 tok/s` 峰值（2.07× 官方原版单路、1.79× 官方原版 MTP）**，4 路并发 **`197.3 tok/s`**（单路 `52–60 tok/s`），8 路并发 **`237.8 tok/s`**（单路 `31–39 tok/s`）。
-> - **`UD-Q5_K_XL`（推荐高精度甜点，`Q8_0` 词表头 + `Q5_K/Q6_K` 路由专家 + `Q6_K` MTP）**：16K/32K 预填充 **`1,920.1` / `1,911.1 tok/s`**（chunk **`2,018.6 tok/s`**），单路纯解码 **`107.0 tok/s`**，+ 内置 MTP (`--spec 3`) **`158.9` 均值 / `159.4 tok/s` 峰值**（64K FP16 KV 下仍余 **`4,127 MiB` 空闲显存**），4 路并发 (`k8t4`) **`179.7 tok/s`**。
+> **核心战绩（端到端 OpenAI HTTP Server 与 CLI 实测）**：
+> - **`UD-Q5_K_XL` + `RadixArk/Qwen4-35B-A3B-Dflash2`（推荐高精度极速甜点，`Q8_0` 词表头 + `Q5_K/Q6_K` 路由专家 + `242 MiB` DFlash2 `q4_0-selq4`）**：
+>   - 24K 预填充 **`1,931.6 tok/s`**（16K/32K `1,920.1 / 1,911.1 tok/s`，chunk `2,018.6 tok/s`）
+>   - 端到端 HTTP 解码（`q5-512k`, `--spec 8 --draft-conf 0.30`, `STRATA_DF2_PROB=1`）：中文短答 **`161.3 tok/s`**、Fib512 贪心 **`180.7 tok/s`**（CLI `temp=0.7` 达 **`193.6 tok/s`，较内置 MTP3 +37.0%**）、思考推理峰值 **`296.9 tok/s`**（90.8% 接受率）、24K 深度解码 **`170.9 tok/s`**（二轮前缀复用 TTFT **`0.154 s`** / 解码 **`184.3 tok/s`**）
+>   - 显存更宽裕：DFlash2 总显存仅 **`242 MiB`**（较 `695 MiB` 内置 MTP 净省 **`453 MiB`**），`512K FP16` 流式档加载全权重 + `T=1..8` 全部 Graph 后仍余 **`4,527 MiB` 空闲显存**！
+> - **`UD-Q4_K_XL`**：16K/32K 预填充 **`1,947.7` / `1,944.2 tok/s`**（chunk 峰值 **`2,059.1 tok/s`，2.01× 官方原版**），单路纯解码 **`108.2 tok/s`**，+ 内置 MTP (`--spec 3`) **`160.3` 均值 / `162.4 tok/s` 峰值**，+ DFlash2 CLI Fib512 达 **`175.5 tok/s`**，4 路并发 **`197.3 tok/s`**（单路 `52–60 tok/s`），8 路并发 **`237.8 tok/s`**（单路 `31–39 tok/s`）。
 
 ---
 
@@ -64,7 +67,9 @@
 | **Q4-2** | `3703ff4be` | `i8_expert.cuh`, `iq_kernels.cu` | 解锁 `i8b64` V4 (`tm=6`) 与窄瓦片 `i8b32/16` (`tm=7/9`) 支持 **`Q4_K (12)` / `Q5_K (13)` / `Q6_K (14)` / `Q5_1 (7)`**；新增 `i8_min_type` 精确 `d_x * sum_a` 偏移补偿；`LDS = 31,504 B <= 32 KB`（2 blocks/CU），`kPrefetchW` 自适应防溢出（`83–128 VGPR / 0 spills / 0 scratch`） | `native_i8_parity` **全格式 100% PASS**；16K Prefill chunk **`1,668 → 2,059.1 tok/s (+23.4%)`**，Q5 达 **`2,018.6 tok/s`** |
 | **Q4-3** | `7263f9572` | `native_bf16.cu`, `native_router.cu`, `iq_kernels.cu` | ① **Wave64 BF16 Router GEMV**（4B 对齐 `bf16_u32x4a4`，0 LDS，DPP 归约，**全 `NT=1..8` 0 spills**）；② **Wave64 寄存器 DPP `route_topk<256, 8>`**（`19 VGPR / 0 spills`）；③ **位精确 16-lane 双行 `Q4_K/Q5_K/Q6_K` 路由专家解码 + `NT=8`**（分离奇偶累加器与 `v1` 100% 位等，3-op 无进位 `Q6_K` 解包） | `native_grouped_parity` **全格式与 `v1` 100% 位等**；Router `1.55 → 1.05 ms`，VRAM hits `T6: 6.18 → 5.66 ms` |
 | **Q4-4** | `1f04a38be` | `fused_gr.cu`, `fused_gr_bench.cpp` | **`STRATA_HC_Q8_GFX906=4` 纯 FP32 激活 × 原生 `Q8_0` 权重 Wave64 HCF 核**：复用 `gr_norm` 单次读 `R/bo/w_norm`，4B 对齐合并 `slc` 载荷 `gr906_ntload_q8_pair` + DPP 广播 scale，位精确 `fmaf(dw, u8, -128*dw)` 解包，双行 UP16 `gr_up_q8_hcf_r2` 融合 `gr_mid`（全 `T=1..8` 零 `gr_mid` 启动、`down 44–59 VGPR` / `up 32–55 VGPR` / **0 spills**） | `fused_gr_bench` **`0 differing`**，`max |dR, dinject| = 3.58e-7..9.54e-7`（较 `mode=1` 精度提升 **1,300×**，冷权重 `T=2..6` 全面反超 `mode=1`）；实测 Q4 `T4=15.28 / T6=18.78 ms`，Q5 `T4=15.70 / T6=19.22 ms` |
-| **Q4-5** | 本次提交 | `deploy/mi50/strata-qwen4-35b.sh`, `docs/MI50_QWEN4_35B.md` | 内嵌 MTP (`blk.40`) 深度扫参（锁定 `--spec 3` 为双量化最优甜点，兼顾峰值速度与 100% 确定性 SHA；实测 `--batch-mtp` 在全显存 `P=4` 带宽饱和下不增益故关闭）+ 12 组全栈 HTTP 实测 + `flash_next` 零回归编译验证 + 一键生产部署脚本 | `flash_next`（Qwen3.8）174 目标零错误编译通过；HTTP 重复运行贪心 SHA 100% 一致 |
+| **Q4-5** | `16779cc37` | `deploy/mi50/strata-qwen4-35b.sh`, `docs/MI50_QWEN4_35B.md` | 内嵌 MTP (`blk.40`) 深度扫参 + 12 组全栈 HTTP 实测 + `q5-256k/512k/1m` 流式上下文与 RAM+SSD 两级会话缓存 + 一键生产部署脚本 | `flash_next` 零回归；245K NIAH 100% 召回；RAM/SSD 缓存重启冷盘恢复 100% 准确 |
+| **Q4-6 (P1)** | `c60adacb2` | `native_router.cu`, `verify_kernels.{hpp,cu}`, `verify.cpp`, `qsa_pattn.cu`, `i8_expert.cuh`, `iq_kernels.cu`, `native_bf16.cu`, `layer.cpp`, `mtp.cpp`, `serve/{server,frontend}.py` | ① **Wave64 融合 `route_and_plan_256x8`（全显存零 doorbell 路径）**：1 个 Wave64 核内完成 softmax+Top-8 路由与专家分组计划（`T=1` 13 VGPR / `T=2..8` 16 VGPR / **0 spills / 0 scratch**），每层砍 1 次启动 + 全局往返；② `route_topk_w64_gfx906<256,8>` 纯寄存器升级（13 VGPR / 0 spills）；③ `qsa_pattn` Warp 蝶形规约 + `i8_expert` `STRATA_Q8_INPLACE_MIN_OUT` 可选优化；④ 吸收上游 `#7774` Qwen4 紧凑聊天模板与 `q4_lite` 精度/路由稳健性加固 | 7 组配置 `T=1`/MTP3/MTP4 全部 **256/256 位精确 PASS**；`lru_code` 纯 `T=1` `84.05→84.36`，MTP3 `141.57→142.64 tok/s` |
+| **Q4-7 (P0)** | 本次提交 | `tap_plan.hpp`, `dflash2_attention_mode.hpp`, `dflash2_mask.hpp`, `dflash2.{hpp,cpp,cu}`, `verify.{hpp,cpp}`, `prefill.{hpp,cpp}`, `generate.cpp`, `dflash2_pack.py`, `drafting.py`, `server.py`, `strata-qwen4-35b.sh` | **全链路移植 `RadixArk/Qwen4-35B-A3B-Dflash2`（`q4_lite` 块扩散投机解码）**：① 泛化 DFlash2 几何至 `N=2048, NH=16, NKV=2, I=6144, conv_group=16`（含 `gfx906` FP16 `v_dot2_f32_f16` GQA 注意力与多槽批核，全部 **0 spills**）；② 实现 `--draft-tap block-input`（同时补全上游 `#7774` 遗漏的 `Prefill::run_impl` 与 `Prefill::lm_run` 预填充 `block-input` tap）；③ 支持 `causal` 块内掩码（`q4_lite` 默认开启，匹配 checkpoint `is_causal: true`）；④ 支持 `STRATA_DF2_HEAD=native`（0 额外显存复用目标 `Q8_0` 词表头）+ `STRATA_DF2_PROB=1`（非贪心无损概率拒收采样）+ `q4_0-selq4` 超轻打包（`213 MiB` 权重 / `242 MiB` 总显存，较 MTP 省 `453 MiB`） | `--spec 2..8 (conf=0)` 全部 **256/256 位精确 PASS**；`gfx906` FP16 注意力与 FP32 参考逐轮完全一致；`flash_next` 174 目标零错误编译 + 2 个 C++ 单测 PASS |
 
 ### 3.2 GPU 逐阶段 Decode 窗口延迟演进（`STRATA_VERIFY_PROFILE=1` 实测，ms/window）
 
@@ -75,6 +80,39 @@
 | Q4-3 (`+Wave64 Router + 16-lane K-quant`) | **`10.73`** | `12.64` | `15.35` | `18.68` | Router `1.55→1.05 ms`，VRAM hits `T6 6.18→5.66 ms` |
 | **Q4-4 (`UD-Q4_K_XL`, 纯 FP32 `hcq8_m4`)** | `11.20` | **`12.52`** | **`15.28`** | **`18.78`** | 纯 FP32 零激活量化损失（`9.5e-7`），`T4` 累计 **`-2.15 ms (-12.3%)`**，`T6` **`-2.59 ms (-12.1%)`** |
 | **Q4-4 (`UD-Q5_K_XL`, 纯 FP32 `hcq8_m4`)** | `11.52` | **`12.91`** | **`15.70`** | **`19.22`** | 比 Q4 仅慢 `0.32–0.44 ms`（`+2.3%`），`Q8_0` 词表头仅 `0.69–0.79 ms` |
+
+### 3.3 Stage Q4-7 (P0) `RadixArk/Qwen4-35B-A3B-Dflash2` 实测对比
+
+> 权重打包：`terminal/tools/dflash2_pack.py --q4_0 --q4_0-selector` 将 `RadixArk/Qwen4-35B-A3B-Dflash2`（5 层 GQA，`taps=[19,23,27,31,35]`，`is_causal=true`）压至 **`213 MiB`**（总显存 **`242 MiB`**，配合 `STRATA_DF2_HEAD=native` 复用目标词表头，较内置 `blk.40` MTP 的 `695 MiB` 净省 **`453 MiB` 显存**；单轮 drafting 仅 **`2.19–2.29 ms`**）。
+
+#### CLI 多负载扫优（MI50 `UD-Q5_K_XL` vs `UD-Q4_K_XL`，100% 实测）
+
+| 量化 / 配置 | `lru_code` (256 tok) | `fib` (512 tok) | 中文科普 (256 tok) | 贪心三项均值 | `fib` `temp=0.7` (`PROB=1`) | 投机模型显存 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `UD-Q5_K_XL` 纯 `T=1`（无投机） | `84.36` | — | — | `~84.5` | — | `0 MiB` |
+| `UD-Q5_K_XL` 内置 MTP (`--spec 3`) | `142.72` | `150.74` | `143.98` | **`145.81 tok/s`** | `141.30 tok/s` | `695 MiB` |
+| `UD-Q5_K_XL` DFlash2 (`spec=4, conf=0`, 256/256 位等) | `160.20` | `166.87` | `157.66` | `161.58 tok/s` (`+10.8%`) | — | **`242 MiB`** |
+| `UD-Q5_K_XL` DFlash2 (`spec=6, conf=0.30`) | **`163.86`** | `177.72` | **`165.84`** | **`169.14 tok/s (+16.0%)`** | `187.27 tok/s (+32.5%)` | **`242 MiB`** |
+| **`UD-Q5_K_XL` DFlash2 (`spec=8, conf=0.30`, 默认)** | `163.37` | **`179.22`** | `163.78` | **`168.79 tok/s (+15.8%)`** | **`193.60 tok/s (+37.0%)`** | **`242 MiB`** |
+| `UD-Q4_K_XL` 内置 MTP (`--spec 3`) | — | `147.67` | `95.93` | — | — | `695 MiB` |
+| `UD-Q4_K_XL` DFlash2 (`spec=4, conf=0` / `spec=8, conf=0.30`) | — | **`175.47`** / `168.47` | `142.45` / `141.47` | — | `168.67 tok/s` | **`242 MiB`** |
+
+> **关键发现**：
+> 1. **`UD-Q5_K_XL` 在 DFlash2 下全面反超 `UD-Q4_K_XL`（`+11–24 tok/s`）**：由于 DFlash2 在全精度目标模型上训练，`UD-Q5_K_XL`（`Q8_0` 词表头 + `Q5_K/Q6_K` 专家）的隐状态与输出分布更贴近 BF16 目标，带来了更高的草稿接受率，实现了**更高精度 + 更快速度**双赢！
+> 2. **`STRATA_DF2_PROB=1` 非贪心采样爆发**：在推荐对话采样（`temperature=0.7, top_p=0.95`）下，无损概率拒收采样将 Fib512 从 `171.1`（`PROB=0`）推至 **`193.60 tok/s`**（较内置 MTP3 的 `141.30 tok/s` **提升 +37.0%**）。
+> 3. **严格位一致与精度**：固定窗口 `--spec 2..8 (conf=0)` 全部 7 档与 `T=1` 参考实现 **256/256 位精确 PASS**；`gfx906` FP16 `v_dot2_f32_f16` 注意力核与 FP32 参考核逐轮接受分布（`0:20 1:13 2:13 3:13 4:6 5:3 6:3 7:7`）完全一致，且单轮提速 `0.12 ms`。
+
+#### 升级版 `q5-512k` 生产 HTTP Server 实测（`DFlash2 q4_0-selq4`, `spec=8, conf=0.30, PROB=1`）
+
+| 测试场景（`512K FP16` 流式 KV, `0.0.0.0:8082`） | 输入 / 输出 Tokens | 预填充速度 / TTFT | 解码速度 (`tok/s`) | 接受统计 / 备注 |
+| :--- | :---: | :---: | :---: | :--- |
+| 空闲显存（加载全权重 + `T=1..8` 全部 Graph） | — | — | — | **`4,527 MiB`**（较旧 MTP 档 **`+418 MiB`**） |
+| 中文短答（greedy, 非思考） | `45 / 256` | `343.0 tok/s` | **`161.30 tok/s`** | `161/259` drafts accepted（旧 MTP `146.9`） |
+| Fib512 代码+分析（greedy） | `66 / 512` | `341.1 tok/s` | **`180.70 tok/s`** | `361/584` drafts accepted（旧 MTP `158.9`, **`+13.7%`**） |
+| Fib512（`temp=0.7, top_p=0.95`, `PROB=1`） | `66 / 512` | `221.2 tok/s` | **`164.30 tok/s`** | `339/554` drafts accepted（无损概率采样） |
+| 思考模式数学推理（`enable_thinking=true`） | `43 / 150` | `319.7 tok/s` | **`296.90 tok/s`** | `128/141` (**90.8%** 接受率)，`0.505 s` 精确解出 `410` |
+| **24K 审计日志 Prefill + NIAH 解码** | `24,321 / 64` | **`1,931.6 tok/s`** (`12.59 s`) | **`170.90 tok/s`** | `47/75` + suffix `22/26`，精准召回针 |
+| **24K 二轮追问（前缀复用 + DFlash2 环命中）** | `24,403`（复用 `24,384`） | **`0.154 s`** (154 ms!) | **`184.30 tok/s`** | 精确复述 `Q4-DF2-7797` |
 
 ---
 
@@ -125,7 +163,7 @@ Qwen4-35B-A3B GGUF 原生声明 `qwen4exp.context_length = 1,048,576`（1M 原�
 | 预设名 | 上下文上限 | KV 精度 & 驻显存窗 | 锁页内存 (Pinned RAM) | 全专家驻留 | 空闲显存（实测 / 估算） | 短上下文基线 (384 tok) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`q5-256k`** | `262,144` (256K) | `fp16`, `--kv-resident 32768` | **`5.00 GiB`** (实测) | `10,240 / 10,240` | **`4,499 MiB`** (实测，加载后 `4,545 MiB`) | **`146.80 tok/s`** |
-| **`q5-512k`** | `524,288` (512K) | `fp16`, `--kv-resident 32768` | **`10.00 GiB`** (实测) | `10,240 / 10,240` | **`4,109 MiB`** (实测，加载后 `4,155 MiB`) | **`146.94 tok/s`** |
+| **`q5-512k`** | `524,288` (512K) | `fp16`, `--kv-resident 32768` | **`10.00 GiB`** (实测) | `10,240 / 10,240` | **`4,527 MiB`**（DFlash2，旧 MTP `4,109 MiB`） | **`161.3–180.7 tok/s`**（思考 `296.9`，旧 MTP `146.9`） |
 | **`q5-1m`** | `1,048,576` (1M) | `fp16`, `--kv-resident 32768` | `20.00 GiB` (估算) | `10,240 / 10,240` | `~3,300 MiB` (估算) | 同 `q5-256k/512k` |
 
 > **关键发现**：开启 `256K` / `512K` 流式 FP16 KV 后，剩余空闲显存（`4,499 / 4,109 MiB`）甚至与 64K 非流式档（`4,127 MiB`）持平或更宽裕，且短上下文解码速度零回退（`146.80` vs `146.94 tok/s`）。
@@ -167,31 +205,35 @@ Qwen4-35B-A3B GGUF 原生声明 `qwen4exp.context_length = 1,048,576`（1M 原�
 
 ## 7. 一键生产部署指南
 
-已提供生产级一键启停与构建脚本 [`deploy/mi50/strata-qwen4-35b.sh`](../deploy/mi50/strata-qwen4-35b.sh)（全档默认启用 RAM 32 GiB + NVMe SSD 200 GiB 持久化两级会话缓存与 `EXACT_REPLY_CACHE=1`）：
+已提供生产级一键启停与构建脚本 [`deploy/mi50/strata-qwen4-35b.sh`](../deploy/mi50/strata-qwen4-35b.sh)（单路档默认 `DRAFTING=auto`：当容器内存在 `/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack` 时自动启用 **DFlash2** `spec=8, conf=0.30, causal, STRATA_DF2_HEAD=native, STRATA_DF2_PROB=1`，缺失时平滑回退内置 `blk.40` MTP；全档默认启用 RAM 32 GiB + NVMe SSD 200 GiB 持久化两级会话缓存与 `EXACT_REPLY_CACHE=1`）：
 
 ```bash
-# 1. 推荐默认档（UD-Q5_K_XL + 内置 MTP spec=3，64K FP16 KV，~159 tok/s 解码 / ~1,918 tok/s 预填充，余 4.1 GiB 显存）
+# 1. 推荐默认档（UD-Q5_K_XL + DFlash2 spec=8 conf=0.30，64K FP16 KV，161–181+ tok/s 解码 / ~1,920 tok/s 预填充，余 ~4.6 GiB 显存）
 ./deploy/mi50/strata-qwen4-35b.sh -d
 
-# 2. UD-Q5_K_XL 超长上下文三档（零损 FP16 流式 KV --kv-resident 32768 + 内置 MTP，100% 全专家常驻显存）
-./deploy/mi50/strata-qwen4-35b.sh --preset q5-256k -d   # 256K (5 GiB 锁页内存, 余 4.5 GiB 显存, 245K 解码 ~107 tok/s)
-./deploy/mi50/strata-qwen4-35b.sh --preset q5-512k -d   # 512K (10 GiB 锁页内存, 余 4.1 GiB 显存)
-./deploy/mi50/strata-qwen4-35b.sh --preset q5-1m -d     # 1M 原生满上下文 (20 GiB 锁页内存, 余 ~3.3 GiB 显存)
+# 2. UD-Q5_K_XL 超长上下文三档（零损 FP16 流式 KV --kv-resident 32768 + DFlash2，100% 全专家常驻显存）
+./deploy/mi50/strata-qwen4-35b.sh --preset q5-256k -d   # 256K (5 GiB 锁页内存, 余 ~4.9 GiB 显存)
+./deploy/mi50/strata-qwen4-35b.sh --preset q5-512k -d   # 512K (10 GiB 锁页内存, 实测余 4,527 MiB 显存, Fib512 180.7 / 思考 296.9 tok/s)
+./deploy/mi50/strata-qwen4-35b.sh --preset q5-1m -d     # 1M 原生满上下文 (20 GiB 锁页内存, 余 ~3.7 GiB 显存)
 
-# 3. 自定义两级会话缓存配额示例（可选：如需关闭 SSD 持久化设 CONV_SPILL_PERSIST=0 或 CONV_SPILL_MIB=0）
+# 3. 切换投机模式或微调阈值（支持 auto | dflash2 | mtp | off）
+DRAFTING=mtp ./deploy/mi50/strata-qwen4-35b.sh --preset q5-512k -d       # 强制回切内置 blk.40 MTP (spec=3)
+SPEC=6 DRAFT_CONF=0.30 ./deploy/mi50/strata-qwen4-35b.sh --preset q5-512k -d  # DFlash2 6-token 窗口
+
+# 4. 自定义两级会话缓存配额示例（可选：如需关闭 SSD 持久化设 CONV_SPILL_PERSIST=0 或 CONV_SPILL_MIB=0）
 CONV_CACHE_MIB=24576 CONV_SPILL_MIB=102400 ./deploy/mi50/strata-qwen4-35b.sh --preset q5-256k -d
 
-# 4. UD-Q4_K_XL 极速单路档（~160–162 tok/s 解码 / ~1,948 tok/s 预填充，余 7.0 GiB 显存）
+# 5. UD-Q4_K_XL 极速单路档（+DFlash2 余 >7.4 GiB 显存）
 ./deploy/mi50/strata-qwen4-35b.sh --preset q4-mtp -d
 
-# 5. 4 路并发零损 FP16 档（UD-Q4_K_XL，~197 tok/s 聚合）或高精度 4 路档（UD-Q5_K_XL k8t4，~180 tok/s 聚合）
+# 6. 4 路并发零损 FP16 档（UD-Q4_K_XL，~197 tok/s 聚合）或高精度 4 路档（UD-Q5_K_XL k8t4，~180 tok/s 聚合）
 ./deploy/mi50/strata-qwen4-35b.sh --preset q4-p4 -d
 ./deploy/mi50/strata-qwen4-35b.sh --preset q5-p4 -d
 
-# 6. 8 路并发极速吞吐档（UD-Q4_K_XL k8t4，~238 tok/s 聚合）
+# 7. 8 路并发极速吞吐档（UD-Q4_K_XL k8t4，~238 tok/s 聚合）
 ./deploy/mi50/strata-qwen4-35b.sh --preset q4-p8 -d
 
-# 7. 局域网监听 + 查看状态/日志/停止/重编译
+# 8. 局域网监听 + 查看状态/日志/停止/重编译
 API_KEY="your-secret" ./deploy/mi50/strata-qwen4-35b.sh -H 0.0.0.0 -p 8082 -d
 ./deploy/mi50/strata-qwen4-35b.sh status
 ./deploy/mi50/strata-qwen4-35b.sh logs engine

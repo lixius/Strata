@@ -2,16 +2,17 @@
 # =============================================================================
 #  strata-qwen4-35b.sh — AMD Instinct MI50 (gfx906) Qwen4-35B-A3B 生产级部署脚本
 #  支持 UD-Q5_K_XL / UD-Q4_K_XL 全显存常驻 + Engram 内存常驻 (--ple-io ram)
-#  完整启用 Stage Q4-0 ~ Q4-5 全部 gfx906 专核（纯 FP32 Q8_0 HCF、SoA Q8_0/Q6_K、
-#  i8b64 V4 K-quant 预填充、Wave64 BF16 Router + DPP Top-8、16-lane 双行专家解包）
+#  完整启用 Stage Q4-0 ~ Q4-7 全部 gfx906 专核（纯 FP32 Q8_0 HCF、SoA Q8_0/Q6_K、
+#  i8b64 V4 K-quant 预填充、Wave64 融合 Router+Plan、16-lane 双行专家解包、
+#  RadixArk DFlash2 块扩散投机解码 + 无损概率拒收采样 STRATA_DF2_PROB=1）
 #
 #  用法:
-#    ./strata-qwen4-35b.sh                          # 前台启动默认档 (q5-mtp: UD-Q5_K_XL + 内置MTP, 64K FP16 KV)
+#    ./strata-qwen4-35b.sh                          # 前台启动默认档 (q5-mtp: UD-Q5_K_XL + DFlash2/MTP, 64K FP16 KV)
 #    ./strata-qwen4-35b.sh -d                       # 后台启动并等待 /health 就绪
-#    ./strata-qwen4-35b.sh --preset q5-256k -d      # UD-Q5_K_XL + MTP 256K 零损 FP16 KV 流式档 (32K 驻显存 + 5 GiB 锁页内存)
-#    ./strata-qwen4-35b.sh --preset q5-512k -d      # UD-Q5_K_XL + MTP 512K 零损 FP16 KV 流式档 (32K 驻显存 + 10 GiB 锁页内存)
-#    ./strata-qwen4-35b.sh --preset q5-1m -d        # UD-Q5_K_XL + MTP 1M 原生满上下文零损 FP16 KV 流式档 (32K 驻显存 + 20 GiB 锁页内存)
-#    ./strata-qwen4-35b.sh --preset q4-mtp -d       # UD-Q4_K_XL + 内置 MTP 极速单路档 (余 7.0 GiB 显存)
+#    ./strata-qwen4-35b.sh --preset q5-256k -d      # UD-Q5_K_XL + DFlash2 256K 零损 FP16 KV 流式档 (32K 驻显存 + 5 GiB 锁页内存)
+#    ./strata-qwen4-35b.sh --preset q5-512k -d      # UD-Q5_K_XL + DFlash2 512K 零损 FP16 KV 流式档 (32K 驻显存 + 10 GiB 锁页内存)
+#    ./strata-qwen4-35b.sh --preset q5-1m -d        # UD-Q5_K_XL + DFlash2 1M 原生满上下文零损 FP16 KV 流式档 (32K 驻显存 + 20 GiB 锁页内存)
+#    ./strata-qwen4-35b.sh --preset q4-mtp -d       # UD-Q4_K_XL + DFlash2/MTP 极速单路档 (余 >7.4 GiB 显存)
 #    ./strata-qwen4-35b.sh --preset q5-solo -d      # UD-Q5_K_XL 纯单路零投机档 (余 5.0 GiB 显存, 可扩 128K FP16)
 #    ./strata-qwen4-35b.sh --preset q4-p4 -d        # UD-Q4_K_XL 4路并发零损 FP16 KV 档 (~197 tok/s 聚合)
 #    ./strata-qwen4-35b.sh --preset q5-p4 -d        # UD-Q5_K_XL 4路并发高精度 K8T4 档 (~180 tok/s 聚合)
@@ -22,7 +23,10 @@
 #  常用环境变量覆盖:
 #    PRESET=q5-mtp|q5-256k|q5-512k|q5-1m|q4-mtp|q5-solo|q4-solo|q4-p4|q5-p4|q4-p8
 #    CTX=65536|262144|524288|1048576  KV_TYPE=fp16|k8t4  KV_RESIDENT=0|32768 (0=全显存, >0=流式KV驻显存窗)
-#    SPEC=3  SPEC_COST=0|1  HC_Q8_MODE=4|1|2
+#    DRAFTING=auto|dflash2|mtp|off (auto 在单路档优先启用 DFlash2 q4_0-selq4, 缺失时自动回退内置 blk.40 MTP)
+#    DF2_PACK_CTR=/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack
+#    DRAFT_CONF=0.30  DF2_ATTN_MODE=causal|noncausal  DF2_PROB=1  DF2_HEAD=native
+#    SPEC=8 (DFlash2 默认 8, MTP 默认 3)  SPEC_COST=0|1  HC_Q8_MODE=4|1|2
 #    RAM+SSD 两级会话缓存 (默认全档开启, 与 Qwen3.8 独立目录互不覆盖):
 #      CONV_CACHE_MIB=32768  CONV_CACHE_SLOTS=48  CONV_SPILL_MIB=204800  CONV_SPILL_PERSIST=1
 #      CONV_SPILL_DIR=/work/Strata-data/conversation-spill-qwen4/<quant>  EXACT_REPLY_CACHE=1
@@ -186,6 +190,39 @@ AUX_CPUS="${AUX_CPUS:-19,39}"
 VRAM_RESERVE_MIB="${VRAM_RESERVE_MIB:-656}"
 EXPERT_PROFILE="${EXPERT_PROFILE:-/work/run/qwen4-all-experts.bin}"
 
+# Speculative drafting: auto prefers RadixArk DFlash2 (q4_0-selq4, 242 MiB VRAM) when present, falling back to embedded blk.40 MTP (695 MiB)
+DRAFTING="${DRAFTING:-auto}"
+DF2_PACK_CTR="${DF2_PACK_CTR:-/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack}"
+DRAFT_CONF="${DRAFT_CONF:-0.30}"
+DF2_ATTN_MODE="${DF2_ATTN_MODE:-causal}"
+DF2_PROB="${DF2_PROB:-1}"
+DF2_HEAD="${DF2_HEAD:-native}"
+
+ACTIVE_DRAFTER="off"
+case "$DRAFTING" in
+  auto)
+    if [[ "$USE_MTP" == "1" ]]; then
+      if [[ "$ACTION" == "start" ]] && docker exec "$CTR_NAME" test -f "$DF2_PACK_CTR" 2>/dev/null; then
+        ACTIVE_DRAFTER="dflash2"
+      else
+        ACTIVE_DRAFTER="mtp"
+      fi
+    fi
+    ;;
+  dflash2|mtp|off)
+    ACTIVE_DRAFTER="$DRAFTING"
+    ;;
+  *)
+    echo "Unknown DRAFTING: $DRAFTING (valid: auto, dflash2, mtp, off)" >&2
+    exit 1 ;;
+esac
+if [[ "$ACTIVE_DRAFTER" == "dflash2" && "$SPEC_SET" == "0" ]]; then
+  SPEC=8
+fi
+if [[ "$ACTIVE_DRAFTER" == "off" ]]; then
+  USE_MTP=0
+fi
+
 # RAM + NVMe SSD two-tier conversation cache (isolated per quant from Qwen3.8 spill root)
 CONV_CACHE_MIB="${CONV_CACHE_MIB:-32768}"
 CONV_CACHE_SLOTS="${CONV_CACHE_SLOTS:-48}"
@@ -309,7 +346,15 @@ if "$CONV_CACHE_MIN_FREE_MIB":
     args += ["--conversation-cache-min-free-mib", "$CONV_CACHE_MIN_FREE_MIB"]
 if "$CONV_CACHE_MIN_TOKENS":
     args += ["--conversation-cache-min-tokens", "$CONV_CACHE_MIN_TOKENS"]
-if "$USE_MTP" == "1":
+if "$ACTIVE_DRAFTER" == "dflash2":
+    args += [
+        "--draft", "dflash2",
+        "--draft-model", "$DF2_PACK_CTR",
+        "--draft-tap", "block-input",
+        "--draft-fallback", "none",
+        "--draft-conf", "$DRAFT_CONF",
+    ]
+elif "$ACTIVE_DRAFTER" == "mtp":
     args += ["--mtp", "$MTP_CTR", "--mtp-hnorm", "stream"]
 
 env = {
@@ -369,6 +414,9 @@ env = {
     "STRATA_DENSE_I8_MIN_N": "512",
     "STRATA_DENSE_I8_SLICE_MIB": "64",
     "STRATA_MTP_FULL_HEAD": "1",
+    "STRATA_DF2_HEAD": "$DF2_HEAD",
+    "STRATA_DF2_PROB": "$DF2_PROB",
+    "STRATA_DF2_ATTN_MODE": "$DF2_ATTN_MODE",
 }
 if "$SPEC_COST" == "1":
     env["STRATA_SPEC_COST"] = "1"
@@ -380,12 +428,15 @@ cfg = {
     "tokenizer": "$PACK_CTR/tokenizer",
     "model_name": "$MODEL_NAME",
     "arch": "qwen4exp",
+    "drafting": "$ACTIVE_DRAFTER",
     "log": "$ENG_LOG_CTR",
     "host": "$HOST",
     "port": int("$PORT"),
     "backend": "hip",
     "env": env,
 }
+if "$ACTIVE_DRAFTER" == "off":
+    cfg["mtp"] = False
 with open("$CFG_HOST", "w") as f:
     json.dump(cfg, f, indent=2)
 PY
@@ -407,7 +458,11 @@ if [[ -n "$API_KEY" ]]; then
   SRV_CMD+=(--api-key "$API_KEY")
 fi
 
-echo "Starting Qwen4-35B-A3B [preset=$PRESET quant=$QUANT P=$PARALLEL ctx=$CTX kv=$KV_TYPE kv_res=$KV_RESIDENT mtp=$USE_MTP spec=$SPEC hc_q8_mode=$HC_Q8_MODE conv_ram=${CONV_CACHE_MIB}MiB/${CONV_CACHE_SLOTS}slots spill=${CONV_SPILL_MIB}MiB(persist=$CONV_SPILL_PERSIST)] on http://${HOST}:${PORT}"
+DRAFTER_DESC="$ACTIVE_DRAFTER"
+if [[ "$ACTIVE_DRAFTER" == "dflash2" ]]; then
+  DRAFTER_DESC="dflash2(conf=${DRAFT_CONF},attn=${DF2_ATTN_MODE},prob=${DF2_PROB})"
+fi
+echo "Starting Qwen4-35B-A3B [preset=$PRESET quant=$QUANT P=$PARALLEL ctx=$CTX kv=$KV_TYPE kv_res=$KV_RESIDENT drafter=$DRAFTER_DESC spec=$SPEC hc_q8_mode=$HC_Q8_MODE conv_ram=${CONV_CACHE_MIB}MiB/${CONV_CACHE_SLOTS}slots spill=${CONV_SPILL_MIB}MiB(persist=$CONV_SPILL_PERSIST)] on http://${HOST}:${PORT}"
 if [[ "$DAEMON" == "1" ]]; then
   nohup "${SRV_CMD[@]}" > "$SRV_LOG_HOST" 2>&1 < /dev/null &
   for _ in $(seq 1 240); do

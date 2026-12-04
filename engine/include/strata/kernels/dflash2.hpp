@@ -41,13 +41,21 @@ void df2_norm_rope(const float* in, int in_stride, const float* gamma, const int
 /// out[slot(r)][c] = in[r][c], slot as above (the value half of the ring write).
 void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod, int rows, int cols, void* stream);
 
-/// Attention of the block's 8 query rows (q: [8][32][128], already normed and rotated) over the context ring (kring, vring:
-/// head-major [8][ring_slots][128]) and the block's own keys (kblk, vblk: [8][8][128]).  Row i at position s + i sees context position j when
-/// s + i - j < window (j in [max(0, s - window + 1), s - 1], slot j % ring_slots) and every block key.  `s` is read from *anchor_pos
-/// on the device.  Partials in `part` ([kDf2MaxChunks][8][32][130] floats) are combined and the 8 output rows (4096 wide) written planar-quantized to xq / xd.
+/// Eight block rows attend over a head-major KV ring [kv_heads][ring_slots][128] and the block's own
+/// keys and values [8][kv_heads][128]. Row i sees context j when anchor + i - j < window, and block keys
+/// visible under `causal` (causal=false: all block keys; causal=true: key_row <= query_row).
+/// Four contiguous query heads share each tile. Partials are [kDf2MaxChunks][q_heads / 4][32][130].
+void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                   int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream,
+                   const int64_t* tag = nullptr, const int32_t* epoch = nullptr, int n_blk = kDf2Rows, bool causal = false);
+/// Flash-Next geometry overload (also used by the SYCL backend).
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr,
                    int n_blk = kDf2Rows);
+/// CUDA/HIP attention with an explicit causal mask flag over the block's own keys.
+void df2_attention_mode(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                        int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream,
+                        const int64_t* tag, const int32_t* epoch, bool causal, int n_blk = kDf2Rows);
 
 /// Stage 13: Multi-slot batched DFlash2 attention (1 part + 1 merge launch per layer across up to 4 slots,
 /// skipping unused query rows >= n_blk[s] in QK^T and PV for SLIM blocks).
@@ -65,6 +73,9 @@ struct Df2AttnSlots {
     float* xd[4] = {};
     int n_blk[4] = {};
     int n = 0;
+    int q_heads = kDf2Kv * kDf2Gqa;
+    int kv_heads = kDf2Kv;
+    bool causal = false;
 };
 void df2_attention_slots(const Df2AttnSlots& slots, int ring_slots, int window, void* stream);
 
