@@ -352,6 +352,7 @@ class Qwen4WrapUpCacheContinuity(unittest.TestCase):
         eng = _WrapUpEngine(tok, thought, answer)
         svc = Service(eng, tok, ChatTemplate(self.tpl_path))
         svc.set_family("qwen4")
+        svc.exact_reply_cache = False  # verify raw wrap-up BPE alignment even without exact_reply_cache
         httpd = serve(svc, port=0)
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
         try:
@@ -423,6 +424,116 @@ class Qwen4WrapUpCacheContinuity(unittest.TestCase):
         self.assertIn("</think><tool_call>\n", tok.decode(passes[1]))
         self.assertNotIn("</think>\n", tok.decode(passes[1]))
         self.assertEqual(prompt2[:len(live1)], live1)
+
+
+class _RawTokenScriptEngine:
+    """Engine yielding explicit scripted token IDs per turn (including non-canonical BPE splits)."""
+
+    def __init__(self, tok, scripts: list[list[int]]):
+        self.tok = tok
+        self.scripts = list(scripts)
+        self.max_context = 8192
+        self.can_hold = False
+        self.prompts: list[list[int]] = []
+        self.lives: list[list[int]] = []
+        self.last = None
+
+    def generate(self, prompt_ids, max_tokens, sampling=None, cancel=None, embeddings=None):
+        self.prompts.append(list(prompt_ids))
+        out = self.scripts.pop(0)[:max_tokens]
+        im_end = self.tok.encode("<|im_end|>", parse_special=True)[0]
+        self.lives.append(list(prompt_ids) + [t for t in out if t != im_end])
+        self.last = {"prompt": len(prompt_ids), "reused": 0, "read": len(prompt_ids), "generated": len(out)}
+        for t in out:
+            yield t
+
+
+class Qwen4ExactReplyCache(unittest.TestCase):
+    """Regression for faaf1c392: set_family('qwen4') must NOT disable exact_reply_cache or ToolMarkupHold."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tpl_path = Path(self._tmp.name) / "chat_template.jinja"
+        self.tpl_path.write_text(QWEN4_STRICT_TEMPLATE, encoding="utf-8")
+
+    def tearDown(self):
+        frontend.use_family(None)
+        self._tmp.cleanup()
+
+    def test_qwen4_exact_reply_cache_survives_noncanonical_bpe_trim_and_json_tool_args(self):
+        tok = _MergeTokenizer()
+        # Turn 1: thinking with leading/trailing `\n` AND non-canonical `[32, 10, 10]` (instead of merged 260)
+        # followed by a pretty-printed JSON array tool call `todo_write` whose formatting differs on re-render.
+        raw_t1 = (
+            [10] + tok.encode("Plan:") + [32, 10, 10] + tok.encode("ok") + [10]
+            + tok.encode("</think><tool_call>\n<function=todo_write>\n<parameter=todos>\n"
+                         '[\n  {"id": "1", "status": "in_progress"}\n]\n'
+                         "</parameter>\n</function>\n</tool_call><|im_end|>", parse_special=True)
+        )
+        # Turn 2: write tool call containing a literal `<think>` and non-canonical `[10, 10]` (instead of 262)
+        raw_t2 = (
+            tok.encode("Writing file") + [10, 10] + tok.encode("done")
+            + tok.encode("</think><tool_call>\n<function=write>\n<parameter=path>\na.py\n</parameter>\n"
+                         "<parameter=content>\n# <think> comment\nprint(1)\n</parameter>\n"
+                         "</function>\n</tool_call><|im_end|>", parse_special=True)
+        )
+        # Turn 3: final answer
+        raw_t3 = tok.encode("All done.</think>Done!<|im_end|>", parse_special=True)
+
+        tools = [
+            {"type": "function", "function": {"name": "todo_write", "parameters": {"type": "object", "properties": {"todos": {"type": "array"}}}}},
+            {"type": "function", "function": {"name": "write", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}},
+        ]
+        eng = _RawTokenScriptEngine(tok, [raw_t1, raw_t2, raw_t3])
+        svc = Service(eng, tok, ChatTemplate(self.tpl_path))
+        svc.set_family("qwen4")
+        svc.exact_reply_cache = True
+        self.assertTrue(svc._is_qwen_family)
+        httpd = serve(svc, port=0)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+        def post(msgs):
+            req = urllib.request.Request(
+                base + "/v1/chat/completions",
+                data=json.dumps({"model": "m", "messages": msgs, "tools": tools, "max_tokens": 500}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.loads(r.read().decode())["choices"][0]["message"]
+
+        try:
+            # Turn 1
+            msgs = [{"role": "user", "content": "build app"}]
+            m1 = post(msgs)
+            self.assertEqual(m1["tool_calls"][0]["function"]["name"], "todo_write")
+
+            # Turn 2: client returns Turn 1 assistant message (compact JSON string arguments + reasoning_content) + tool result
+            msgs.append({
+                "role": "assistant",
+                "content": m1.get("content") or "",
+                "reasoning_content": m1.get("reasoning_content") or "",
+                "tool_calls": m1["tool_calls"],
+            })
+            msgs.append({"role": "tool", "tool_call_id": m1["tool_calls"][0]["id"], "content": "ok"})
+            m2 = post(msgs)
+            self.assertEqual(m2["tool_calls"][0]["function"]["name"], "write")
+            # Turn 2 prompt MUST start with Turn 1's EXACT live token IDs (including non-canonical [32, 10, 10] and leading/trailing `\n`)
+            self.assertEqual(eng.prompts[1][:len(eng.lives[0])], eng.lives[0])
+
+            # Turn 3: chain through Turn 2's `write` call (using `reasoning` alias key to test fallback too)
+            msgs.append({
+                "role": "assistant",
+                "content": m2.get("content") or "",
+                "reasoning": m2.get("reasoning_content") or "",
+                "tool_calls": m2["tool_calls"],
+            })
+            msgs.append({"role": "tool", "tool_call_id": m2["tool_calls"][0]["id"], "content": "wrote a.py"})
+            post(msgs)
+            # Turn 3 prompt MUST start with Turn 2's EXACT live token IDs (0 rewind!)
+            self.assertEqual(eng.prompts[2][:len(eng.lives[1])], eng.lives[1])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 if __name__ == "__main__":

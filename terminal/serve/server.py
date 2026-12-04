@@ -4401,7 +4401,22 @@ def _assistant_reply_sig(m: dict) -> tuple[str, str, tuple[tuple[str, str], ...]
     else:
         return None
     r_val = m.get("reasoning_content")
-    r_str = r_val if isinstance(r_val, str) else ""
+    if r_val is None and "reasoning" in m:
+        r_val = m.get("reasoning")
+    if isinstance(r_val, str):
+        r_str = r_val
+    elif isinstance(r_val, list):
+        r_parts = []
+        for p in r_val:
+            if isinstance(p, str):
+                r_parts.append(p)
+            elif isinstance(p, dict) and p.get("type") in (None, "text"):
+                r_parts.append(p.get("text") or "")
+            else:
+                return None
+        r_str = "".join(r_parts)
+    else:
+        r_str = ""
     calls = []
     for tc in m.get("tool_calls") or ():
         if not isinstance(tc, dict):
@@ -4573,6 +4588,11 @@ class Service:
         vs_toks = tokenizer.encode(VISION_START, parse_special=True) if hasattr(tokenizer, "encode") else ()
         vp_toks = tokenizer.encode(IMAGE_PAD, parse_special=True) if hasattr(tokenizer, "encode") else ()
         self._vision_pair = (vs_toks[0], vp_toks[0]) if len(vs_toks) == 1 and len(vp_toks) == 1 else None
+
+    @property
+    def _is_qwen_family(self) -> bool:
+        """True for Qwen chat/tool-call families (default family=None and Qwen4 family='qwen4')."""
+        return not self.hy4 and not self.inkling and self.family in (None, "qwen4")
 
     def set_family(self, family: str | None) -> None:
         """The model family (None: the Qwen form this server was written for)."""
@@ -5794,7 +5814,7 @@ class Service:
                 self._reply_cache.popitem(last=False)
 
     def _encode_with_exact_reply(self, messages, tools, kwargs, prompt: str, plain, store: bool) -> list[int] | None:
-        if (not self.exact_reply_cache or self.hy4 or self.inkling or self.family is not None
+        if (not self.exact_reply_cache or not self._is_qwen_family
                 or self._im_end_id is None or not messages or len(messages) < 2 or not self._reply_cache):
             return None
         with self._reply_cache_lock:
@@ -6388,7 +6408,7 @@ class Service:
                     if isinstance(t, dict) and isinstance(t.get("name"), str)]
         # (a): armed for a request with tools, on the template's own call form (the Qwen form; a JSON-form parser or another
         # family keeps sending the text as it is)
-        hold = ToolMarkupHold(bool(self.tool_markup_retry and declared and self.family is None
+        hold = ToolMarkupHold(bool(self.tool_markup_retry and declared and self._is_qwen_family
                                    and self.parser_cls is OutputParser))
         parser_done, markup_retried = False, None
 
@@ -7122,7 +7142,7 @@ class Service:
                 # hears that the call was cut (chars 0: it is not in the text); the server's own retry (finish "stop", no call started)
                 # never ran for it, and a cut by max tokens would only meet the same cap again.
                 done["unread_tool_markup"] = {"reason": "cut_off", "chars": 0}
-        if (self.exact_reply_cache and _raw_box is not None and not self.hy4 and not self.inkling and self.family is None
+        if (self.exact_reply_cache and _raw_box is not None and self._is_qwen_family
                 and finish == "stop" and not cancel.is_set() and not repeated and not looped
                 and markup_retried is None and recovery_count == 0 and (stops is None or stops.hit is None) and raw_ids):
             _raw_box.append((ids, list(raw_ids)))
