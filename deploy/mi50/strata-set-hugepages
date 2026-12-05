@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Dynamically adjust 2 MiB static HugePages for Strata launch scripts.
+# Installed at /usr/local/sbin/strata-set-hugepages (root:root, 0755)
+# and granted NOPASSWD sudo to ubuntu via /etc/sudoers.d/strata-hugepages.
+set -euo pipefail
+
+MAX_PAGES=40960  # 80 GiB safety cap on 123.4 GiB host
+
+if [[ $# -ne 1 ]] || ! [[ "$1" =~ ^[0-9]+$ ]]; then
+  echo "Usage: $0 <nr_hugepages: 0..${MAX_PAGES}>" >&2
+  exit 2
+fi
+
+want=$((10#$1))
+if (( want > MAX_PAGES )); then
+  echo "Error: requested nr_hugepages=${want} exceeds safety cap ${MAX_PAGES}" >&2
+  exit 2
+fi
+
+read_hp() {
+  awk '/^HugePages_Total:/{t=$2} /^HugePages_Free:/{f=$2} END{printf "%d %d\n", t+0, f+0}' /proc/meminfo
+}
+
+read -r cur free < <(read_hp)
+
+if (( want == cur )); then
+  gib=$(awk -v p="$cur" 'BEGIN{printf "%.1f", p*2/1024}')
+  echo "vm.nr_hugepages: already ${cur} (${gib} GiB; free=${free})"
+  exit 0
+fi
+
+if (( want > cur )); then
+  # Drop clean page cache and compact memory so contiguous 2 MiB pages succeed reliably.
+  sync
+  echo 3 > /proc/sys/vm/drop_caches
+  echo 1 > /proc/sys/vm/compact_memory
+  echo "$want" > /proc/sys/vm/nr_hugepages
+  read -r got free < <(read_hp)
+  for _ in 1 2; do
+    if (( got >= want )); then
+      break
+    fi
+    sleep 0.5
+    echo 3 > /proc/sys/vm/drop_caches
+    echo 1 > /proc/sys/vm/compact_memory
+    echo "$want" > /proc/sys/vm/nr_hugepages
+    read -r got free < <(read_hp)
+  done
+else
+  echo "$want" > /proc/sys/vm/nr_hugepages
+  read -r got free < <(read_hp)
+  if (( got > want )); then
+    sleep 0.5
+    echo "$want" > /proc/sys/vm/nr_hugepages
+    read -r got free < <(read_hp)
+  fi
+fi
+
+gib=$(awk -v p="$got" 'BEGIN{printf "%.1f", p*2/1024}')
+echo "vm.nr_hugepages: ${cur} -> ${got} (${gib} GiB; target=${want}, free=${free})"
+if (( got < want )); then
+  echo "Warning: only ${got}/${want} 2 MiB hugepages could be allocated (host RAM fragmentation or active usage)" >&2
+fi

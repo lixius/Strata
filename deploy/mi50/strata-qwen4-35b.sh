@@ -28,10 +28,12 @@
 #    DRAFTING=auto|dflash2|mtp|off (auto 在单路与 P=2/4 档优先启用 DFlash2 q4_0-selq4, 缺失时单路回退 MTP / 多路回退 off)
 #    DF2_PACK_CTR=/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack
 #    DF2_VOCAB_CTR=/work/Strata-data/dflash2/qwen4_vocab_144k.bin (仅 DF2_HEAD=pruned 时生效)
-#    DRAFT_CONF=0.30  DF2_ATTN_MODE=causal|noncausal  DF2_PROB=1  DF2_HEAD=native|pruned (默认 native 全量 248K SoA 零漏词最优)
+#    DRAFT_CONF=0.30  DF2_MIN_T=2  DF2_LOOKUP_SKIP=8  DF2_ATTN_MODE=causal|noncausal  DF2_PROB=1  DF2_HEAD=native|pruned (默认 native 全量 248K SoA 零漏词最优)
 #    SPEC=8 (DFlash2 默认 8, MTP 默认 3)  SPEC_COST=0|1  HC_Q8_MODE=4|1|2
 #    VISION=cpu|off (默认 cpu: 0 显存占用, 需存在 mmproj-Qwen4-35B-A3B-BF16.gguf 与 strata-vision)  VISION_THREADS=18  VISION_MAX_TOKENS=1024
 #    PLE_Q8=auto|1|0 (默认 auto: 存在 Qwen4-35B-A3B-GGUF/engram/Qwen4-35B-A3B-PLE-Q8_0.gguf 时自动启用 8-bit Q8_0 Engram 表, 0 额外显存)
+#    EXPERT_RAM_MODE=resident|mmap|arena (默认 resident: --resident-experts 仅锁 prefill 借槽区 ~9.8 GiB, 长提示词满速且比全量 arena 省 ~12.6 GiB; mmap 不锁专家最省内存; arena 全量锁 22.5 GiB)
+#    NR_HUGEPAGES=auto|keep|<N> (默认 auto: 35B 全显存专家无需静态大页, 自动归零为 0 以释放宿主机内存; 设 keep 跳过调整)
 #    RAM+SSD 两级会话缓存 (默认全档开启, 与 Qwen3.8 独立目录互不覆盖):
 #      CONV_CACHE_MIB=32768  CONV_CACHE_SLOTS=48  CONV_SPILL_MIB=204800  CONV_SPILL_PERSIST=1
 #      CONV_SPILL_DIR=/work/Strata-data/conversation-spill-qwen4/<quant>  EXACT_REPLY_CACHE=1
@@ -66,6 +68,13 @@ while [[ $# -gt 0 ]]; do
     --preset=*) PRESET="${1#*=}"; shift ;;
     -H|--host) HOST="$2"; shift 2 ;;
     -p|--port) PORT="$2"; shift 2 ;;
+    --nr-hugepages) NR_HUGEPAGES="$2"; shift 2 ;;
+    --nr-hugepages=*) NR_HUGEPAGES="${1#*=}"; shift ;;
+    --expert-ram-mode) EXPERT_RAM_MODE="$2"; shift 2 ;;
+    --expert-ram-mode=*) EXPERT_RAM_MODE="${1#*=}"; shift ;;
+    --resident-experts) EXPERT_RAM_MODE="resident"; shift ;;
+    --mmap-experts) EXPERT_RAM_MODE="mmap"; shift ;;
+    --no-mmap-experts) EXPERT_RAM_MODE="arena"; shift ;;
     -d|--daemon) DAEMON=1; shift ;;
     -h|--help)
       sed -n '2,35p' "$0"
@@ -220,12 +229,16 @@ POOL_WORKERS="${POOL_WORKERS:-18}"
 AUX_CPUS="${AUX_CPUS:-19,39}"
 VRAM_RESERVE_MIB="${VRAM_RESERVE_MIB:-656}"
 EXPERT_PROFILE="${EXPERT_PROFILE:-/work/run/qwen4-all-experts.bin}"
+EXPERT_RAM_MODE="${EXPERT_RAM_MODE:-resident}"
+NR_HUGEPAGES="${NR_HUGEPAGES:-auto}"
 
 # Speculative drafting: auto prefers RadixArk DFlash2 (q4_0-selq4) when present, falling back to embedded blk.40 MTP (695 MiB)
 DRAFTING="${DRAFTING:-auto}"
 DF2_PACK_CTR="${DF2_PACK_CTR:-/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack}"
 DF2_VOCAB_CTR="${DF2_VOCAB_CTR:-/work/Strata-data/dflash2/qwen4_vocab_144k.bin}"
 DRAFT_CONF="${DRAFT_CONF:-0.30}"
+DF2_MIN_T="${DF2_MIN_T:-2}"
+DF2_LOOKUP_SKIP="${DF2_LOOKUP_SKIP:-8}"
 DF2_ATTN_MODE="${DF2_ATTN_MODE:-causal}"
 DF2_PROB="${DF2_PROB:-1}"
 DF2_HEAD="${DF2_HEAD:-native}"
@@ -402,6 +415,43 @@ stop_srv() {
   sleep 1
 }
 
+apply_hugepages() {
+  local want="$NR_HUGEPAGES"
+  if [[ "$want" == "keep" || -z "$want" ]]; then
+    return 0
+  fi
+  if [[ "$want" == "auto" ]]; then
+    # Qwen4-35B-A3B fits 100% of experts (10,240/10,240) in MI50 32GB VRAM; the CPU expert pool never runs,
+    # so static 2 MiB hugepages (needed for Qwen3.8-Next's CPU expert pool) are unnecessary here.
+    want=0
+  fi
+  if ! [[ "$want" =~ ^[0-9]+$ ]]; then
+    echo "Warning: ignoring invalid NR_HUGEPAGES='$want' (expected auto, keep, or non-negative integer)" >&2
+    return 0
+  fi
+  local cur
+  cur="$(awk '/^HugePages_Total:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)"
+  if [[ "$cur" == "$want" ]]; then
+    return 0
+  fi
+  local helper="/usr/local/sbin/strata-set-hugepages"
+  if [[ $EUID -eq 0 ]]; then
+    if [[ -x "$helper" ]]; then
+      "$helper" "$want" || true
+    else
+      sysctl -w "vm.nr_hugepages=$want" >/dev/null 2>&1 || true
+    fi
+  elif [[ -x "$helper" ]]; then
+    if ! sudo -n "$helper" "$want"; then
+      echo "Note: skipped vm.nr_hugepages=$want (current=$cur; install $helper with NOPASSWD sudo to auto-adjust)" >&2
+    fi
+  elif sudo -n sysctl -w "vm.nr_hugepages=$want" >/dev/null 2>&1; then
+    :
+  else
+    echo "Note: skipped vm.nr_hugepages=$want (current=$cur; install $helper with NOPASSWD sudo to auto-adjust)" >&2
+  fi
+}
+
 case "$ACTION" in
   stop)
     stop_srv
@@ -457,6 +507,10 @@ args = [
     "--pcie-frac", "0",
     "--short-read", "$SHORT_READ",
 ]
+if "$EXPERT_RAM_MODE" == "resident":
+    args += ["--resident-experts"]
+elif "$EXPERT_RAM_MODE" == "mmap":
+    args += ["--mmap-experts"]
 if int("$KV_RESIDENT") > 0:
     args += ["--kv-resident", "$KV_RESIDENT"]
 if "$CONV_CACHE_MIB":
@@ -545,11 +599,16 @@ env = {
     "STRATA_MTP_FULL_HEAD": "1",
     "STRATA_DF2_HEAD": "$ACTIVE_DF2_HEAD",
     "STRATA_DF2_PROB": "$DF2_PROB",
+    "STRATA_DF2_MIN_T": "$DF2_MIN_T",
+    "STRATA_DF2_LOOKUP_SKIP": "$DF2_LOOKUP_SKIP",
     "STRATA_DF2_ATTN_MODE": "$DF2_ATTN_MODE",
     "STRATA_CKPT_POOL": "$CKPT_POOL",
     "STRATA_CKPT_POOL_READY": "$CKPT_POOL_READY",
     "STRATA_PARK_HOST_MEMCPY": "$PARK_HOST_MEMCPY",
 }
+if "$EXPERT_RAM_MODE" in ("resident", "mmap"):
+    # All 10,240 Qwen4-35B-A3B experts live in VRAM; disable file-tier IO prefetch threads so aux-cpus stay quiet
+    env["STRATA_IO_PREFETCH"] = "0"
 if int("$PARALLEL") >= 2:
     env.update({
         "STRATA_SLOT_CKPT_MOVE": "$SLOT_CKPT_MOVE",
@@ -609,8 +668,9 @@ with open("$CFG_HOST", "w") as f:
     json.dump(cfg, f, indent=2)
 PY
 
-# Stop any prior qwen4 prod instance cleanly
+# Stop any prior qwen4 prod instance cleanly, then size 2 MiB hugepages to match this quant
 stop_srv
+apply_hugepages
 
 SRV_CMD=(
   docker exec -u "$(id -u):$(id -g)" -e HOME=/tmp
@@ -628,9 +688,9 @@ fi
 
 DRAFTER_DESC="$ACTIVE_DRAFTER"
 if [[ "$ACTIVE_DRAFTER" == "dflash2" ]]; then
-  DRAFTER_DESC="dflash2(head=${ACTIVE_DF2_HEAD},conf=${DRAFT_CONF},attn=${DF2_ATTN_MODE},prob=${DF2_PROB})"
+  DRAFTER_DESC="dflash2(head=${ACTIVE_DF2_HEAD},conf=${DRAFT_CONF},min_t=${DF2_MIN_T},skip=${DF2_LOOKUP_SKIP},attn=${DF2_ATTN_MODE},prob=${DF2_PROB})"
 fi
-echo "Starting Qwen4-35B-A3B [preset=$PRESET quant=$QUANT ple=$ACTIVE_PLE P=$PARALLEL ctx=$CTX kv=$KV_TYPE kv_res=$KV_RESIDENT drafter=$DRAFTER_DESC spec=$SPEC vision=$ACTIVE_VISION hc_q8_mode=$HC_Q8_MODE conv_ram=${CONV_CACHE_MIB}MiB/${CONV_CACHE_SLOTS}slots spill=${CONV_SPILL_MIB}MiB(persist=$CONV_SPILL_PERSIST)] on http://${HOST}:${PORT}"
+echo "Starting Qwen4-35B-A3B [preset=$PRESET quant=$QUANT ple=$ACTIVE_PLE exp_ram=$EXPERT_RAM_MODE P=$PARALLEL ctx=$CTX kv=$KV_TYPE kv_res=$KV_RESIDENT drafter=$DRAFTER_DESC spec=$SPEC vision=$ACTIVE_VISION hc_q8_mode=$HC_Q8_MODE conv_ram=${CONV_CACHE_MIB}MiB/${CONV_CACHE_SLOTS}slots spill=${CONV_SPILL_MIB}MiB(persist=$CONV_SPILL_PERSIST)] on http://${HOST}:${PORT}"
 if [[ "$DAEMON" == "1" ]]; then
   nohup "${SRV_CMD[@]}" > "$SRV_LOG_HOST" 2>&1 < /dev/null &
   echo $! > "$PID_HOST"

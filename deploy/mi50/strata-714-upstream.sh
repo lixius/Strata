@@ -29,7 +29,7 @@
 #    EXPERT_PROFILE_SAVE=1 (#477: 周期/退出保存自适应热点专家画像到 /work/run/learned-expert-profile.bin，下次重启直接热启动)
 #    POOL_WORKERS=18  AUX_CPUS=19,39  PLE_IO=ram  VRAM_RESERVE_MIB=656  CONV_CACHE_MIB=32768  CONV_CACHE_SLOTS=48  CONV_SPILL_MIB=204800  CONV_SPILL_PERSIST=1
 #    REASONING_CLOSE_RETRY=1 (#1053: 未闭合 </think> 吐 EOS 时自动补 </think> 续写答案)  EXACT_REPLY_CACHE=1 (多轮 Agent 精确复用生成 token IDs 防 GDN 重读)  DEFAULT_TEMP=0.6 (合并 qwen4exp 0.6/0.95/20; 设 none 用 1.0)
-#    VISION=cpu|off (默认 cpu: 0 显存占用, 20C Xeon 原生 AVX2 编码)  VISION_THREADS=18  VISION_MAX_TOKENS=1024  NR_HUGEPAGES=24200 (47.3 GiB 2MB 静态大页承载 CPU 专家池)
+#    VISION=cpu|off (默认 cpu: 0 显存占用, 20C Xeon 原生 AVX2 编码)  VISION_THREADS=18  VISION_MAX_TOKENS=1024  NR_HUGEPAGES=24200 (47.3 GiB 2MB 静态大页承载 CPU 专家池; 可设 keep 或自定义页数，start 时按需动态调整)
 #    MI50_OC_PROFILE=ultra|balanced|stock (perf-max 时默认 ultra: 1850/1175MHz 275W 1050mV + FCLK=1278MHz)
 #    Stage 11 默认零损解码 + 满速预填充档 (256K FP16-KV + 64行 SoA 248K lm_head + Wave64 DPP DFlash2 + RG=8 GDN + 原生 gfx906 v_dot2 HC 双核 + PREFILL_CPU_SHARE=auto):
 #      KV_TYPE=fp16 PREFILL_CPU_SHARE=auto HEAD_SOA=1 GDN_RG8=1 HC_UPMIX=1 HC_DOWN_FUSE=1 GFX906_ATTN_F16=1 GR_SPLIT=1 GR_GFX906_BF16=3 FUSE_HEAD_GR=1 LFUSE=1 MMVQ_FAST=1 Q2_BITPLANE=1 TOPK_SPLIT=1
@@ -269,7 +269,9 @@ IQ_MT_MIN="${IQ_MT_MIN:-1}"
 IQ256_GATHER="${IQ256_GATHER:-1}"
 Q2_BITPLANE="${Q2_BITPLANE:-1}"
 ARENA_RAM_WAIT_S="${ARENA_RAM_WAIT_S:-0}"
+NR_HUGEPAGES_SET=0; [[ -n "${NR_HUGEPAGES:-}" ]] && NR_HUGEPAGES_SET=1
 NR_HUGEPAGES="${NR_HUGEPAGES:-24200}"
+PERF_MAX_HUGEPAGES="${PERF_MAX_HUGEPAGES:-0}"
 FUSE_HITS="${FUSE_HITS:-1}"
 FUSE_WAIT="${FUSE_WAIT:-1}"
 FUSE_HEAD_GR="${FUSE_HEAD_GR:-1}"
@@ -614,6 +616,8 @@ while [[ $# -gt 0 ]]; do
     --preset=*) PRESET="${1#*=}"; shift ;;
     -P|--parallel) PARALLEL="$2"; shift 2 ;;
     --parallel=*) PARALLEL="${1#*=}"; shift ;;
+    --nr-hugepages) NR_HUGEPAGES="$2"; NR_HUGEPAGES_SET=1; shift 2 ;;
+    --nr-hugepages=*) NR_HUGEPAGES="${1#*=}"; NR_HUGEPAGES_SET=1; shift ;;
     engine) LOG_TARGET="engine"; shift ;;
     *) echo "Unknown arg: $1"; exit 1 ;;
   esac
@@ -687,9 +691,18 @@ case "$CMD" in
         $SUDO setpci -s "$GPU_BDF" CAP_EXP+08.w="$NEW_DC" 2>/dev/null || true
       fi
     fi
-    # 4. Static 2 MiB HugePages (47.3 GiB for CPU expert arena) + Transparent HugePages
-    if [[ "${NR_HUGEPAGES:-0}" -gt 0 ]]; then
-      $SUDO sysctl -w vm.nr_hugepages="$NR_HUGEPAGES" >/dev/null 2>&1 || true
+    # 4. Static 2 MiB HugePages (skip at boot/perf-max by default so idle RAM isn't hoarded;
+    #    each launch script dynamically sets vm.nr_hugepages on `start`; pass NR_HUGEPAGES=<N> or PERF_MAX_HUGEPAGES=<N> to override)
+    HP_BOOT="$PERF_MAX_HUGEPAGES"
+    if [[ "$NR_HUGEPAGES_SET" == "1" && "${NR_HUGEPAGES:-}" =~ ^[0-9]+$ ]]; then
+      HP_BOOT="$NR_HUGEPAGES"
+    fi
+    if [[ "${HP_BOOT:-0}" =~ ^[0-9]+$ && "${HP_BOOT:-0}" -gt 0 ]]; then
+      if [[ -x /usr/local/sbin/strata-set-hugepages ]]; then
+        $SUDO /usr/local/sbin/strata-set-hugepages "$HP_BOOT" || true
+      else
+        $SUDO sysctl -w vm.nr_hugepages="$HP_BOOT" >/dev/null 2>&1 || true
+      fi
     fi
     $SUDO sysctl -w vm.swappiness=1 >/dev/null 2>&1 || true
     echo always | $SUDO tee /sys/kernel/mm/transparent_hugepage/enabled >/dev/null 2>&1 || true
@@ -715,6 +728,29 @@ case "$CMD" in
   start)
     ensure_container
     stop_srv
+    HP_WANT="${NR_HUGEPAGES:-24200}"
+    [[ "$HP_WANT" == "auto" ]] && HP_WANT=24200
+    if [[ "$HP_WANT" != "keep" && -n "$HP_WANT" && "$HP_WANT" =~ ^[0-9]+$ ]]; then
+      HP_CUR="$(awk '/^HugePages_Total:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)"
+      if [[ "$HP_CUR" != "$HP_WANT" ]]; then
+        HP_HELPER="/usr/local/sbin/strata-set-hugepages"
+        if [[ $EUID -eq 0 ]]; then
+          if [[ -x "$HP_HELPER" ]]; then
+            "$HP_HELPER" "$HP_WANT" || true
+          else
+            sysctl -w "vm.nr_hugepages=$HP_WANT" >/dev/null 2>&1 || true
+          fi
+        elif [[ -x "$HP_HELPER" ]]; then
+          if ! sudo -n "$HP_HELPER" "$HP_WANT"; then
+            echo "Note: skipped vm.nr_hugepages=$HP_WANT (current=$HP_CUR; configure NOPASSWD sudo for $HP_HELPER)" >&2
+          fi
+        elif sudo -n sysctl -w "vm.nr_hugepages=$HP_WANT" >/dev/null 2>&1; then
+          :
+        else
+          echo "Note: skipped vm.nr_hugepages=$HP_WANT (current=$HP_CUR; install $HP_HELPER with NOPASSWD sudo to auto-adjust)" >&2
+        fi
+      fi
+    fi
     write_cfg
     UID_GID="$(id -u):$(id -g)"
     DOCKER_CMD=(docker exec -u "$UID_GID" -e HOME=/tmp -e PYTHONPATH=/work/Strata/terminal -e STRATA_EXACT_REPLY_CACHE="$EXACT_REPLY_CACHE" -w /work/Strata "$CTR_NAME"
