@@ -1760,6 +1760,111 @@ __global__ void __launch_bounds__(WARPS * 32) gemm4_lds_kernel(Df2Segs segs, con
     }
 }
 
+#if defined(STRATA_HIP_GFX906)
+// Native Wave64 (64-lane K-split) LDS-staged signed-Q4 GEMM for gfx906 (requires n_in % 1024 == 0).
+// Consumes two consecutive 512-elem K steps per iteration (half 0 -> even 32-lane step, half 1 -> odd 32-lane step)
+// with zero weight repack, halving __syncthreads() barriers (7->3 on n_in=2048, 39->19 on n_in=10240) and using
+// direct Wave64 DPP+readlane reduction (df2_wave64_sum).
+template <int WAVES64, int R, int NC, bool R_OUTER = true>
+__global__ void __launch_bounds__(WAVES64 * 64) gemm4_lds_w64_kernel(Df2Segs segs, const int8_t* __restrict__ xq,
+                                                                     const float* __restrict__ xd, int n_in, int ncols) {
+    constexpr int SUBS = 8 / R;
+    constexpr int NT = WAVES64 * 64;
+    __shared__ __align__(16) int4 s_xq[NC][64];
+    __shared__ float s_xd[NC][32];
+    const int tid = threadIdx.x, wave = tid >> 6, lane64 = tid & 63;
+    const int half = lane64 >> 5, lane32 = lane64 & 31;
+    const int wi = blockIdx.x * WAVES64 + wave;
+    const int row_g = (wi / SUBS) * 8, sub = wi % SUBS;
+    const Df2Seg sg = df2_pick(segs, row_g);
+    const int row0 = row_g - sg.row0;
+    const int nb = n_in / 32, steps = nb / 32;
+    const uint2* wq = reinterpret_cast<const uint2*>(sg.q + (size_t) row0 * (n_in / 2)) + half * 256 + lane32 + sub * R * 32;
+    const __half* wd = sg.d + (size_t) row0 * nb + half * 128 + (lane32 >> 1) + sub * R * 16;
+    const int4* xv = reinterpret_cast<const int4*>(xq);
+    float acc[R][NC];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[r][c] = 0.0f;
+
+    const int lb = lane64 >> 1;
+#pragma unroll 1
+    for (int st = 0; st < steps; ++st) {
+        if (st > 0) __syncthreads();
+#pragma unroll
+        for (int idx = tid; idx < NC * 64; idx += NT) {
+            const int c = idx >> 6, l = idx & 63;
+            const int cs = c < ncols ? c : (ncols - 1);
+            s_xq[c][l] = xv[(size_t) cs * (n_in / 16) + st * 64 + l];
+        }
+#pragma unroll
+        for (int idx = tid; idx < NC * 32; idx += NT) {
+            const int c = idx >> 5, b = idx & 31;
+            const int cs = c < ncols ? c : (ncols - 1);
+            s_xd[c][b] = xd[(size_t) cs * nb + st * 32 + b];
+        }
+        __syncthreads();
+        if constexpr (R_OUTER) {
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const uint2 raw = wq[(size_t) st * 512 + r * 32];
+                const int w0 = df2_q4_to_s8(raw.x);
+                const int w1 = df2_q4_to_s8(raw.x >> 4);
+                const int w2 = df2_q4_to_s8(raw.y);
+                const int w3 = df2_q4_to_s8(raw.y >> 4);
+                const float dw = __half2float(wd[(size_t) st * 256 + r * 16]);
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    const int4 x = s_xq[c][lane64];
+                    int isum = STRATA_DP4A(w0, x.x, 0);
+                    isum = STRATA_DP4A(w1, x.y, isum);
+                    isum = STRATA_DP4A(w2, x.z, isum);
+                    isum = STRATA_DP4A(w3, x.w, isum);
+                    acc[r][c] = fmaf(dw * s_xd[c][lb], (float) isum, acc[r][c]);
+                }
+            }
+        } else {
+            int w0[R], w1[R], w2[R], w3[R];
+            float dw[R];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const uint2 raw = wq[(size_t) st * 512 + r * 32];
+                w0[r] = df2_q4_to_s8(raw.x);
+                w1[r] = df2_q4_to_s8(raw.x >> 4);
+                w2[r] = df2_q4_to_s8(raw.y);
+                w3[r] = df2_q4_to_s8(raw.y >> 4);
+                dw[r] = __half2float(wd[(size_t) st * 256 + r * 16]);
+            }
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const int4 x = s_xq[c][lane64];
+                const float xs = s_xd[c][lb];
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    int isum = STRATA_DP4A(w0[r], x.x, 0);
+                    isum = STRATA_DP4A(w1[r], x.y, isum);
+                    isum = STRATA_DP4A(w2[r], x.z, isum);
+                    isum = STRATA_DP4A(w3[r], x.w, isum);
+                    acc[r][c] = fmaf(dw[r] * xs, (float) isum, acc[r][c]);
+                }
+            }
+        }
+    }
+    const int base_row = row0 + sub * R;
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (c < ncols) {
+                const float v = df2_wave64_sum(acc[r][c]);
+                if (lane64 == 0) sg.y[(size_t) c * (size_t) sg.n_out + (size_t) (base_row + r)] = v;
+            }
+        }
+    }
+}
+#endif
+
 // Clean-room MIT sm_80+ INT8 Tensor Core DFlash2 GEMM (Ampere RTX 3090 + Blackwell RTX 5090 / PRO 5000).
 // Uses PTX mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 matching DFlash2's exact ncols <= 8 shape:
 // each 128-thread CTA owns 16 output rows (two 8-row tiled groups), stages the 512-K activation step in smem (4.5 KB),
@@ -2916,14 +3021,18 @@ void df2_attention_variant(int v) { g_attn_variant = v; }
 // 110 SMs) for every matrix, within 0-2 us of the best on a 188-SM RTX PRO 6000.  gfx12 (R9700, gfx1201, p620, 8 columns, cold weights, two bench runs): the same shape with unroll 1
 // (26) is 25-45% faster on every matrix of 1000 rows and more (gate+up 56 -> 44.5 us, down 39 -> 23.4, qkv 26.8 -> 21.4, o 23.6 -> 14.9, fc 61.5 -> 35.2, kv 15.2 -> 10.0), and one
 // warp a row with unroll 1 (31) is 2x faster on the 256 and 640 row matrices (akp / mkp 12.1 -> 6.3 us, selector 11.1 -> 5.2); all bitwise the same results.
-static int df2_q4_auto(int rows) {
+static int df2_q4_auto(int rows, int n_in) {
 #if defined(STRATA_HIP_GFX906)
-    // MI50 (gfx906 wave64): dflash2_gemm_bench q4 (all 8 shapes, 0 spill, bitwise equal to v1):
-    // - rows >= 6144 (gate+up 15360, qkv 6144): v49 (W=8, R=2, c-outer LDS, 60 VGPR = 4 CTAs/CU: 63.0 / 29.9 us)
-    // - 640 < rows < 6144 (down/o/fc 2560, kv 2048): v48 (W=8, R=2, r-outer LDS, 78 VGPR = 3 CTAs/CU: 33.4 / 25.7 / 51.2 / 13.9 us)
-    // - rows <= 640 (akp 640, sel 256): v20 (W=4, R=1, U=8, signed Q4: 7.8 / 6.8 us)
-    return rows <= 640 ? 20 : (rows >= 6144 ? 49 : 48);
+    // MI50 (gfx906 wave64): measured on Qwen4-35B-A3B DFlash2 (0 spills):
+    // - rows <= 640 (akp/mkp 512..640, sel 256): v20 (W=4, R=1, U=8, signed Q4)
+    // - wide K (n_in >= 8192, e.g. fc 10240->2048): v51 native Wave64 64-lane K-split (64 VGPR, -48% on fc: 0.117 -> 0.061 ms/round; skipped under STRATA_BIT_EXACT=1)
+    // - standard K (n_in = 2048/6144): v48/v49 (16 rows/CTA halves X LDS reads vs 8 rows/CTA)
+    static const bool bit_exact = [] { const char* e = std::getenv("STRATA_BIT_EXACT"); return e != nullptr && e[0] == '1'; }();
+    if (rows <= 640) return 20;
+    if (!bit_exact && n_in >= 8192 && (n_in % 1024) == 0) return 51;
+    return rows >= 6144 ? 49 : 48;
 #elif defined(STRATA_USE_HIP)
+    (void) n_in;
     static strata::core::PerDeviceFlag<> rdna34_dev;   // per card (#4431): RDNA3 (gfx1100..gfx1151) + RDNA4 (gfx12) Wave32 tuning
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) (void) cudaGetLastError();
@@ -2933,12 +3042,13 @@ static int df2_q4_auto(int rows) {
                (strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) || strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName));
     });
     if (rdna34) return rows <= 640 ? 31 : 26;
+#else
+    (void) rows; (void) n_in;
 #endif
-    (void) rows;
     return 17;
 }
 #ifndef DF2_Q4_AUTO
-#define DF2_Q4_AUTO(rows) df2_q4_auto(rows)
+#define DF2_Q4_AUTO(rows, n_in) df2_q4_auto(rows, n_in)
 #endif
 void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream) {
     if (n < 1 || n > 3 || n_in % 512 != 0 || ncols < 1) throw std::invalid_argument("df2_gemm: unsupported shape");
@@ -3052,7 +3162,7 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
 #endif
     if (mats[0].q4) {   // the Q4_0 pack: 4 warps a block when the rows allow, else 2; the rows-a-warp variants (bitwise the same results) by matrix size
         static const int tune4 = [] { const char* e = std::getenv("STRATA_DF2_GEMM4"); return e ? std::atoi(e) : 0; }();   // 0: the table; 1: 8 rows a warp as before; 10 and up: that variant for every matrix (bench / A/B)
-        int v4 = g_gemm_variant != 0 ? g_gemm_variant : tune4 >= 10 ? tune4 : tune4 != 0 ? 1 : DF2_Q4_AUTO(rows);
+        int v4 = g_gemm_variant != 0 ? g_gemm_variant : tune4 >= 10 ? tune4 : tune4 != 0 ? 1 : DF2_Q4_AUTO(rows, n_in);
 #define DF2_ROWS4_CASE(V, W, R, U) case V: gemm4_rows_kernel<W, R, U><<<(rows / 8) * (8 / R) / W, W * 32, 0, st>>>(segs, xqp, xd, n_in, ncols); break;
 #define DF2_LDS4_CASE(V, W, R, RO) case V: { \
         const int blocks = (rows / 8) * (8 / R) / W; \
@@ -3063,6 +3173,22 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
         else if (ncols <= 4) gemm4_lds_kernel<W, R, 4, RO><<<blocks, W * 32, 0, st>>>(segs, xqp, xd, n_in, ncols); \
         else gemm4_lds_kernel<W, R, 8, RO><<<blocks, W * 32, 0, st>>>(segs, xqp, xd, n_in, ncols); \
         break; }
+#if defined(STRATA_HIP_GFX906)
+#define DF2_LDS4_W64_CASE(V, W64, R, RO) case V: { \
+        const int blocks = (rows / 8) * (8 / R) / W64; \
+        if (blocks <= 0 || rows % (W64 * R) != 0 || (n_in % 1024) != 0) { \
+            const int fb = (rows / 8) * (8 / R) / 8; \
+            if (fb <= 0 || rows % (8 * R) != 0) gemm4_kernel<2><<<rows / 16, 64, 0, st>>>(segs, xqp, xd, n_in, ncols); \
+            else if (ncols == 1) gemm4_lds_kernel<8, R, 1, RO><<<fb, 256, 0, st>>>(segs, xqp, xd, n_in, ncols); \
+            else if (ncols == 2) gemm4_lds_kernel<8, R, 2, RO><<<fb, 256, 0, st>>>(segs, xqp, xd, n_in, ncols); \
+            else if (ncols <= 4) gemm4_lds_kernel<8, R, 4, RO><<<fb, 256, 0, st>>>(segs, xqp, xd, n_in, ncols); \
+            else gemm4_lds_kernel<8, R, 8, RO><<<fb, 256, 0, st>>>(segs, xqp, xd, n_in, ncols); \
+        } else if (ncols == 1) gemm4_lds_w64_kernel<W64, R, 1, RO><<<blocks, W64 * 64, 0, st>>>(segs, xqp, xd, n_in, ncols); \
+        else if (ncols == 2) gemm4_lds_w64_kernel<W64, R, 2, RO><<<blocks, W64 * 64, 0, st>>>(segs, xqp, xd, n_in, ncols); \
+        else if (ncols <= 4) gemm4_lds_w64_kernel<W64, R, 4, RO><<<blocks, W64 * 64, 0, st>>>(segs, xqp, xd, n_in, ncols); \
+        else gemm4_lds_w64_kernel<W64, R, 8, RO><<<blocks, W64 * 64, 0, st>>>(segs, xqp, xd, n_in, ncols); \
+        break; }
+#endif
         switch (v4) {
             DF2_ROWS4_CASE(10, 4, 4, 2)
             DF2_ROWS4_CASE(11, 4, 2, 2)
@@ -3102,12 +3228,20 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
             DF2_ROWS4_CASE(45, 1, 8, 1)
             DF2_LDS4_CASE(48, 8, 2, true)
             DF2_LDS4_CASE(49, 8, 2, false)
+#if defined(STRATA_HIP_GFX906)
+            DF2_LDS4_W64_CASE(50, 4, 2, true)
+            DF2_LDS4_W64_CASE(51, 4, 2, false)
+            DF2_LDS4_W64_CASE(52, 2, 2, true)
+#endif
             case 2: gemm4_kernel<2><<<rows / 16, 64, 0, st>>>(segs, xqp, xd, n_in, ncols); break;
             default: if (rows % 32 == 0) gemm4_kernel<4><<<rows / 32, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
                      else gemm4_kernel<2><<<rows / 16, 64, 0, st>>>(segs, xqp, xd, n_in, ncols);
                      break;
         }
 #undef DF2_LDS4_CASE
+#if defined(STRATA_HIP_GFX906)
+#undef DF2_LDS4_W64_CASE
+#endif
         check("gemm4");
         return;
     }

@@ -2082,7 +2082,7 @@ constexpr int GS_S = D / GS_SL;
 constexpr int GS_ROWS = LR + HC;
 constexpr int GS_WAVES = 8;
 static_assert(D % GS_SL == 0 && GS_SL == 64 * 8 * 4, "a lane takes 4 chunks of 8 per slice");
-constexpr int kGrSlots = 16;
+constexpr int kGrSlots = 32;
 __device__ __align__(16) float g_gr_part[kGrSlots][GS_S * kFusedGrMaxT * GS_ROWS];
 #endif
 
@@ -6721,16 +6721,76 @@ static bool gr_up_pf_dispatch(int pf, int n_tok, const GrMulti& m, const float* 
 // One read of at most kFusedGrMaxT tokens: the kernels below are built for that many (the instantiations, the shared
 // memory, the by-value launch argument), whatever the window is.
 #if defined(STRATA_HIP_GFX906)
+struct GrGfx906SlotEntry {
+    int dev = -1;
+    int slot = -1;
+    cudaStream_t st = nullptr;
+    cudaEvent_t ev = nullptr;
+    bool pinned = false;   // captured into a HIP graph: slot index is baked by value and must not be recycled
+};
+static std::mutex g_gr_slot_mu;
+static std::vector<GrGfx906SlotEntry> g_gr_slots;
+
+static bool gr_stream_is_capturing(cudaStream_t st) {
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    return cudaStreamIsCapturing(st, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone;
+}
+
 static int gr_gfx906_slot(cudaStream_t st) {
-    static std::mutex mu;
-    static std::vector<std::pair<int, cudaStream_t>> seen;
     int dev = 0; cudaGetDevice(&dev);
-    std::lock_guard<std::mutex> lock(mu);
+    const bool capturing = gr_stream_is_capturing(st);
+    std::lock_guard<std::mutex> lock(g_gr_slot_mu);
     int n = 0;
-    for (const auto& [d, s] : seen) if (d == dev) { if (s == st) return n; ++n; }
-    if (n >= kGrSlots) { std::fprintf(stderr, "fused_gr_read_multi: too many streams\n"); std::exit(1); }
-    seen.emplace_back(dev, st);
-    return n;
+    for (auto& e : g_gr_slots) {
+        if (e.dev != dev) continue;
+        if (e.st == st) {
+            if (capturing) e.pinned = true;
+            return e.slot;
+        }
+        ++n;
+    }
+    if (n < kGrSlots) {
+        cudaEvent_t ev = nullptr;
+        if (!capturing) {
+            if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                ev = nullptr;
+            }
+        }
+        g_gr_slots.push_back(GrGfx906SlotEntry{dev, n, st, ev, capturing});
+        return n;
+    }
+    // Table full on this device: recycle any non-pinned slot whose last stream work has completed.
+    GrGfx906SlotEntry* fallback = nullptr;
+    for (auto& e : g_gr_slots) {
+        if (e.dev != dev || e.pinned) continue;
+        if (e.ev == nullptr || cudaEventQuery(e.ev) == cudaSuccess) {
+            e.st = st;
+            e.pinned = capturing;
+            return e.slot;
+        }
+        if (fallback == nullptr) fallback = &e;
+    }
+    if (fallback != nullptr && !capturing) {
+        if (fallback->ev != nullptr) (void) cudaEventSynchronize(fallback->ev);
+        fallback->st = st;
+        fallback->pinned = false;
+        return fallback->slot;
+    }
+    std::fprintf(stderr, "fused_gr_read_multi: too many active/graph-pinned streams (limit %d)\n", kGrSlots);
+    std::exit(1);
+}
+
+static void gr_gfx906_slot_done(int slot, cudaStream_t st) {
+    if (gr_stream_is_capturing(st)) return;
+    int dev = 0; cudaGetDevice(&dev);
+    std::lock_guard<std::mutex> lock(g_gr_slot_mu);
+    for (auto& e : g_gr_slots) {
+        if (e.dev == dev && e.slot == slot) {
+            if (!e.pinned && e.ev != nullptr) (void) cudaEventRecord(e.ev, st);
+            return;
+        }
+    }
 }
 #endif
 
@@ -6771,6 +6831,9 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
         m.slot = gr_gfx906_slot(st);
 #endif
         launch_q8(m, xn_scratch, st, stamp_buf, stamp_i0);   // S23 experiment: STRATA_HC_Q8=1
+#if defined(STRATA_HIP_GFX906)
+        gr_gfx906_slot_done(m.slot, st);
+#endif
         const cudaError_t eq = cudaGetLastError();
         if (eq != cudaSuccess) {
             std::fprintf(stderr, "fused_gr_read_multi q8: %s\n", cudaGetErrorString(eq));
@@ -6892,6 +6955,7 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
         m.slot = gr_gfx906_slot(st);
         if (gr_gfx906_bf16_mode() > 0 && (LR % 64 == 0 && LR >= 128) && (D % Q8_906_SL8 == 0) && (N % 512 == 0) && (HC == 4) && (N % UP8_COLS == 0)) {
             launch_bf16_gfx906(m, xn_scratch, st, stamp_buf, stamp_i0);
+            gr_gfx906_slot_done(m.slot, st);
             const cudaError_t eb = cudaGetLastError();
             if (eb != cudaSuccess) {
                 std::fprintf(stderr, "fused_gr_read_multi bf16_gfx906: %s\n", cudaGetErrorString(eb));
@@ -6925,6 +6989,7 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
         if (fast) launch_up_fast(m, st);
         else gr_up_multi_kernel<<<UPM_BLOCKS, THREADS, 0, st>>>(m);
+        gr_gfx906_slot_done(m.slot, st);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) {
             std::fprintf(stderr, "fused_gr_read_multi: %s\n", cudaGetErrorString(e));

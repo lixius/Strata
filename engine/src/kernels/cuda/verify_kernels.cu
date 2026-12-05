@@ -2934,10 +2934,10 @@ __global__ void __launch_bounds__(256) rp_route_and_plan_256x8_w32_kernel(
     __syncthreads();
     const int n = n_tok * 8;
     const int n_warps = (n + 31) / 32;
-    if (tk >= n_warps) return;
-    const int32_t eid = (tid < n) ? s_ids[tid] : -1;
-    const int32_t slot = (tid < n && eid >= 0 && eid < 256) ? res[eid] : -1;
-    if (tid < n && slot < 0) atomicOr(&s_bad, 1);
+    const bool active = (tk < n_warps);
+    const int32_t eid = (active && tid < n) ? s_ids[tid] : -1;
+    const int32_t slot = (active && tid < n && eid >= 0 && eid < 256) ? res[eid] : -1;
+    if (active && tid < n && slot < 0) atomicOr(&s_bad, 1);
     __syncthreads();
     if (s_bad) {
         if (tid == 0) {
@@ -2947,26 +2947,30 @@ __global__ void __launch_bounds__(256) rp_route_and_plan_256x8_w32_kernel(
         return;
     }
     int first_j = tid, rank_in_group = 0, count_same = 0;
-    if (tid < n) {
-        for (int j = 0; j < n; ++j) {
-            if (s_ids[j] == eid) {
-                if (j < first_j) first_j = j;
-                if (j < tid) ++rank_in_group;
-                ++count_same;
+    bool is_first = false;
+    if (active) {
+        if (tid < n) {
+            for (int j = 0; j < n; ++j) {
+                if (s_ids[j] == eid) {
+                    if (j < first_j) first_j = j;
+                    if (j < tid) ++rank_in_group;
+                    ++count_same;
+                }
             }
         }
-    }
-    const bool is_first = (tid < n && first_j == tid);
-    const int my_pack = is_first ? ((count_same << 16) | 1) : 0;
-    int pref = my_pack;
+        is_first = (tid < n && first_j == tid);
+        const int my_pack = is_first ? ((count_same << 16) | 1) : 0;
+        int pref = my_pack;
 #pragma unroll
-    for (int d = 1; d < 32; d <<= 1) {
-        const int up = __shfl_up_sync(0xffffffffu, pref, d);
-        if (lane >= d) pref += up;
+        for (int d = 1; d < 32; d <<= 1) {
+            const int up = __shfl_up_sync(0xffffffffu, pref, d);
+            if (lane >= d) pref += up;
+        }
+        s_excl[tid] = pref - my_pack;
+        if (lane == 31) s_wsum[tk] = pref;
     }
-    s_excl[tid] = pref - my_pack;
-    if (lane == 31) s_wsum[tk] = pref;
     __syncthreads();
+    if (!active) return;
     int32_t* counts = pl;
     int32_t* start = pl + 4;
     int32_t* dst = start + capx + 1;

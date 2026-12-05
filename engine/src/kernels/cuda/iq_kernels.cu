@@ -8081,13 +8081,15 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #if defined(STRATA_HIP_GFX906)
         static const bool exp_d_nt8 = [] { const char* v = std::getenv("STRATA_EXP_NT8"); return v == nullptr || v[0] != '0'; }();
         if (exp_d_nt8 && (cap_entries > 40) && L.n_ff == 512 &&
-            (L.d_type == 13
+            (L.d_type == 12 || L.d_type == 13
 #ifdef STRATA_Q6K_EXPERTS
              || L.d_type == 14
 #endif
             )) {
             const size_t sh8 = (size_t) 8 * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
-            if (L.d_type == 13)
+            if (L.d_type == 12)
+                native_down_lds_kernel<12, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            else if (L.d_type == 13)
                 native_down_lds_kernel<13, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 #ifdef STRATA_Q6K_EXPERTS
             else

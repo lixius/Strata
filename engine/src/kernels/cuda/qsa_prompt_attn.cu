@@ -2713,44 +2713,98 @@ __global__ void __launch_bounds__(PA906_TH, 3) prompt_attn_gfx906_kernel(
             }
         }
 
-        // Pipelined QK^T: 8 sub-warps of 32 lanes, 4 cells/sub-warp
+        // Pipelined QK^T: 8 sub-warps of 32 lanes, 4 cells/sub-warp.
+        // For G == 8 (q4_lite), pack 2 cells x 8 heads = 16 lanes into one pa906_reduce12 call:
+        // halves both Q LDS loads and ds_swizzle/DPP reduction exchanges with 100% bitwise-identical scores.
         if constexpr (KV_FP16) {
             auto load_kf16 = [&](int c) -> uint4 {
                 const long long row = (c < n_here) ? srow[c] : -1LL;
                 return row >= 0 ? __ldg(reinterpret_cast<const uint4*>(p.k_pool + row * HD + lane * 8))
                                 : make_uint4(0u, 0u, 0u, 0u);
             };
-            uint4 nk4 = load_kf16(warp);
-            for (int ic = 0; ic < 4; ++ic) {
-                const int c = warp + ic * 8;
-                const uint4 kw = nk4;
-                if (ic + 1 < 4) nk4 = load_kf16(c + 8);
-                if (c >= n_here || srow[c] < 0) {
-                    if (lane < G) sp[lane][c] = -INFINITY;
-                    continue;
-                }
-                float part[16];
-#pragma unroll
-                for (int h = 0; h < G; ++h) {
-                    const uint4 qh4 = *reinterpret_cast<const uint4*>(&sqh[h][lane * 8]);
-                    float s = pa906_fdot2(qh4.x, kw.x, 0.0f);
-                    s = pa906_fdot2(qh4.y, kw.y, s);
-                    s = pa906_fdot2(qh4.z, kw.z, s);
-                    s = pa906_fdot2(qh4.w, kw.w, s);
-                    if constexpr (SPLIT) {
-                        const uint4 ql4 = *reinterpret_cast<const uint4*>(&sql[h][lane * 8]);
-                        s = pa906_fdot2(ql4.x, kw.x, s);
-                        s = pa906_fdot2(ql4.y, kw.y, s);
-                        s = pa906_fdot2(ql4.z, kw.z, s);
-                        s = pa906_fdot2(ql4.w, kw.w, s);
+            if constexpr (G == 8) {
+                uint4 nk0 = load_kf16(warp);
+                uint4 nk1 = load_kf16(warp + 8);
+                for (int ic = 0; ic < 4; ic += 2) {
+                    const int c0 = warp + ic * 8;
+                    const int c1 = c0 + 8;
+                    const uint4 kw0 = nk0, kw1 = nk1;
+                    if (ic + 2 < 4) {
+                        nk0 = load_kf16(c0 + 16);
+                        nk1 = load_kf16(c1 + 16);
                     }
-                    part[h] = s;
-                }
+                    const bool ok0 = (c0 < n_here && srow[c0] >= 0);
+                    const bool ok1 = (c1 < n_here && srow[c1] >= 0);
+                    if (!ok0 && !ok1) {
+                        if (lane < G) { sp[lane][c0] = -INFINITY; sp[lane][c1] = -INFINITY; }
+                        continue;
+                    }
+                    float part[16];
 #pragma unroll
-                for (int h = G; h < 16; ++h) part[h] = 0.0f;
-                const float score = pa906_reduce12(part, lane);
-                const int head = pa906_head_of_lane(lane);
-                if ((lane & 1) == 0 && head < G) sp[head][c] = score * qdown;
+                    for (int h = 0; h < G; ++h) {
+                        const uint4 qh4 = *reinterpret_cast<const uint4*>(&sqh[h][lane * 8]);
+                        float s0 = pa906_fdot2(qh4.x, kw0.x, 0.0f);
+                        s0 = pa906_fdot2(qh4.y, kw0.y, s0);
+                        s0 = pa906_fdot2(qh4.z, kw0.z, s0);
+                        s0 = pa906_fdot2(qh4.w, kw0.w, s0);
+                        float s1 = pa906_fdot2(qh4.x, kw1.x, 0.0f);
+                        s1 = pa906_fdot2(qh4.y, kw1.y, s1);
+                        s1 = pa906_fdot2(qh4.z, kw1.z, s1);
+                        s1 = pa906_fdot2(qh4.w, kw1.w, s1);
+                        if constexpr (SPLIT) {
+                            const uint4 ql4 = *reinterpret_cast<const uint4*>(&sql[h][lane * 8]);
+                            s0 = pa906_fdot2(ql4.x, kw0.x, s0);
+                            s0 = pa906_fdot2(ql4.y, kw0.y, s0);
+                            s0 = pa906_fdot2(ql4.z, kw0.z, s0);
+                            s0 = pa906_fdot2(ql4.w, kw0.w, s0);
+                            s1 = pa906_fdot2(ql4.x, kw1.x, s1);
+                            s1 = pa906_fdot2(ql4.y, kw1.y, s1);
+                            s1 = pa906_fdot2(ql4.z, kw1.z, s1);
+                            s1 = pa906_fdot2(ql4.w, kw1.w, s1);
+                        }
+                        part[h]     = s0;
+                        part[h + 8] = s1;
+                    }
+                    const float score = pa906_reduce12(part, lane);
+                    const int slot_id = pa906_head_of_lane(lane);
+                    if ((lane & 1) == 0) {
+                        if (slot_id < 8) sp[slot_id][c0]     = ok0 ? (score * qdown) : -INFINITY;
+                        else             sp[slot_id - 8][c1] = ok1 ? (score * qdown) : -INFINITY;
+                    }
+                }
+            } else {
+                uint4 nk4 = load_kf16(warp);
+                for (int ic = 0; ic < 4; ++ic) {
+                    const int c = warp + ic * 8;
+                    const uint4 kw = nk4;
+                    if (ic + 1 < 4) nk4 = load_kf16(c + 8);
+                    if (c >= n_here || srow[c] < 0) {
+                        if (lane < G) sp[lane][c] = -INFINITY;
+                        continue;
+                    }
+                    float part[16];
+#pragma unroll
+                    for (int h = 0; h < G; ++h) {
+                        const uint4 qh4 = *reinterpret_cast<const uint4*>(&sqh[h][lane * 8]);
+                        float s = pa906_fdot2(qh4.x, kw.x, 0.0f);
+                        s = pa906_fdot2(qh4.y, kw.y, s);
+                        s = pa906_fdot2(qh4.z, kw.z, s);
+                        s = pa906_fdot2(qh4.w, kw.w, s);
+                        if constexpr (SPLIT) {
+                            const uint4 ql4 = *reinterpret_cast<const uint4*>(&sql[h][lane * 8]);
+                            s = pa906_fdot2(ql4.x, kw.x, s);
+                            s = pa906_fdot2(ql4.y, kw.y, s);
+                            s = pa906_fdot2(ql4.z, kw.z, s);
+                            s = pa906_fdot2(ql4.w, kw.w, s);
+                        }
+                        part[h] = s;
+                    }
+#pragma unroll
+                    for (int h = G; h < 16; ++h) part[h] = 0.0f;
+                    const float score = pa906_reduce12(part, lane);
+                    const int head = pa906_head_of_lane(lane);
+                    if ((lane & 1) == 0 && head < G) sp[head][c] = score * qdown;
+                }
             }
         } else {
             auto load_k = [&](int c, uint2& kr, uint16_t& ks) {
@@ -2763,45 +2817,110 @@ __global__ void __launch_bounds__(PA906_TH, 3) prompt_attn_gfx906_kernel(
                     ks = 0u;
                 }
             };
-            uint2 nk_raw;
-            uint16_t nk_sc;
-            load_k(warp, nk_raw, nk_sc);
-            for (int ic = 0; ic < 4; ++ic) {
-                const int c = warp + ic * 8;
-                const uint2 kraw = nk_raw;
-                const uint16_t ksc_u = nk_sc;
-                if (ic + 1 < 4) load_k(c + 8, nk_raw, nk_sc);
-                if (c >= n_here || srow[c] < 0) {
-                    if (lane < G) sp[lane][c] = -INFINITY;
-                    continue;
-                }
-                const float ksc = __half2float(__ushort_as_half(ksc_u));
-                const uint32_t k0 = pa906_i8x2_to_h2(kraw.x, 0x04010400u);
-                const uint32_t k1 = pa906_i8x2_to_h2(kraw.x, 0x04030402u);
-                const uint32_t k2 = pa906_i8x2_to_h2(kraw.y, 0x04010400u);
-                const uint32_t k3 = pa906_i8x2_to_h2(kraw.y, 0x04030402u);
-                float part[16];
-#pragma unroll
-                for (int h = 0; h < G; ++h) {
-                    const uint4 qh4 = *reinterpret_cast<const uint4*>(&sqh[h][lane * 8]);
-                    float s = pa906_fdot2(qh4.x, k0, 0.0f);
-                    s = pa906_fdot2(qh4.y, k1, s);
-                    s = pa906_fdot2(qh4.z, k2, s);
-                    s = pa906_fdot2(qh4.w, k3, s);
-                    if constexpr (SPLIT) {
-                        const uint4 ql4 = *reinterpret_cast<const uint4*>(&sql[h][lane * 8]);
-                        s = pa906_fdot2(ql4.x, k0, s);
-                        s = pa906_fdot2(ql4.y, k1, s);
-                        s = pa906_fdot2(ql4.z, k2, s);
-                        s = pa906_fdot2(ql4.w, k3, s);
+            if constexpr (G == 8) {
+                uint2 nk_raw0, nk_raw1;
+                uint16_t nk_sc0, nk_sc1;
+                load_k(warp, nk_raw0, nk_sc0);
+                load_k(warp + 8, nk_raw1, nk_sc1);
+                for (int ic = 0; ic < 4; ic += 2) {
+                    const int c0 = warp + ic * 8;
+                    const int c1 = c0 + 8;
+                    const uint2 kraw0 = nk_raw0, kraw1 = nk_raw1;
+                    const uint16_t ksc_u0 = nk_sc0, ksc_u1 = nk_sc1;
+                    if (ic + 2 < 4) {
+                        load_k(c0 + 16, nk_raw0, nk_sc0);
+                        load_k(c1 + 16, nk_raw1, nk_sc1);
                     }
-                    part[h] = s * ksc;
-                }
+                    const bool ok0 = (c0 < n_here && srow[c0] >= 0);
+                    const bool ok1 = (c1 < n_here && srow[c1] >= 0);
+                    if (!ok0 && !ok1) {
+                        if (lane < G) { sp[lane][c0] = -INFINITY; sp[lane][c1] = -INFINITY; }
+                        continue;
+                    }
+                    const float ksc0 = __half2float(__ushort_as_half(ksc_u0));
+                    const float ksc1 = __half2float(__ushort_as_half(ksc_u1));
+                    const uint32_t k00 = pa906_i8x2_to_h2(kraw0.x, 0x04010400u);
+                    const uint32_t k01 = pa906_i8x2_to_h2(kraw0.x, 0x04030402u);
+                    const uint32_t k02 = pa906_i8x2_to_h2(kraw0.y, 0x04010400u);
+                    const uint32_t k03 = pa906_i8x2_to_h2(kraw0.y, 0x04030402u);
+                    const uint32_t k10 = pa906_i8x2_to_h2(kraw1.x, 0x04010400u);
+                    const uint32_t k11 = pa906_i8x2_to_h2(kraw1.x, 0x04030402u);
+                    const uint32_t k12 = pa906_i8x2_to_h2(kraw1.y, 0x04010400u);
+                    const uint32_t k13 = pa906_i8x2_to_h2(kraw1.y, 0x04030402u);
+                    float part[16];
 #pragma unroll
-                for (int h = G; h < 16; ++h) part[h] = 0.0f;
-                const float score = pa906_reduce12(part, lane);
-                const int head = pa906_head_of_lane(lane);
-                if ((lane & 1) == 0 && head < G) sp[head][c] = score * qdown;
+                    for (int h = 0; h < G; ++h) {
+                        const uint4 qh4 = *reinterpret_cast<const uint4*>(&sqh[h][lane * 8]);
+                        float s0 = pa906_fdot2(qh4.x, k00, 0.0f);
+                        s0 = pa906_fdot2(qh4.y, k01, s0);
+                        s0 = pa906_fdot2(qh4.z, k02, s0);
+                        s0 = pa906_fdot2(qh4.w, k03, s0);
+                        float s1 = pa906_fdot2(qh4.x, k10, 0.0f);
+                        s1 = pa906_fdot2(qh4.y, k11, s1);
+                        s1 = pa906_fdot2(qh4.z, k12, s1);
+                        s1 = pa906_fdot2(qh4.w, k13, s1);
+                        if constexpr (SPLIT) {
+                            const uint4 ql4 = *reinterpret_cast<const uint4*>(&sql[h][lane * 8]);
+                            s0 = pa906_fdot2(ql4.x, k00, s0);
+                            s0 = pa906_fdot2(ql4.y, k01, s0);
+                            s0 = pa906_fdot2(ql4.z, k02, s0);
+                            s0 = pa906_fdot2(ql4.w, k03, s0);
+                            s1 = pa906_fdot2(ql4.x, k10, s1);
+                            s1 = pa906_fdot2(ql4.y, k11, s1);
+                            s1 = pa906_fdot2(ql4.z, k12, s1);
+                            s1 = pa906_fdot2(ql4.w, k13, s1);
+                        }
+                        part[h]     = s0 * ksc0;
+                        part[h + 8] = s1 * ksc1;
+                    }
+                    const float score = pa906_reduce12(part, lane);
+                    const int slot_id = pa906_head_of_lane(lane);
+                    if ((lane & 1) == 0) {
+                        if (slot_id < 8) sp[slot_id][c0]     = ok0 ? (score * qdown) : -INFINITY;
+                        else             sp[slot_id - 8][c1] = ok1 ? (score * qdown) : -INFINITY;
+                    }
+                }
+            } else {
+                uint2 nk_raw;
+                uint16_t nk_sc;
+                load_k(warp, nk_raw, nk_sc);
+                for (int ic = 0; ic < 4; ++ic) {
+                    const int c = warp + ic * 8;
+                    const uint2 kraw = nk_raw;
+                    const uint16_t ksc_u = nk_sc;
+                    if (ic + 1 < 4) load_k(c + 8, nk_raw, nk_sc);
+                    if (c >= n_here || srow[c] < 0) {
+                        if (lane < G) sp[lane][c] = -INFINITY;
+                        continue;
+                    }
+                    const float ksc = __half2float(__ushort_as_half(ksc_u));
+                    const uint32_t k0 = pa906_i8x2_to_h2(kraw.x, 0x04010400u);
+                    const uint32_t k1 = pa906_i8x2_to_h2(kraw.x, 0x04030402u);
+                    const uint32_t k2 = pa906_i8x2_to_h2(kraw.y, 0x04010400u);
+                    const uint32_t k3 = pa906_i8x2_to_h2(kraw.y, 0x04030402u);
+                    float part[16];
+#pragma unroll
+                    for (int h = 0; h < G; ++h) {
+                        const uint4 qh4 = *reinterpret_cast<const uint4*>(&sqh[h][lane * 8]);
+                        float s = pa906_fdot2(qh4.x, k0, 0.0f);
+                        s = pa906_fdot2(qh4.y, k1, s);
+                        s = pa906_fdot2(qh4.z, k2, s);
+                        s = pa906_fdot2(qh4.w, k3, s);
+                        if constexpr (SPLIT) {
+                            const uint4 ql4 = *reinterpret_cast<const uint4*>(&sql[h][lane * 8]);
+                            s = pa906_fdot2(ql4.x, k0, s);
+                            s = pa906_fdot2(ql4.y, k1, s);
+                            s = pa906_fdot2(ql4.z, k2, s);
+                            s = pa906_fdot2(ql4.w, k3, s);
+                        }
+                        part[h] = s * ksc;
+                    }
+#pragma unroll
+                    for (int h = G; h < 16; ++h) part[h] = 0.0f;
+                    const float score = pa906_reduce12(part, lane);
+                    const int head = pa906_head_of_lane(lane);
+                    if ((lane & 1) == 0 && head < G) sp[head][c] = score * qdown;
+                }
             }
         }
         __syncthreads();
@@ -2886,22 +3005,46 @@ __global__ void __launch_bounds__(PA906_TH, 3) prompt_attn_gfx906_kernel(
                 vb = pa906_u8pair_to_h2((uint8_t) cv0, (uint8_t) cv1);
             }
             const uint4* ph4 = reinterpret_cast<const uint4*>(&sph_hi[cp][vg_t][0]);
-            const uint4 p0 = ph4[0], p1 = ph4[1], p2 = ph4[2];
-            tmp[0]  = pa906_fdot2(p0.x, vb, tmp[0]);  tmp[1]  = pa906_fdot2(p0.y, vb, tmp[1]);
-            tmp[2]  = pa906_fdot2(p0.z, vb, tmp[2]);  tmp[3]  = pa906_fdot2(p0.w, vb, tmp[3]);
-            tmp[4]  = pa906_fdot2(p1.x, vb, tmp[4]);  tmp[5]  = pa906_fdot2(p1.y, vb, tmp[5]);
-            tmp[6]  = pa906_fdot2(p1.z, vb, tmp[6]);  tmp[7]  = pa906_fdot2(p1.w, vb, tmp[7]);
-            tmp[8]  = pa906_fdot2(p2.x, vb, tmp[8]);  tmp[9]  = pa906_fdot2(p2.y, vb, tmp[9]);
-            tmp[10] = pa906_fdot2(p2.z, vb, tmp[10]); tmp[11] = pa906_fdot2(p2.w, vb, tmp[11]);
+            if constexpr (G == 8) {
+                const uint4 p0 = ph4[0], p1 = ph4[1];
+                tmp[0] = pa906_fdot2(p0.x, vb, tmp[0]); tmp[1] = pa906_fdot2(p0.y, vb, tmp[1]);
+                tmp[2] = pa906_fdot2(p0.z, vb, tmp[2]); tmp[3] = pa906_fdot2(p0.w, vb, tmp[3]);
+                tmp[4] = pa906_fdot2(p1.x, vb, tmp[4]); tmp[5] = pa906_fdot2(p1.y, vb, tmp[5]);
+                tmp[6] = pa906_fdot2(p1.z, vb, tmp[6]); tmp[7] = pa906_fdot2(p1.w, vb, tmp[7]);
+            } else if constexpr (G == 12) {
+                const uint4 p0 = ph4[0], p1 = ph4[1], p2 = ph4[2];
+                tmp[0]  = pa906_fdot2(p0.x, vb, tmp[0]);  tmp[1]  = pa906_fdot2(p0.y, vb, tmp[1]);
+                tmp[2]  = pa906_fdot2(p0.z, vb, tmp[2]);  tmp[3]  = pa906_fdot2(p0.w, vb, tmp[3]);
+                tmp[4]  = pa906_fdot2(p1.x, vb, tmp[4]);  tmp[5]  = pa906_fdot2(p1.y, vb, tmp[5]);
+                tmp[6]  = pa906_fdot2(p1.z, vb, tmp[6]);  tmp[7]  = pa906_fdot2(p1.w, vb, tmp[7]);
+                tmp[8]  = pa906_fdot2(p2.x, vb, tmp[8]);  tmp[9]  = pa906_fdot2(p2.y, vb, tmp[9]);
+                tmp[10] = pa906_fdot2(p2.z, vb, tmp[10]); tmp[11] = pa906_fdot2(p2.w, vb, tmp[11]);
+            } else {
+#pragma unroll
+                for (int h = 0; h < G; ++h)
+                    tmp[h] = pa906_fdot2(sph_hi[cp][vg_t][h], vb, tmp[h]);
+            }
             if constexpr (SPLIT) {
                 const uint4* pl4 = reinterpret_cast<const uint4*>(&sph_lo[cp][vg_t][0]);
-                const uint4 l0 = pl4[0], l1 = pl4[1], l2 = pl4[2];
-                tmp[0]  = pa906_fdot2(l0.x, vb, tmp[0]);  tmp[1]  = pa906_fdot2(l0.y, vb, tmp[1]);
-                tmp[2]  = pa906_fdot2(l0.z, vb, tmp[2]);  tmp[3]  = pa906_fdot2(l0.w, vb, tmp[3]);
-                tmp[4]  = pa906_fdot2(l1.x, vb, tmp[4]);  tmp[5]  = pa906_fdot2(l1.y, vb, tmp[5]);
-                tmp[6]  = pa906_fdot2(l1.z, vb, tmp[6]);  tmp[7]  = pa906_fdot2(l1.w, vb, tmp[7]);
-                tmp[8]  = pa906_fdot2(l2.x, vb, tmp[8]);  tmp[9]  = pa906_fdot2(l2.y, vb, tmp[9]);
-                tmp[10] = pa906_fdot2(l2.z, vb, tmp[10]); tmp[11] = pa906_fdot2(l2.w, vb, tmp[11]);
+                if constexpr (G == 8) {
+                    const uint4 l0 = pl4[0], l1 = pl4[1];
+                    tmp[0] = pa906_fdot2(l0.x, vb, tmp[0]); tmp[1] = pa906_fdot2(l0.y, vb, tmp[1]);
+                    tmp[2] = pa906_fdot2(l0.z, vb, tmp[2]); tmp[3] = pa906_fdot2(l0.w, vb, tmp[3]);
+                    tmp[4] = pa906_fdot2(l1.x, vb, tmp[4]); tmp[5] = pa906_fdot2(l1.y, vb, tmp[5]);
+                    tmp[6] = pa906_fdot2(l1.z, vb, tmp[6]); tmp[7] = pa906_fdot2(l1.w, vb, tmp[7]);
+                } else if constexpr (G == 12) {
+                    const uint4 l0 = pl4[0], l1 = pl4[1], l2 = pl4[2];
+                    tmp[0]  = pa906_fdot2(l0.x, vb, tmp[0]);  tmp[1]  = pa906_fdot2(l0.y, vb, tmp[1]);
+                    tmp[2]  = pa906_fdot2(l0.z, vb, tmp[2]);  tmp[3]  = pa906_fdot2(l0.w, vb, tmp[3]);
+                    tmp[4]  = pa906_fdot2(l1.x, vb, tmp[4]);  tmp[5]  = pa906_fdot2(l1.y, vb, tmp[5]);
+                    tmp[6]  = pa906_fdot2(l1.z, vb, tmp[6]);  tmp[7]  = pa906_fdot2(l1.w, vb, tmp[7]);
+                    tmp[8]  = pa906_fdot2(l2.x, vb, tmp[8]);  tmp[9]  = pa906_fdot2(l2.y, vb, tmp[9]);
+                    tmp[10] = pa906_fdot2(l2.z, vb, tmp[10]); tmp[11] = pa906_fdot2(l2.w, vb, tmp[11]);
+                } else {
+#pragma unroll
+                    for (int h = 0; h < G; ++h)
+                        tmp[h] = pa906_fdot2(sph_lo[cp][vg_t][h], vb, tmp[h]);
+                }
             }
         };
         V_ELEM a0 = 0, a1 = 0, b0 = 0, b1 = 0;

@@ -24,7 +24,7 @@
 #
 #  常用环境变量覆盖:
 #    PRESET=q5-mtp|q5-256k|q5-512k|q5-1m|q4-mtp|q5-solo|q4-solo|q5-p2|q5-p2-512k|q4-p4|q5-p4|q4-p8
-#    CTX=65536|262144|524288|1048576  KV_TYPE=fp16|k8t4  KV_RESIDENT=0|32768 (0=全显存, >0=流式KV驻显存窗)
+#    CTX=65536|262144|524288|1048576  KV_TYPE=fp16|int8|k8t4  KV_RESIDENT=0|32768 (0=全显存, >0=流式KV驻显存窗)
 #    DRAFTING=auto|dflash2|mtp|off (auto 在单路与 P=2/4 档优先启用 DFlash2 q4_0-selq4, 缺失时单路回退 MTP / 多路回退 off)
 #    DF2_PACK_CTR=/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack
 #    DF2_VOCAB_CTR=/work/Strata-data/dflash2/qwen4_vocab_144k.bin (仅 DF2_HEAD=pruned 时生效)
@@ -36,6 +36,7 @@
 #      CONV_CACHE_MIB=32768  CONV_CACHE_SLOTS=48  CONV_SPILL_MIB=204800  CONV_SPILL_PERSIST=1
 #      CONV_SPILL_DIR=/work/Strata-data/conversation-spill-qwen4/<quant>  EXACT_REPLY_CACHE=1
 #      CONV_CACHE_MIN_FREE_MIB=""  CONV_CACHE_MIN_TOKENS=""
+#    REASONING_CLOSE_RETRY=1 (#1053: 未闭合 </think> 吐 EOS 时自动补 </think> 续写答案)  DEFAULT_TEMP="" (留空沿用 qwen4exp 模型卡默认采样; 可设 0.6 等)
 #    HOST=127.0.0.1  PORT=8082  API_KEY=""  CTR_NAME=strata714
 #    WORK_ROOT=$HOME/mi50-rocm  REPO_CTR=/work/Strata-mi50-q4  BUILD_DIR=$REPO_CTR/build-q4lite-mi50
 # =============================================================================
@@ -279,6 +280,9 @@ if [[ "$ACTIVE_DRAFTER" == "dflash2" ]]; then
 fi
 if [[ "$ACTIVE_DRAFTER" == "off" ]]; then
   USE_MTP=0
+  if [[ "$SPEC_SET" == "0" && "$SPEC" -gt 4 ]]; then
+    SPEC=4
+  fi
 fi
 
 # Parallel & KV streaming handoff optimizations (gfx906 does not auto-enable arch_defaults parallel_stack_table)
@@ -309,6 +313,8 @@ CONV_CACHE_MIN_FREE_MIB="${CONV_CACHE_MIN_FREE_MIB:-}"
 CONV_CACHE_MIN_TOKENS="${CONV_CACHE_MIN_TOKENS:-}"
 EXACT_REPLY_CACHE="${EXACT_REPLY_CACHE:-1}"
 SHORT_READ="${SHORT_READ:-128}"
+REASONING_CLOSE_RETRY="${REASONING_CLOSE_RETRY:-1}"
+DEFAULT_TEMP="${DEFAULT_TEMP:-}"
 
 # CPU Vision encoder (own-tower strata-vision, 0 VRAM, ~916 MiB host RAM)
 VISION="${VISION:-cpu}"
@@ -356,24 +362,43 @@ CFG_CTR="/work/run/qwen4-35b-prod.cfg.json"
 ENG_LOG_HOST="$RUN_HOST/qwen4-35b-prod-engine.log"
 ENG_LOG_CTR="/work/run/qwen4-35b-prod-engine.log"
 SRV_LOG_HOST="$RUN_HOST/qwen4-35b-prod-server.log"
+PID_HOST="$RUN_HOST/qwen4-35b-prod-${PORT}.pid"
+
+case "$HOST" in
+  0.0.0.0|"::"|"[::]") PROBE_HOST="127.0.0.1" ;;
+  *) PROBE_HOST="$HOST" ;;
+esac
+
+SRV_PAT="serve\.server.*qwen4-35b-prod.*--port[[:space:]]+${PORT}([[:space:]]|\$)"
+ENG_PAT="${BUILD_DIR}/strata[[:space:]]+--serve"
 
 stop_srv() {
-  docker exec "$CTR_NAME" pkill -TERM -f "serve\.server.*qwen4-35b-prod" 2>/dev/null || true
+  if [[ -f "$PID_HOST" ]]; then
+    local host_pid
+    host_pid="$(cat "$PID_HOST" 2>/dev/null || true)"
+    if [[ -n "$host_pid" ]] && kill -0 "$host_pid" 2>/dev/null; then
+      kill -TERM "$host_pid" 2>/dev/null || true
+    fi
+  fi
+  docker exec "$CTR_NAME" pkill -TERM -f "$SRV_PAT" 2>/dev/null || true
   for _ in $(seq 1 20); do
-    if ! docker exec "$CTR_NAME" pgrep -f "(serve\.server.*qwen4-35b-prod|build-q4lite-mi50/strata)" >/dev/null 2>&1; then
+    if ! docker exec "$CTR_NAME" pgrep -f "($SRV_PAT|$ENG_PAT)" >/dev/null 2>&1; then
+      rm -f "$PID_HOST"
       return 0
     fi
     sleep 0.5
   done
-  docker exec "$CTR_NAME" pkill -TERM -f "build-q4lite-mi50/strata" 2>/dev/null || true
+  docker exec "$CTR_NAME" pkill -TERM -f "$ENG_PAT" 2>/dev/null || true
   for _ in $(seq 1 10); do
-    if ! docker exec "$CTR_NAME" pgrep -f "(serve\.server.*qwen4-35b-prod|build-q4lite-mi50/strata)" >/dev/null 2>&1; then
+    if ! docker exec "$CTR_NAME" pgrep -f "($SRV_PAT|$ENG_PAT)" >/dev/null 2>&1; then
+      rm -f "$PID_HOST"
       return 0
     fi
     sleep 0.5
   done
-  docker exec "$CTR_NAME" pkill -KILL -f "serve\.server.*qwen4-35b-prod" 2>/dev/null || true
-  docker exec "$CTR_NAME" pkill -KILL -f "build-q4lite-mi50/strata" 2>/dev/null || true
+  docker exec "$CTR_NAME" pkill -KILL -f "$SRV_PAT" 2>/dev/null || true
+  docker exec "$CTR_NAME" pkill -KILL -f "$ENG_PAT" 2>/dev/null || true
+  rm -f "$PID_HOST"
   sleep 1
 }
 
@@ -383,8 +408,8 @@ case "$ACTION" in
     echo "Stopped Qwen4-35B-A3B server."
     exit 0 ;;
   status)
-    docker exec "$CTR_NAME" pgrep -af "(serve\.server.*qwen4|build-q4lite-mi50/strata)" || echo "Not running."
-    curl -fsS "http://127.0.0.1:${PORT}/health" 2>/dev/null && echo "" || true
+    docker exec "$CTR_NAME" pgrep -af "($SRV_PAT|$ENG_PAT)" || echo "Not running."
+    curl -fsS "http://${PROBE_HOST}:${PORT}/health" 2>/dev/null && echo "" || true
     exit 0 ;;
   logs)
     if [[ "$LOG_KIND" == "engine" ]]; then
@@ -566,6 +591,10 @@ cfg = {
 }
 if "$ACTIVE_DRAFTER" == "off":
     cfg["mtp"] = False
+if "$REASONING_CLOSE_RETRY" == "1":
+    cfg["reasoning_close_retry"] = True
+if "$DEFAULT_TEMP" and "$DEFAULT_TEMP" != "none":
+    cfg["sampling"] = {"temperature": float("$DEFAULT_TEMP")}
 if "$ACTIVE_VISION" == "cpu":
     cfg["args"].append("--vision")
     cfg["vision"] = {
@@ -604,8 +633,9 @@ fi
 echo "Starting Qwen4-35B-A3B [preset=$PRESET quant=$QUANT ple=$ACTIVE_PLE P=$PARALLEL ctx=$CTX kv=$KV_TYPE kv_res=$KV_RESIDENT drafter=$DRAFTER_DESC spec=$SPEC vision=$ACTIVE_VISION hc_q8_mode=$HC_Q8_MODE conv_ram=${CONV_CACHE_MIB}MiB/${CONV_CACHE_SLOTS}slots spill=${CONV_SPILL_MIB}MiB(persist=$CONV_SPILL_PERSIST)] on http://${HOST}:${PORT}"
 if [[ "$DAEMON" == "1" ]]; then
   nohup "${SRV_CMD[@]}" > "$SRV_LOG_HOST" 2>&1 < /dev/null &
+  echo $! > "$PID_HOST"
   for _ in $(seq 1 240); do
-    if curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+    if curl -fsS "http://${PROBE_HOST}:${PORT}/health" >/dev/null 2>&1; then
       echo "Ready on http://${HOST}:${PORT} (logs: $SRV_LOG_HOST / $ENG_LOG_HOST)"
       exit 0
     fi

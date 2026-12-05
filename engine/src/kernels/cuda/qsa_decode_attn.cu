@@ -582,6 +582,82 @@ __device__ __forceinline__ void attn_chunk_gfx906_opt_body(
     }
     __syncthreads();
 
+    if constexpr (G == 8) {
+        // q4_lite (G=8): pack 2 cells x 8 heads into 16 lanes of reduce12_gfx906 (bitwise-exact, halves Q LDS reads & shuffles).
+        for (int c0 = warp; c0 < CHUNK; c0 += 2 * WARPS) {
+            const int c1 = c0 + WARPS;
+            const bool ok0 = (c0 < n_here && srow[c0] >= 0);
+            const bool ok1 = (c1 < n_here && srow[c1] >= 0);
+            if (!ok0 && !ok1) {
+                if (lane < G) { sp[lane][c0] = -FLT_MAX; sp[lane][c1] = -FLT_MAX; }
+                continue;
+            }
+            const long long row0 = ok0 ? srow[c0] : -1LL;
+            const long long row1 = ok1 ? srow[c1] : -1LL;
+            const uint2 kraw0 = ok0 ? *reinterpret_cast<const uint2*>(p.k_q + row0 * HD + lane * 8) : make_uint2(0u, 0u);
+            const uint2 kraw1 = ok1 ? *reinterpret_cast<const uint2*>(p.k_q + row1 * HD + lane * 8) : make_uint2(0u, 0u);
+            const float ksc0 = ok0 ? __half2float(__ushort_as_half(p.k_scale[row0 * NG + (lane >> 3)])) : 0.0f;
+            const float ksc1 = ok1 ? __half2float(__ushort_as_half(p.k_scale[row1 * NG + (lane >> 3)])) : 0.0f;
+            float part[16];
+            if constexpr (INT8_Q) {
+#pragma unroll
+                for (int h = 0; h < G; ++h) {
+                    const uint2 qraw = *reinterpret_cast<const uint2*>(&sq8[h][lane * 8]);
+                    int s0 = strata_dot4_i32_i8_zero(qraw.x, kraw0.x);
+                    s0 = strata_dot4_i32_i8_acc(qraw.y, kraw0.y, s0);
+                    int s1 = strata_dot4_i32_i8_zero(qraw.x, kraw1.x);
+                    s1 = strata_dot4_i32_i8_acc(qraw.y, kraw1.y, s1);
+                    part[h]     = (float) s0 * ksc0;
+                    part[h + 8] = (float) s1 * ksc1;
+                }
+            } else {
+                const int8_t* kb0 = reinterpret_cast<const int8_t*>(&kraw0);
+                const int8_t* kb1 = reinterpret_cast<const int8_t*>(&kraw1);
+                const __half2 kh0[4] = {__floats2half2_rn((float) kb0[0], (float) kb0[1]),
+                                        __floats2half2_rn((float) kb0[2], (float) kb0[3]),
+                                        __floats2half2_rn((float) kb0[4], (float) kb0[5]),
+                                        __floats2half2_rn((float) kb0[6], (float) kb0[7])};
+                const __half2 kh1[4] = {__floats2half2_rn((float) kb1[0], (float) kb1[1]),
+                                        __floats2half2_rn((float) kb1[2], (float) kb1[3]),
+                                        __floats2half2_rn((float) kb1[4], (float) kb1[5]),
+                                        __floats2half2_rn((float) kb1[6], (float) kb1[7])};
+                const uint32_t k00 = *reinterpret_cast<const uint32_t*>(&kh0[0]);
+                const uint32_t k01 = *reinterpret_cast<const uint32_t*>(&kh0[1]);
+                const uint32_t k02 = *reinterpret_cast<const uint32_t*>(&kh0[2]);
+                const uint32_t k03 = *reinterpret_cast<const uint32_t*>(&kh0[3]);
+                const uint32_t k10 = *reinterpret_cast<const uint32_t*>(&kh1[0]);
+                const uint32_t k11 = *reinterpret_cast<const uint32_t*>(&kh1[1]);
+                const uint32_t k12 = *reinterpret_cast<const uint32_t*>(&kh1[2]);
+                const uint32_t k13 = *reinterpret_cast<const uint32_t*>(&kh1[3]);
+#pragma unroll
+                for (int h = 0; h < G; ++h) {
+                    const uint4 qraw = *reinterpret_cast<const uint4*>(&sqh[h][lane * 8]);
+                    float s0 = strata_dot2_f32_f16(qraw.x, k00, 0.0f);
+                    s0 = strata_dot2_f32_f16(qraw.y, k01, s0);
+                    s0 = strata_dot2_f32_f16(qraw.z, k02, s0);
+                    s0 = strata_dot2_f32_f16(qraw.w, k03, s0);
+                    float s1 = strata_dot2_f32_f16(qraw.x, k10, 0.0f);
+                    s1 = strata_dot2_f32_f16(qraw.y, k11, s1);
+                    s1 = strata_dot2_f32_f16(qraw.z, k12, s1);
+                    s1 = strata_dot2_f32_f16(qraw.w, k13, s1);
+                    part[h]     = s0 * ksc0;
+                    part[h + 8] = s1 * ksc1;
+                }
+            }
+            const float score = reduce12_gfx906(part, lane);
+            const int slot_id = reduce12_head_of_lane(lane);
+            if ((lane & 1) == 0) {
+                if (slot_id < 8) {
+                    const float sc = INT8_Q ? (sq_sc[slot_id] * scale) : scale;
+                    sp[slot_id][c0] = ok0 ? (score * sc) : -FLT_MAX;
+                } else {
+                    const int h1 = slot_id - 8;
+                    const float sc = INT8_Q ? (sq_sc[h1] * scale) : scale;
+                    sp[h1][c1] = ok1 ? (score * sc) : -FLT_MAX;
+                }
+            }
+        }
+    } else
     for (int c = warp; c < CHUNK; c += WARPS) {
         if (c >= n_here || srow[c] < 0) {
             if (lane < G) sp[lane][c] = -FLT_MAX;
@@ -834,37 +910,84 @@ __device__ __forceinline__ void attn_chunk_f16_gfx906_body(
         return r >= 0 ? __ldg(reinterpret_cast<const uint4*>(p.k_pool + r * HD + lane * 8))
                       : make_uint4(0u, 0u, 0u, 0u);
     };
-    uint4 nk = load_k4(warp);
     const int qflip = lane & 4;
-    for (int ic = 0; ic < CHUNK / WARPS; ++ic) {
-        const int c = warp + ic * WARPS;
-        const uint4 raw = nk;
-        if (ic + 1 < CHUNK / WARPS) nk = load_k4(c + WARPS);
-        if (c >= n_here || srow[c] < 0) {
-            if (lane < G) spt[c][lane] = -FLT_MAX;
-            continue;
-        }
-        const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
-        float k8[8];
+    if constexpr (G == 8) {
+        // q4_lite (G=8): pack 2 cells x 8 heads into 16 lanes of reduce12_gfx906 (bitwise-exact, halves Q LDS reads & shuffles).
+        uint4 nk0 = load_k4(warp);
+        uint4 nk1 = load_k4(warp + WARPS);
+        for (int ic = 0; ic < CHUNK / WARPS; ic += 2) {
+            const int c0 = warp + ic * WARPS;
+            const int c1 = c0 + WARPS;
+            const uint4 raw0 = nk0, raw1 = nk1;
+            if (ic + 2 < CHUNK / WARPS) {
+                nk0 = load_k4(c0 + 2 * WARPS);
+                nk1 = load_k4(c1 + 2 * WARPS);
+            }
+            const bool ok0 = (c0 < n_here && srow[c0] >= 0);
+            const bool ok1 = (c1 < n_here && srow[c1] >= 0);
+            if (!ok0 && !ok1) {
+                if (lane < G) { spt[c0][lane] = -FLT_MAX; spt[c1][lane] = -FLT_MAX; }
+                continue;
+            }
+            const __half2* h2_0 = reinterpret_cast<const __half2*>(&raw0);
+            const __half2* h2_1 = reinterpret_cast<const __half2*>(&raw1);
+            float k8_0[8], k8_1[8];
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float2 f = __half22float2(h2[j]);
-            k8[2 * j] = f.x;
-            k8[2 * j + 1] = f.y;
-        }
-        float part[16];
+            for (int j = 0; j < 4; ++j) {
+                const float2 f0 = __half22float2(h2_0[j]);
+                k8_0[2 * j] = f0.x; k8_0[2 * j + 1] = f0.y;
+                const float2 f1 = __half22float2(h2_1[j]);
+                k8_1[2 * j] = f1.x; k8_1[2 * j + 1] = f1.y;
+            }
+            float part[16];
 #pragma unroll
-        for (int h = 0; h < G; ++h) {
-            const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + qflip]);
-            const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + (qflip ^ 4)]);
-            part[h] = k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
-                      k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
+            for (int h = 0; h < G; ++h) {
+                const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + qflip]);
+                const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + (qflip ^ 4)]);
+                part[h]     = k8_0[0] * qa.x + k8_0[1] * qa.y + k8_0[2] * qa.z + k8_0[3] * qa.w +
+                              k8_0[4] * qb.x + k8_0[5] * qb.y + k8_0[6] * qb.z + k8_0[7] * qb.w;
+                part[h + 8] = k8_1[0] * qa.x + k8_1[1] * qa.y + k8_1[2] * qa.z + k8_1[3] * qa.w +
+                              k8_1[4] * qb.x + k8_1[5] * qb.y + k8_1[6] * qb.z + k8_1[7] * qb.w;
+            }
+            const float score = reduce12_gfx906(part, lane);
+            const int slot_id = reduce12_head_of_lane(lane);
+            if ((lane & 1) == 0) {
+                if (slot_id < 8) spt[c0][slot_id]     = ok0 ? (score * scale) : -FLT_MAX;
+                else             spt[c1][slot_id - 8] = ok1 ? (score * scale) : -FLT_MAX;
+            }
         }
+    } else {
+        uint4 nk = load_k4(warp);
+        for (int ic = 0; ic < CHUNK / WARPS; ++ic) {
+            const int c = warp + ic * WARPS;
+            const uint4 raw = nk;
+            if (ic + 1 < CHUNK / WARPS) nk = load_k4(c + WARPS);
+            if (c >= n_here || srow[c] < 0) {
+                if (lane < G) spt[c][lane] = -FLT_MAX;
+                continue;
+            }
+            const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
+            float k8[8];
 #pragma unroll
-        for (int h = G; h < 16; ++h) part[h] = 0.0f;
-        const float score = reduce12_gfx906(part, lane);
-        const int head = reduce12_head_of_lane(lane);
-        if ((lane & 1) == 0 && head < G) spt[c][head] = score * scale;
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __half22float2(h2[j]);
+                k8[2 * j] = f.x;
+                k8[2 * j + 1] = f.y;
+            }
+            float part[16];
+#pragma unroll
+            for (int h = 0; h < G; ++h) {
+                const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + qflip]);
+                const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + (qflip ^ 4)]);
+                part[h] = k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
+                          k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
+            }
+#pragma unroll
+            for (int h = G; h < 16; ++h) part[h] = 0.0f;
+            const float score = reduce12_gfx906(part, lane);
+            const int head = reduce12_head_of_lane(lane);
+            if ((lane & 1) == 0 && head < G) spt[c][head] = score * scale;
+        }
     }
     __syncthreads();
 
