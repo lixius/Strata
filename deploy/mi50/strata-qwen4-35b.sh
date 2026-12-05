@@ -36,7 +36,7 @@
 #    EXPERT_RAM_MODE=resident|mmap|arena (默认 resident: --resident-experts 仅锁 prefill 借槽区 ~9.8 GiB, 长提示词满速且比全量 arena 省 ~12.6 GiB; mmap 不锁专家最省内存; arena 全量锁 22.5 GiB)
 #    NR_HUGEPAGES=auto|keep|<N> (默认 auto: 35B 全显存专家无需静态大页, 自动归零为 0 以释放宿主机内存; 设 keep 跳过调整)
 #    RAM+SSD 两级会话缓存 (默认全档开启, 与 Qwen3.8 独立目录互不覆盖):
-#      CONV_CACHE_MIB=32768  CONV_CACHE_SLOTS=48  CONV_SPILL_MIB=204800  CONV_SPILL_PERSIST=1
+#      CONV_CACHE_MIB=49152  CONV_CACHE_SLOTS=64  CONV_SPILL_MIB=204800  CONV_SPILL_PERSIST=1
 #      CONV_SPILL_DIR=/work/Strata-data/conversation-spill-qwen4/<quant>  EXACT_REPLY_CACHE=1
 #      CONV_CACHE_MIN_FREE_MIB=""  CONV_CACHE_MIN_TOKENS=""
 #    REASONING_CLOSE_RETRY=1 (#1053: 未闭合 </think> 吐 EOS 时自动补 </think> 续写答案)  DEFAULT_TEMP="" (留空沿用 qwen4exp 模型卡默认采样; 可设 0.6 等)
@@ -340,8 +340,8 @@ BATCH_DF2_MAXX="${BATCH_DF2_MAXX:-}"
 BATCH_DF2_WIN_CAP="${BATCH_DF2_WIN_CAP:-}"
 
 # RAM + NVMe SSD two-tier conversation cache (isolated per quant from Qwen3.8 spill root)
-CONV_CACHE_MIB="${CONV_CACHE_MIB:-32768}"
-CONV_CACHE_SLOTS="${CONV_CACHE_SLOTS:-48}"
+CONV_CACHE_MIB="${CONV_CACHE_MIB:-49152}"
+CONV_CACHE_SLOTS="${CONV_CACHE_SLOTS:-64}"
 CONV_SPILL_MIB="${CONV_SPILL_MIB:-204800}"
 CONV_SPILL_DIR="${CONV_SPILL_DIR:-/work/Strata-data/conversation-spill-qwen4/${QUANT}}"
 CONV_SPILL_PERSIST="${CONV_SPILL_PERSIST:-1}"
