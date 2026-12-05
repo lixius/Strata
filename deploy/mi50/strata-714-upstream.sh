@@ -363,17 +363,19 @@ ensure_container() {
 }
 
 stop_srv() {
-  docker exec "$CTR_NAME" pkill -TERM -f 'serve.server' >/dev/null 2>&1 || true
-  docker exec "$CTR_NAME" pkill -TERM -f 'build-714/strata' >/dev/null 2>&1 || true
+  local pat='[s]erve\.server|build-(714|q4lite-mi50)/strata[[:space:]]+--serve|build-vision/bin/[s]trata-vision'
+  docker exec "$CTR_NAME" pkill -TERM -f '[s]erve\.server' >/dev/null 2>&1 || true
+  docker exec "$CTR_NAME" pkill -TERM -f 'build-(714|q4lite-mi50)/strata[[:space:]]+--serve' >/dev/null 2>&1 || true
   for _ in $(seq 1 20); do
-    if ! docker exec "$CTR_NAME" pgrep -f 'serve.server|build-714/strata' >/dev/null 2>&1; then
+    if ! docker exec "$CTR_NAME" pgrep -f "$pat" >/dev/null 2>&1; then
       break
     fi
     sleep 0.5
   done
-  if docker exec "$CTR_NAME" pgrep -f 'serve.server|build-714/strata' >/dev/null 2>&1; then
-    docker exec "$CTR_NAME" pkill -KILL -f 'serve.server' >/dev/null 2>&1 || true
-    docker exec "$CTR_NAME" pkill -KILL -f 'build-714/strata' >/dev/null 2>&1 || true
+  if docker exec "$CTR_NAME" pgrep -f "$pat" >/dev/null 2>&1; then
+    docker exec "$CTR_NAME" pkill -KILL -f '[s]erve\.server' >/dev/null 2>&1 || true
+    docker exec "$CTR_NAME" pkill -KILL -f 'build-(714|q4lite-mi50)/strata[[:space:]]+--serve' >/dev/null 2>&1 || true
+    docker exec "$CTR_NAME" pkill -KILL -f 'build-vision/bin/[s]trata-vision' >/dev/null 2>&1 || true
     sleep 1
   fi
   echo "Stopped Strata server (if running)."

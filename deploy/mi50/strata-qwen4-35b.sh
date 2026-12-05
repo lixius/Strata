@@ -32,6 +32,7 @@
 #    SPEC=8 (DFlash2 默认 8, MTP 默认 3)  SPEC_COST=0|1  HC_Q8_MODE=4|1|2
 #    VISION=cpu|off (默认 cpu: 0 显存占用, 需存在 mmproj-Qwen4-35B-A3B-BF16.gguf 与 strata-vision)  VISION_THREADS=18  VISION_MAX_TOKENS=1024
 #    PLE_Q8=auto|1|0 (默认 auto: 存在 Qwen4-35B-A3B-GGUF/engram/Qwen4-35B-A3B-PLE-Q8_0.gguf 时自动启用 8-bit Q8_0 Engram 表, 0 额外显存)
+#    POOL_WORKERS=2  AUX_CPUS=3-19,23-39 (35B 专家全在显存, 留核 0 给 host、1-2 给兜底池, 其余 17 核全放给 staging/ROCm/PLE/checkpoint)
 #    EXPERT_RAM_MODE=resident|mmap|arena (默认 resident: --resident-experts 仅锁 prefill 借槽区 ~9.8 GiB, 长提示词满速且比全量 arena 省 ~12.6 GiB; mmap 不锁专家最省内存; arena 全量锁 22.5 GiB)
 #    NR_HUGEPAGES=auto|keep|<N> (默认 auto: 35B 全显存专家无需静态大页, 自动归零为 0 以释放宿主机内存; 设 keep 跳过调整)
 #    RAM+SSD 两级会话缓存 (默认全档开启, 与 Qwen3.8 独立目录互不覆盖):
@@ -59,7 +60,6 @@ ACTION="start"
 LOG_KIND="server"
 
 # Pre-parse flags
-ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     start|stop|status|build) ACTION="$1"; shift ;;
@@ -77,11 +77,29 @@ while [[ $# -gt 0 ]]; do
     --no-mmap-experts) EXPERT_RAM_MODE="arena"; shift ;;
     -d|--daemon) DAEMON=1; shift ;;
     -h|--help)
-      sed -n '2,35p' "$0"
+      awk 'NR>1{print} NR>5 && /^# ===/{exit}' "$0"
       exit 0 ;;
-    *) ARGS+=("$1"); shift ;;
+    *)
+      echo "Unknown arg: $1 (use -h/--help for usage)" >&2
+      exit 2 ;;
   esac
 done
+
+ensure_container() {
+  if docker ps --format '{{.Names}}' | grep -qx "$CTR_NAME"; then
+    return 0
+  fi
+  if docker ps -a --format '{{.Names}}' | grep -qx "$CTR_NAME"; then
+    docker start "$CTR_NAME" >/dev/null
+    echo "Started existing container $CTR_NAME"
+    return 0
+  fi
+  echo "Error: Docker container '$CTR_NAME' does not exist. Run strata-714-upstream.sh once or create $CTR_NAME first." >&2
+  exit 1
+}
+if [[ "$ACTION" == "start" || "$ACTION" == "build" ]]; then
+  ensure_container
+fi
 
 # Preset defaults (overridable via environment)
 QUANT_SET=0; [[ -n "${QUANT:-}" ]] && QUANT_SET=1
@@ -185,7 +203,6 @@ case "$PRESET" in
     [[ "$SPEC_SET" == "0" ]] && SPEC=8
     [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
     DF2_DEFAULT_SPEC=8
-    CONV_CACHE_MIB="${CONV_CACHE_MIB:-24576}"
     ;;
   q4-p4)
     [[ "$QUANT_SET" == "0" ]] && QUANT="q4_k_xl"
@@ -225,11 +242,17 @@ case "$PRESET" in
 esac
 
 HC_Q8_MODE="${HC_Q8_MODE:-4}"
-POOL_WORKERS="${POOL_WORKERS:-18}"
-AUX_CPUS="${AUX_CPUS:-19,39}"
+POOL_WORKERS="${POOL_WORKERS:-2}"
+AUX_CPUS="${AUX_CPUS:-3-19,23-39}"
 VRAM_RESERVE_MIB="${VRAM_RESERVE_MIB:-656}"
 EXPERT_PROFILE="${EXPERT_PROFILE:-/work/run/qwen4-all-experts.bin}"
 EXPERT_RAM_MODE="${EXPERT_RAM_MODE:-resident}"
+case "$EXPERT_RAM_MODE" in
+  resident|mmap|arena) ;;
+  *)
+    echo "Unknown EXPERT_RAM_MODE: '$EXPERT_RAM_MODE' (valid: resident, mmap, arena)" >&2
+    exit 1 ;;
+esac
 NR_HUGEPAGES="${NR_HUGEPAGES:-auto}"
 
 # Speculative drafting: auto prefers RadixArk DFlash2 (q4_0-selq4) when present, falling back to embedded blk.40 MTP (695 MiB)
@@ -384,8 +407,19 @@ esac
 
 SRV_PAT="serve\.server.*qwen4-35b-prod.*--port[[:space:]]+${PORT}([[:space:]]|\$)"
 ENG_PAT="${BUILD_DIR}/strata[[:space:]]+--serve"
+VIS_SELF_PAT="build-vision/bin/[s]trata-vision.*Qwen4"
+ALL_SRV_PAT="[s]erve\.server"
+ALL_ENG_PAT="build-(714|q4lite-mi50)/strata[[:space:]]+--serve"
+ALL_VIS_PAT="build-vision/bin/[s]trata-vision"
 
 stop_srv() {
+  local mode="${1:-self}"
+  local srv_p="$SRV_PAT" eng_p="$ENG_PAT" vis_p="$VIS_SELF_PAT"
+  if [[ "$mode" == "all" ]]; then
+    srv_p="$ALL_SRV_PAT"
+    eng_p="$ALL_ENG_PAT"
+    vis_p="$ALL_VIS_PAT"
+  fi
   if [[ -f "$PID_HOST" ]]; then
     local host_pid
     host_pid="$(cat "$PID_HOST" 2>/dev/null || true)"
@@ -393,24 +427,26 @@ stop_srv() {
       kill -TERM "$host_pid" 2>/dev/null || true
     fi
   fi
-  docker exec "$CTR_NAME" pkill -TERM -f "$SRV_PAT" 2>/dev/null || true
+  docker exec "$CTR_NAME" pkill -TERM -f "$srv_p" 2>/dev/null || true
   for _ in $(seq 1 20); do
-    if ! docker exec "$CTR_NAME" pgrep -f "($SRV_PAT|$ENG_PAT)" >/dev/null 2>&1; then
+    if ! docker exec "$CTR_NAME" pgrep -f "($srv_p|$eng_p|$vis_p)" >/dev/null 2>&1; then
       rm -f "$PID_HOST"
       return 0
     fi
     sleep 0.5
   done
-  docker exec "$CTR_NAME" pkill -TERM -f "$ENG_PAT" 2>/dev/null || true
+  docker exec "$CTR_NAME" pkill -TERM -f "$eng_p" 2>/dev/null || true
+  docker exec "$CTR_NAME" pkill -TERM -f "$vis_p" 2>/dev/null || true
   for _ in $(seq 1 10); do
-    if ! docker exec "$CTR_NAME" pgrep -f "($SRV_PAT|$ENG_PAT)" >/dev/null 2>&1; then
+    if ! docker exec "$CTR_NAME" pgrep -f "($srv_p|$eng_p|$vis_p)" >/dev/null 2>&1; then
       rm -f "$PID_HOST"
       return 0
     fi
     sleep 0.5
   done
-  docker exec "$CTR_NAME" pkill -KILL -f "$SRV_PAT" 2>/dev/null || true
-  docker exec "$CTR_NAME" pkill -KILL -f "$ENG_PAT" 2>/dev/null || true
+  docker exec "$CTR_NAME" pkill -KILL -f "$srv_p" 2>/dev/null || true
+  docker exec "$CTR_NAME" pkill -KILL -f "$eng_p" 2>/dev/null || true
+  docker exec "$CTR_NAME" pkill -KILL -f "$vis_p" 2>/dev/null || true
   rm -f "$PID_HOST"
   sleep 1
 }
@@ -668,8 +704,8 @@ with open("$CFG_HOST", "w") as f:
     json.dump(cfg, f, indent=2)
 PY
 
-# Stop any prior qwen4 prod instance cleanly, then size 2 MiB hugepages to match this quant
-stop_srv
+# Stop any prior Strata server (Qwen4 or Qwen3.8) cleanly so single-GPU VRAM & hugepages are fully freed first
+stop_srv all
 apply_hugepages
 
 SRV_CMD=(
