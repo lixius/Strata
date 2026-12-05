@@ -7,9 +7,10 @@
 // every backend call it.
 #pragma once
 
-#include <cmath>
-#include <cstdlib>
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
 
 namespace strata::spec {
 
@@ -19,6 +20,7 @@ struct WindowRuleIn {
     bool df2_active = false;     ///< DFlash2 drew this round's candidates (CLI: use_df2; serve: this request's drafter)
     bool spec_cost = false;      ///< STRATA_SPEC_COST=1: the cost-aware MTP window
     bool first_window = false;   ///< the prompt's last token alone: the caller sets its own width afterwards
+    bool force_min_t2 = false;   ///< DFlash2 bypass probe: test at least 1 draft (T >= 2) regardless of draft_conf (lossless: independent of draw)
     int chain_rows = 1;          ///< the window the cost rule kept in the MTP chain just drafted (MTP only)
     int cap = 1;                 ///< S_mtp: the widest window of this source
     int start = 1;               ///< the width before any rule (CLI: cap; serve: cap with the MTP, 1 without)
@@ -77,10 +79,185 @@ inline int choose_window(const WindowRuleIn& in) {
             const char* e = std::getenv("STRATA_DF2_MIN_T");
             return e != nullptr && e[0] != '\0' ? std::atoi(e) : 1;
         }();
-        if (df2_min_t > T) T = std::min(df2_min_t, in.cap);
+        const int eff_min_t = in.force_min_t2 ? std::max(df2_min_t, 2) : df2_min_t;
+        if (eff_min_t > T) T = std::min(eff_min_t, in.cap);
     }
     return T;
 }
+
+/// STRATA_DF2_BYPASS=1: Lossless EWMA auto-bypass for DFlash2 speculative decoding.
+/// When recent tokens/round drops below the card's break-even threshold (empirically ~1.22 on MI50
+/// UD-Q5_K_XL where T=1 verify is ~10.5 ms and T=2 DFlash2 round is ~12.85 ms), skip DFlash2 drafting
+/// and verify T=1 (pure target sampling, 100% lossless) while keeping the DFlash2 ring continuous
+/// via deferred taps + catch-up. Periodically probes (every `probe_every`, backing off up to
+/// `probe_max` on consecutive failed probes) to instantly resume drafting when low-entropy
+/// code/reasoning returns.
+struct Df2BypassConfig {
+    bool enabled = false;
+    double min_tpr = 1.22;      ///< EWMA tokens/round enter threshold (MI50 Q5 break-even ~1.22)
+    int consec = 4;             ///< consecutive low-EWMA speculative rounds before bypass
+    int probe_every = 16;       ///< bypassed T=1 rounds before first probe
+    int probe_max = 48;         ///< backoff cap on bypassed T=1 rounds between probes
+    double alpha = 0.25;        ///< EWMA smoothing factor (0 < alpha <= 1)
+    int warmup_rounds = 3;      ///< minimum speculative rounds before entering bypass
+    bool log = false;           ///< STRATA_DF2_BYPASS_LOG=1: print per-request bypass stats
+};
+
+inline Df2BypassConfig df2_bypass_config_from_env() {
+    Df2BypassConfig c;
+    const char* en = std::getenv("STRATA_DF2_BYPASS");
+    c.enabled = en != nullptr && en[0] != '\0' && en[0] != '0';
+    if (const char* e = std::getenv("STRATA_DF2_BYPASS_MIN_TPR"); e != nullptr && e[0] != '\0') {
+        const double v = std::atof(e);
+        if (v >= 1.0 && v <= 8.0) c.min_tpr = v;
+    }
+    if (const char* e = std::getenv("STRATA_DF2_BYPASS_CONSEC"); e != nullptr && e[0] != '\0') {
+        const int v = std::atoi(e);
+        if (v >= 1 && v <= 64) c.consec = v;
+    }
+    if (const char* e = std::getenv("STRATA_DF2_BYPASS_PROBE"); e != nullptr && e[0] != '\0') {
+        const int v = std::atoi(e);
+        if (v >= 1 && v <= 256) {
+            c.probe_every = v;
+            c.probe_max = std::min(256, v * 3);
+        }
+    }
+    if (const char* e = std::getenv("STRATA_DF2_BYPASS_PROBE_MAX"); e != nullptr && e[0] != '\0') {
+        const int v = std::atoi(e);
+        if (v >= c.probe_every && v <= 256) c.probe_max = v;
+    }
+    if (const char* e = std::getenv("STRATA_DF2_BYPASS_ALPHA"); e != nullptr && e[0] != '\0') {
+        const double v = std::atof(e);
+        if (v > 0.0 && v <= 1.0) c.alpha = v;
+    }
+    if (const char* e = std::getenv("STRATA_DF2_BYPASS_WARMUP"); e != nullptr && e[0] != '\0') {
+        const int v = std::atoi(e);
+        if (v >= 0 && v <= 64) c.warmup_rounds = v;
+    }
+    const char* lg = std::getenv("STRATA_DF2_BYPASS_LOG");
+    c.log = lg != nullptr && lg[0] != '\0' && lg[0] != '0';
+    return c;
+}
+
+struct Df2BypassState {
+    Df2BypassConfig cfg;
+    double ewma_tpr = 2.5;
+    int spec_rounds = 0;
+    int consec_low = 0;
+    bool bypassed = false;
+    int bypass_since_probe = 0;
+    int consec_probe_fails = 0;
+    int cur_probe_every = 12;
+    bool cur_bypassed = false;   ///< current verify round has no DFlash2 draft (run T=1)
+    bool cur_probe = false;      ///< current verify round is a single-round probe out of bypass
+    int64_t total_bypassed = 0;
+    int64_t total_probes = 0;
+    int64_t total_probe_hits = 0;
+    int64_t total_entries = 0;
+
+    void reset(const Df2BypassConfig& c) {
+        cfg = c;
+        ewma_tpr = 2.5;
+        spec_rounds = 0;
+        consec_low = 0;
+        bypassed = false;
+        bypass_since_probe = 0;
+        consec_probe_fails = 0;
+        cur_probe_every = std::max(1, c.probe_every);
+        cur_bypassed = false;
+        cur_probe = false;
+        total_bypassed = total_probes = total_probe_hits = total_entries = 0;
+    }
+
+    bool enabled() const { return cfg.enabled; }
+    bool skip_verify_drafts() const { return cfg.enabled && cur_bypassed; }
+    bool is_probe() const { return cfg.enabled && cur_probe; }
+
+    /// Multi-slot batch mode (nact >= 2) uses fixed batch graphs: leave bypass cleanly.
+    void on_multi_slot() {
+        bypassed = false;
+        cur_bypassed = false;
+        cur_probe = false;
+        consec_low = 0;
+        bypass_since_probe = 0;
+        consec_probe_fails = 0;
+        cur_probe_every = std::max(1, cfg.probe_every);
+        ewma_tpr = 2.5;
+        spec_rounds = 0;
+    }
+
+    /// Observe the committed round and decide whether the NEXT round skips DFlash2 drafting.
+    /// Decision depends strictly on past committed outcomes (never on the upcoming draw) -> 100% lossless.
+    bool on_round_committed(bool is_df2_spec, int accepted) {
+        if (!cfg.enabled) {
+            cur_bypassed = false;
+            cur_probe = false;
+            return false;
+        }
+        const bool was_bypassed = cur_bypassed;
+        const bool was_probe = cur_probe;
+        cur_bypassed = false;
+        cur_probe = false;
+
+        if (was_bypassed) {
+            ++total_bypassed;
+            ++bypass_since_probe;
+            if (bypass_since_probe >= cur_probe_every) {
+                bypass_since_probe = 0;
+                cur_probe = true;
+                return false;   // run a single DFlash2 probe draft
+            }
+            cur_bypassed = true;
+            return true;        // stay bypassed (defer taps, T=1 next round)
+        }
+
+        if (was_probe) {
+            ++total_probes;
+            if (is_df2_spec && accepted >= 1) {
+                ++total_probe_hits;
+                bypassed = false;
+                consec_low = 0;
+                bypass_since_probe = 0;
+                consec_probe_fails = 0;
+                cur_probe_every = std::max(1, cfg.probe_every);
+                // Strong hit (accepted >= 2): clear signal of low-entropy code/thinking.
+                // Weak hit (accepted == 1): resume cautiously so a lucky prose hit re-enters bypass quickly.
+                ewma_tpr = accepted >= 2 ? std::max(cfg.min_tpr + 0.40, (double) (accepted + 1))
+                                         : (cfg.min_tpr + 0.08);
+                return false;
+            }
+            bypassed = true;
+            bypass_since_probe = 0;
+            ++consec_probe_fails;
+            if (consec_probe_fails >= 2)
+                cur_probe_every = std::min(std::max(cfg.probe_max, cfg.probe_every), std::max(1, cur_probe_every) * 2);
+            cur_bypassed = true;
+            return true;
+        }
+
+        if (!is_df2_spec) return false;
+
+        const double tpr = (double) (std::max(0, accepted) + 1);
+        ++spec_rounds;
+        ewma_tpr = (spec_rounds == 1) ? tpr : (cfg.alpha * tpr + (1.0 - cfg.alpha) * ewma_tpr);
+        if (spec_rounds >= cfg.warmup_rounds && ewma_tpr < cfg.min_tpr) {
+            ++consec_low;
+            if (consec_low >= cfg.consec) {
+                bypassed = true;
+                bypass_since_probe = 0;
+                consec_low = 0;
+                consec_probe_fails = 0;
+                cur_probe_every = std::max(1, cfg.probe_every);
+                ++total_entries;
+                cur_bypassed = true;
+                return true;
+            }
+        } else {
+            consec_low = 0;
+        }
+        return false;
+    }
+};
 
 // (An opt-in calibrated DFlash2 window gate, STRATA_DF2_GATE / STRATA_DF2_ROW_MS, was removed in 0.2.13: it measured 2.7-4.9% slower.)
 

@@ -340,6 +340,10 @@ public:
         if (!ok) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
+            std::filesystem::remove(df2ring_path(f), ec);
+        } else if (!image.df2_ring.empty()) {
+            // Optional DFlash2 ring tail sidecar (best-effort; never alters .session size or format).
+            (void) df2ring_write(f, image.df2_ring);
         }
         Entry e;
         if (ok) {
@@ -352,6 +356,7 @@ public:
         if (ok && ns_.persistent() && !meta_write(f, e, id)) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
+            std::filesystem::remove(df2ring_path(f), ec);
             budget_.drop(written);
             error = "the entry's index file could not be written";
             return false;
@@ -409,9 +414,11 @@ public:
         SavedConversation image;
         size_t read = 0;
         const bool ok = session_file_read(f.string(), id, image, read, error, limits);
+        if (ok) df2ring_read(f, image.df2_ring);
         if (!keep) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
+            std::filesystem::remove(df2ring_path(f), ec);
         } else if (!ok) {
             drop_serial(serial);   // (a file that does not read back is not tried again)
         }
@@ -474,6 +481,37 @@ private:
     }
     bool persistent_now() const { std::lock_guard<std::mutex> lk(mu_); return ns_.persistent(); }
     static std::filesystem::path meta_path(std::filesystem::path f) { return f.replace_extension(".meta"); }
+    static std::filesystem::path df2ring_path(std::filesystem::path f) { return f.replace_extension(".df2ring"); }
+    static bool df2ring_write(const std::filesystem::path& f, const std::vector<uint8_t>& blob) {
+        if (blob.empty()) return true;
+        const std::filesystem::path p = df2ring_path(f);
+        std::filesystem::path t = p;
+        t += ".tmp";
+        {
+            std::FILE* fp = std::fopen(t.string().c_str(), "wb");
+            if (!fp) return false;
+            const bool ok = std::fwrite(blob.data(), 1, blob.size(), fp) == blob.size();
+            if (std::fclose(fp) != 0 || !ok) { std::error_code ec; std::filesystem::remove(t, ec); return false; }
+        }
+        std::error_code ec;
+        std::filesystem::rename(t, p, ec);
+        if (ec) { std::filesystem::remove(t, ec); return false; }
+        return true;
+    }
+    static void df2ring_read(const std::filesystem::path& f, std::vector<uint8_t>& out) {
+        out.clear();
+        const std::filesystem::path p = df2ring_path(f);
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(p, ec) || ec) return;
+        const uint64_t sz = std::filesystem::file_size(p, ec);
+        if (ec || sz == 0 || sz > (uint64_t(32) << 20)) return;   // bounded: <= 32 MiB
+        std::FILE* fp = std::fopen(p.string().c_str(), "rb");
+        if (!fp) return;
+        std::vector<uint8_t> buf((size_t) sz);
+        const size_t n = std::fread(buf.data(), 1, buf.size(), fp);
+        std::fclose(fp);
+        if (n == buf.size()) out = std::move(buf);
+    }
     size_t lru_locked() const {
         size_t b = 0;
         for (size_t i = 1; i < entries_.size(); ++i)
@@ -593,8 +631,8 @@ private:
         for (const auto& p : all) {   // whatever is not an adopted entry's file (a .session without index, a leftover temporary)
             if (p.filename() == ".lock") continue;
             uint64_t serial = 0;
-            const bool listed = (p.extension() == ".meta" || p.extension() == ".session") && serial_of(p, serial) &&
-                                std::find(seen.begin(), seen.end(), serial) != seen.end();
+            const bool listed = (p.extension() == ".meta" || p.extension() == ".session" || p.extension() == ".df2ring") &&
+                                serial_of(p, serial) && std::find(seen.begin(), seen.end(), serial) != seen.end();
             if (!listed) { std::error_code e2; fs::remove_all(p, e2); }
         }
         std::sort(found.begin(), found.end(), [](const Found& a, const Found& b) { return a.t != b.t ? a.t < b.t : a.e.serial < b.e.serial; });
@@ -610,6 +648,7 @@ private:
     void drop_locked(size_t i) {
         std::error_code ec;
         std::filesystem::remove(meta_path(entries_.at(i).file), ec);
+        std::filesystem::remove(df2ring_path(entries_.at(i).file), ec);
         std::filesystem::remove(entries_.at(i).file, ec);
         budget_.drop(entries_[i].bytes);
         entries_.erase(entries_.begin() + (std::ptrdiff_t) i);

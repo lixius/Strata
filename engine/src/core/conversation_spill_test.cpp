@@ -412,6 +412,51 @@ int main() {
         }
         sp.close();
     }
+    {   // DFlash2 ring tail sidecar (.df2ring): round-trip across ephemeral and persistent restart, cleaned on drop/orphan
+        const fs::path proot = root / "df2ring-persist";
+        const SessionFileIdentity id{77, 88};
+        std::vector<uint8_t> ring_blob(8192);
+        for (size_t i = 0; i < ring_blob.size(); ++i) ring_blob[i] = (uint8_t) ((i * 131 + 17) & 0xFF);
+        SavedConversation with_ring;
+        with_ring.live.ids = {10, 20, 30, 40};
+        with_ring.live.gdn.assign(1 << 17, 42);
+        with_ring.cvec = true;
+        with_ring.df2_ring = ring_blob;
+        SavedConversation no_ring;
+        no_ring.live.ids = {50, 60, 70};
+        no_ring.live.gdn.assign(1 << 17, 99);
+        no_ring.cvec = true;
+
+        std::string e;
+        uint64_t s1 = 0, s2 = 0;
+        fs::path s1_file, orphan_ring;
+        {
+            ConversationSpill sp;
+            size_t adopted = 99;
+            check(sp.open(proot, uint64_t(64) << 20, e, nullptr, &id, &adopted) && sp.persistent() && adopted == 0, "persistent tier opens for df2ring test");
+            check(sp.put(with_ring, id, e, &s1) && sp.put(no_ring, id, e, &s2), "both entries spilled");
+            s1_file = sp.find(s1)->file;
+            const fs::path s1_ring = fs::path(s1_file).replace_extension(".df2ring");
+            const fs::path s2_ring = fs::path(sp.find(s2)->file).replace_extension(".df2ring");
+            check(fs::exists(s1_ring) && !fs::exists(s2_ring), "sidecar created only when df2_ring is non-empty");
+            check(sp.find(s1)->bytes == fs::file_size(s1_file), "entry.bytes stays equal to .session file size for .meta compatibility");
+            orphan_ring = sp.dir() / "conv-99999.df2ring";
+            touch(orphan_ring);
+            sp.close();
+        }
+        {   // Simulated restart: adopts both entries, keeps s1's .df2ring, removes orphan .df2ring
+            ConversationSpill sp2;
+            size_t adopted = 0;
+            check(sp2.open(proot, uint64_t(64) << 20, e, nullptr, &id, &adopted) && adopted == 2, "restart adopts both persistent entries");
+            check(!fs::exists(orphan_ring), "orphaned .df2ring removed on restart adopt");
+            SavedConversation back1, back2;
+            check(sp2.take_serial(s1, id, {}, back1, e) && back1.df2_ring == ring_blob, "adopted entry restores df2_ring sidecar byte for byte");
+            check(sp2.take_serial(s2, id, {}, back2, e) && back2.df2_ring.empty(), "entry without sidecar restores empty df2_ring");
+            const fs::path s1_ring = fs::path(s1_file).replace_extension(".df2ring");
+            check(sp2.drop_serial(s1) && !fs::exists(s1_ring), "drop_serial removes .df2ring sidecar too");
+            sp2.close();
+        }
+    }
     fs::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;

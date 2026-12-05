@@ -971,10 +971,26 @@ void Dflash2Drafter::Lineage::truncate(int64_t keep, int width) {
     }
 }
 
+void Dflash2Drafter::Lineage::trim_head(int64_t keep_from) {
+    if (keep_from <= 0) return;
+    const size_t c_keep = (size_t) (keep_from / kLogChunk);
+    const size_t lim = std::min(c_keep, chunks.size());
+    for (size_t c = 0; c < lim; ++c) chunks[c].reset();
+}
+
 uint64_t Dflash2Drafter::ring_log_bytes() const { return cur_.bytes(); }
 uint64_t Dflash2Drafter::ring_stash_bytes() const {
     uint64_t b = 0;
-    for (const Lineage& l : stash_) b += l.bytes();
+    std::vector<const LogChunk*> seen;
+    for (const Lineage& l : stash_) {
+        b += (uint64_t) l.hist.capacity() * 4;
+        for (const auto& c : l.chunks)
+            if (c) seen.push_back(c.get());
+    }
+    std::sort(seen.begin(), seen.end());
+    seen.erase(std::unique(seen.begin(), seen.end()), seen.end());
+    for (const LogChunk* c : seen)
+        b += c->q.size() + c->d.size() * 4 + c->ok.size();
     return b;
 }
 
@@ -997,6 +1013,7 @@ void Dflash2Drafter::init_ring_log() {
 
 void Dflash2Drafter::reset() {
     have_ctx_ = 0;
+    dpend_lo_ = dpend_hi_ = 0;
     cur_ = Lineage{};
     stash_.clear();
     invalidate_ring();
@@ -1018,22 +1035,231 @@ void Dflash2Drafter::copy_log_state_from(const Dflash2Drafter& src) {
     have_ctx_ = src.have_ctx_;
 }
 
+void Dflash2Drafter::stash_lineage_from(Dflash2Drafter& src) {
+    if (blob_shared_ || !log_on_ || this == &src) return;
+    std::string ign;
+    (void) src.context_wait(ign);
+    if (src.cur_.hist.empty() || src.cur_.chunks.empty()) return;
+    if (cur_.hist.size() >= src.cur_.hist.size() &&
+        std::equal(src.cur_.hist.begin(), src.cur_.hist.end(), cur_.hist.begin())) {
+        merge_chunks_from(cur_, src.cur_);
+        return;
+    }
+    Lineage copy;
+    copy.hist = src.cur_.hist;
+    copy.chunks = src.cur_.chunks;   // copy-on-write shared chunks
+    stash_push(std::move(copy));
+}
+
+void Dflash2Drafter::merge_chunks_from(Lineage& dst, const Lineage& src) const {
+    if (src.chunks.empty()) return;
+    if (dst.chunks.size() < src.chunks.size()) dst.chunks.resize(src.chunks.size());
+    const size_t blocks = (size_t) (N_ / 32);
+    for (size_t c = 0; c < src.chunks.size(); ++c) {
+        if (!src.chunks[c]) continue;
+        if (!dst.chunks[c]) {
+            dst.chunks[c] = src.chunks[c];
+            continue;
+        }
+        if (dst.chunks[c].get() == src.chunks[c].get()) continue;
+        const LogChunk& sc = *src.chunks[c];
+        const LogChunk& dc = *dst.chunks[c];
+        bool need = false;
+        for (int r = 0; r < kLogChunk; ++r) {
+            if (sc.ok[(size_t) r] && !dc.ok[(size_t) r]) { need = true; break; }
+        }
+        if (!need) continue;
+        LogChunk& w = dst.writable(c, N_);
+        for (int r = 0; r < kLogChunk; ++r) {
+            if (sc.ok[(size_t) r] && !w.ok[(size_t) r]) {
+                std::memcpy(&w.q[(size_t) r * (size_t) N_], &sc.q[(size_t) r * (size_t) N_], (size_t) N_);
+                std::memcpy(&w.d[(size_t) r * blocks], &sc.d[(size_t) r * blocks], blocks * sizeof(float));
+                w.ok[(size_t) r] = 1;
+            }
+        }
+    }
+}
+
 void Dflash2Drafter::invalidate_ring() {
     ++epoch_;
     ring_hi_ = 0;
     for (int64_t& t : slot_pos_) t = -1;
 }
 
-void Dflash2Drafter::stash_push(Lineage&& l) {
-    if (!log_on_ || stash_budget_ == 0 || l.hist.size() < 128 || l.chunks.empty()) return;
+void Dflash2Drafter::stash_push(Lineage&& l, bool allow_short) {
+    if (!log_on_ || stash_budget_ == 0 || l.chunks.empty() || l.hist.empty()) return;
+    if (!allow_short && l.hist.size() < 128) return;
+    auto is_prefix = [](const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
+        return a.size() <= b.size() && std::equal(a.begin(), a.end(), b.begin());
+    };
+    // Deduplicate superseded shorter prefixes of the same lineage (merging any chunks they retain),
+    // and avoid pushing a duplicate shorter prefix when a longer entry is already stashed.
+    for (size_t i = stash_.size(); i-- > 0;) {
+        Lineage& s = stash_[i];
+        if (is_prefix(s.hist, l.hist)) {
+            merge_chunks_from(l, s);
+            stash_.erase(stash_.begin() + (std::ptrdiff_t) i);
+        } else if (is_prefix(l.hist, s.hist)) {
+            merge_chunks_from(s, l);
+            Lineage promoted = std::move(s);
+            stash_.erase(stash_.begin() + (std::ptrdiff_t) i);
+            stash_.push_back(std::move(promoted));
+            return;
+        }
+    }
     stash_.push_back(std::move(l));
     ++ring_stats.stash_stores;
-    uint64_t total = ring_stash_bytes();
-    while (!stash_.empty() && total > stash_budget_) {
-        total -= std::min(total, stash_.front().bytes());
-        stash_.pop_front();
-        ++ring_stats.stash_evictions;
+    if (ring_stash_bytes() > stash_budget_) {
+        // Phase 1: trim old head chunks beyond the last 2*kRing positions (oldest lineages first)
+        // before evicting any whole parked conversation.
+        const int64_t keep_span = 2 * kRing;
+        for (size_t i = 0; i < stash_.size() && ring_stash_bytes() > stash_budget_; ++i) {
+            const int64_t keep_from = (int64_t) stash_[i].hist.size() - keep_span;
+            if (keep_from > 0) stash_[i].trim_head(keep_from);
+        }
+        // Phase 2: if still over budget, evict oldest whole lineages.
+        while (!stash_.empty() && ring_stash_bytes() > stash_budget_) {
+            stash_.pop_front();
+            ++ring_stats.stash_evictions;
+        }
     }
+}
+
+namespace {
+struct Df2RingBlobHeader {
+    char magic[4];      // "DF2R"
+    uint32_t version;   // 1
+    uint32_t width;     // N_ (2560)
+    uint32_t rows;      // number of logged positions stored
+    uint64_t hist_len;  // conversation token count at export time
+    uint64_t reserved;  // 0
+};
+static_assert(sizeof(Df2RingBlobHeader) == 32);
+}  // namespace
+
+bool Dflash2Drafter::export_ring_tail(std::vector<uint8_t>& out, const int32_t* ids, int64_t upto, int64_t ckpt_pos) const {
+    out.clear();
+    if (!log_on_ || ids == nullptr || upto <= 0 || N_ <= 0 || (N_ % 32) != 0) return false;
+    auto matches = [&](const Lineage& l) {
+        return (int64_t) l.hist.size() >= upto && std::equal(ids, ids + upto, l.hist.begin());
+    };
+    const Lineage* src = nullptr;
+    if (matches(cur_)) {
+        src = &cur_;
+    } else {
+        for (size_t i = stash_.size(); i-- > 0;) {
+            if (matches(stash_[i])) { src = &stash_[i]; break; }
+        }
+    }
+    if (src == nullptr) return false;
+
+    const int64_t lo1 = std::max<int64_t>(0, upto - (int64_t) window_);
+    std::vector<int32_t> pos;
+    pos.reserve((size_t) std::min<int64_t>(upto, (int64_t) window_ * 2));
+    if (ckpt_pos > 0 && ckpt_pos < upto) {
+        const int64_t lo2 = std::max<int64_t>(0, ckpt_pos - (int64_t) window_);
+        const int64_t hi2 = std::min<int64_t>(ckpt_pos, lo1);
+        for (int64_t p = lo2; p < hi2; ++p)
+            if (src->logged(p)) pos.push_back((int32_t) p);
+    }
+    for (int64_t p = lo1; p < upto; ++p)
+        if (src->logged(p)) pos.push_back((int32_t) p);
+    if (pos.empty()) return false;
+
+    const size_t rows = pos.size();
+    const size_t blocks = (size_t) (N_ / 32);
+    const size_t pos_bytes = rows * sizeof(int32_t);
+    const size_t q_bytes = rows * (size_t) N_;
+    const size_t d_bytes = rows * blocks * sizeof(float);
+    out.resize(sizeof(Df2RingBlobHeader) + pos_bytes + q_bytes + d_bytes);
+
+    Df2RingBlobHeader hdr{};
+    std::memcpy(hdr.magic, "DF2R", 4);
+    hdr.version = 1;
+    hdr.width = (uint32_t) N_;
+    hdr.rows = (uint32_t) rows;
+    hdr.hist_len = (uint64_t) upto;
+    hdr.reserved = 0;
+
+    uint8_t* dst = out.data();
+    std::memcpy(dst, &hdr, sizeof(hdr));
+    dst += sizeof(hdr);
+    std::memcpy(dst, pos.data(), pos_bytes);
+    dst += pos_bytes;
+    uint8_t* dst_q = dst;
+    uint8_t* dst_d = dst + q_bytes;
+    for (size_t i = 0; i < rows; ++i) {
+        const int64_t p = pos[i];
+        const LogChunk& ch = *src->chunks[(size_t) (p / kLogChunk)];
+        const size_t r = (size_t) (p % kLogChunk);
+        std::memcpy(dst_q + i * (size_t) N_, &ch.q[r * (size_t) N_], (size_t) N_);
+        std::memcpy(dst_d + i * blocks * sizeof(float), &ch.d[r * blocks], blocks * sizeof(float));
+    }
+    return true;
+}
+
+bool Dflash2Drafter::has_ring_coverage(const int32_t* ids, int64_t n, int64_t resume) const {
+    if (!log_on_ || ids == nullptr) return false;
+    resume = std::max<int64_t>(0, std::min(resume, n));
+    const int64_t lo = std::max<int64_t>(0, n - (int64_t) (window_ - 1));
+    if (resume <= lo) return true;
+    auto prefix_ok = [&](const std::vector<int32_t>& h) {
+        return (int64_t) h.size() >= resume && std::equal(ids, ids + resume, h.begin());
+    };
+    if (prefix_ok(cur_.hist)) {
+        bool ok = true;
+        for (int64_t p = lo; p < resume; ++p) {
+            if (slot_pos_[(size_t) (p % kRing)] == (((int64_t) epoch_ << 32) | p)) continue;
+            if (!cur_.logged(p)) { ok = false; break; }
+        }
+        if (ok) return true;
+    }
+    for (size_t i = stash_.size(); i-- > 0;) {
+        if (!prefix_ok(stash_[i].hist)) continue;
+        bool ok = true;
+        for (int64_t p = lo; p < resume; ++p) {
+            if (!stash_[i].logged(p)) { ok = false; break; }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
+bool Dflash2Drafter::import_ring_tail(const uint8_t* data, size_t bytes, const int32_t* ids, int64_t n_ids) {
+    if (blob_shared_ || !log_on_ || stash_budget_ == 0 || data == nullptr || ids == nullptr || n_ids <= 0) return false;
+    if (bytes < sizeof(Df2RingBlobHeader) || N_ <= 0 || (N_ % 32) != 0) return false;
+    Df2RingBlobHeader hdr{};
+    std::memcpy(&hdr, data, sizeof(hdr));
+    if (std::memcmp(hdr.magic, "DF2R", 4) != 0 || hdr.version != 1 || hdr.width != (uint32_t) N_) return false;
+    if (hdr.rows == 0 || hdr.rows > (uint32_t) (2 * kRing)) return false;
+    const size_t rows = hdr.rows;
+    const size_t blocks = (size_t) (N_ / 32);
+    const size_t pos_bytes = rows * sizeof(int32_t);
+    const size_t q_bytes = rows * (size_t) N_;
+    const size_t d_bytes = rows * blocks * sizeof(float);
+    if (bytes != sizeof(Df2RingBlobHeader) + pos_bytes + q_bytes + d_bytes) return false;
+
+    const uint8_t* src = data + sizeof(Df2RingBlobHeader);
+    std::vector<int32_t> pos(rows);
+    std::memcpy(pos.data(), src, pos_bytes);
+    const uint8_t* src_q = src + pos_bytes;
+    const uint8_t* src_d = src_q + q_bytes;
+    for (size_t i = 0; i < rows; ++i) {
+        if (pos[i] < 0 || (int64_t) pos[i] >= n_ids) return false;
+    }
+
+    Lineage l;
+    l.hist.assign(ids, ids + n_ids);
+    for (size_t i = 0; i < rows; ++i) {
+        const int64_t p = pos[i];
+        LogChunk& ch = l.writable((size_t) (p / kLogChunk), N_);
+        const size_t r = (size_t) (p % kLogChunk);
+        std::memcpy(&ch.q[r * (size_t) N_], src_q + i * (size_t) N_, (size_t) N_);
+        std::memcpy(&ch.d[r * blocks], src_d + i * blocks * sizeof(float), blocks * sizeof(float));
+        ch.ok[r] = 1;
+    }
+    stash_push(std::move(l), /*allow_short=*/true);
+    return true;
 }
 
 void Dflash2Drafter::log_stage(int64_t pos0, int n) {

@@ -138,6 +138,15 @@ public:
     /// A request moves between two drafters whose rings were copied on the device (solo <-> a --parallel slot): the host side goes with it. The lineage's log is
     /// shared copy-on-write, the tag shadow and the epoch are copied (the caller copies kring_/vring_/tag_ on the device).
     void copy_log_state_from(const Dflash2Drafter& src);
+    /// Preserves another drafter's live lineage (e.g. a batch slot's drafter before park/overwrite) into this drafter's stash (copy-on-write, no GPU copy).
+    void stash_lineage_from(Dflash2Drafter& src);
+    /// Exports a compact binary blob ("DF2R" v1, <= ~11 MiB) of logged activation rows covering [max(0, upto - window_), upto)
+    /// and optionally [max(0, ckpt_pos - window_), ckpt_pos) (deepest turn checkpoint), verifying prefix match against `ids[0..upto)`.
+    bool export_ring_tail(std::vector<uint8_t>& out, const int32_t* ids, int64_t upto, int64_t ckpt_pos = -1) const;
+    /// True when the live lineage (ring + log) or a stashed lineage agrees with `ids[0..resume)` and covers every row in [max(0, n - (window_ - 1)), resume).
+    bool has_ring_coverage(const int32_t* ids, int64_t n, int64_t resume) const;
+    /// Imports a compact blob from export_ring_tail() into the stash for conversation `ids[0..n_ids)` so begin_request() rebuilds with 0 missing rows.
+    bool import_ring_tail(const uint8_t* data, size_t bytes, const int32_t* ids, int64_t n_ids);
     uint64_t ring_log_bytes() const;     ///< host bytes of the live lineage's log
     uint64_t ring_stash_bytes() const;   ///< host bytes of the parked lineages
     uint64_t ring_scratch_bytes() const { return rb_bytes_; }   ///< VRAM of the rebuild scratch (0 until the first rebuild)
@@ -283,6 +292,7 @@ private:
         bool logged(int64_t pos) const;
         uint64_t bytes() const;
         void truncate(int64_t keep, int width);           ///< forget the rows of positions >= keep
+        void trim_head(int64_t keep_from);                ///< drop chunks strictly below keep_from (budget compaction)
         LogChunk& writable(size_t chunk, int width);      ///< the chunk, allocated or un-shared first
     };
     Lineage cur_;                                         ///< the lineage the ring belongs to
@@ -302,7 +312,8 @@ private:
     void log_flush();                          ///< after the stream sync: move the staged rows into the lineage's log
     void log_rows(int64_t pos0, int n, const int8_t* q, const float* d);
     bool rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* missing, std::string& err);
-    void stash_push(Lineage&& l);
+    void merge_chunks_from(Lineage& dst, const Lineage& src) const;
+    void stash_push(Lineage&& l, bool allow_short = false);
     void invalidate_ring();                    ///< a new epoch: every slot is stale, the shadow forgets them
     bool record_kv(int n, cudaStream_t cs, const uint8_t* xq, const float* xd, const int32_t* pos, std::string& err);
     int64_t ring_hi_ = 0;           ///< one past the highest position written in this epoch

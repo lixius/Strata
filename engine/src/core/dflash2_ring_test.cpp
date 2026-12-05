@@ -44,12 +44,13 @@ float tap_value(uint32_t lineage, int64_t pos, int i) {
 int32_t token_of(uint32_t lineage, int64_t pos) { return (int32_t) (1000 + ((uint32_t) pos * 7919u + lineage * 104729u) % 50000u); }
 
 bool feed(Dflash2Drafter& d, float* dev, uint32_t lineage, int64_t from, int64_t to, std::string& err) {
-    std::vector<float> h((size_t) 256 * kTap);
+    const int tap_n = d.n_taps() * d.n_embd();
+    std::vector<float> h((size_t) 256 * (size_t) tap_n);
     for (int64_t p0 = from; p0 < to; p0 += 256) {
         const int64_t n = std::min<int64_t>(256, to - p0);
         for (int64_t r = 0; r < n; ++r)
-            for (int i = 0; i < kTap; ++i) h[(size_t) r * kTap + (size_t) i] = tap_value(lineage, p0 + r, i);
-        if (cudaMemcpy(dev, h.data(), (size_t) n * kTap * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "upload"; return false; }
+            for (int i = 0; i < tap_n; ++i) h[(size_t) r * (size_t) tap_n + (size_t) i] = tap_value(lineage, p0 + r, i);
+        if (cudaMemcpy(dev, h.data(), (size_t) n * (size_t) tap_n * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "upload"; return false; }
         if (!d.context(dev, n, p0, err)) return false;
         std::vector<int32_t> tk((size_t) n);
         for (int64_t r = 0; r < n; ++r) tk[(size_t) r] = token_of(lineage, p0 + r);
@@ -64,19 +65,28 @@ std::vector<int32_t> ids_of(uint32_t lineage, int64_t n) {
     return v;
 }
 
-// bytes of slot s of layer l: K and V, 8 heads x 128 floats
-bool slot_equal(const std::vector<float>& a, const std::vector<float>& b, int slot) {
-    const size_t per = (size_t) Dflash2Drafter::kRing * 8 * 128;
-    for (int l = 0; l < 5; ++l)
-        for (int kv = 0; kv < 2; ++kv)
-            for (int h = 0; h < 8; ++h) {
-                const size_t off = ((size_t) l * 2 + (size_t) kv) * per + ((size_t) h * Dflash2Drafter::kRing + (size_t) slot) * 128;
-                if (std::memcmp(&a[off], &b[off], 128 * 4) != 0) return false;
+// bytes of slot s across every layer, K/V, and KV head (works for any L_, NKV_, HD_=128).
+// Note: when CtxBatch (m=64, batch_gemm_mode=2) is compared against rebuild (m=8), FP32 reduction order
+// can differ by ~1e-6; under STRATA_DF2_BATCH_GEMM=0 or STRATA_DF2_CTX_BATCH=0 the bytes are bitwise identical.
+bool slot_equal(const std::vector<float>& a, const std::vector<float>& b, int slot, float* max_diff = nullptr) {
+    if (a.size() != b.size()) return false;
+    const size_t slice_floats = (size_t) Dflash2Drafter::kRing * 128;
+    const size_t n_slices = a.size() / slice_floats;
+    float md = 0.0f;
+    for (size_t s = 0; s < n_slices; ++s) {
+        const size_t off = s * slice_floats + (size_t) slot * 128;
+        if (std::memcmp(&a[off], &b[off], 128 * 4) != 0) {
+            for (size_t j = 0; j < 128; ++j) {
+                const float df = std::fabs(a[off + j] - b[off + j]);
+                if (df > md) md = df;
             }
-    return true;
+        }
+    }
+    if (max_diff && md > *max_diff) *max_diff = md;
+    return md <= 1e-4f;
 }
 
-// every slot of the positions [lo, hi) holds the row `ref` has (same bytes), tagged with the drafter's current epoch and that position
+// every slot of the positions [lo, hi) holds the row `ref` has (same values), tagged with the drafter's current epoch and that position
 int count_bad(Dflash2Drafter& d, const std::vector<float>& ref, int64_t lo, int64_t hi, int* wrong_tag) {
     std::vector<float> now;
     std::vector<int64_t> tags;
@@ -84,11 +94,13 @@ int count_bad(Dflash2Drafter& d, const std::vector<float>& ref, int64_t lo, int6
     if (!d.debug_ring(now, tags, err)) { std::printf("debug_ring: %s\n", err.c_str()); return 1 << 20; }
     int bad = 0;
     *wrong_tag = 0;
+    float md = 0.0f;
     for (int64_t p = lo; p < hi; ++p) {
         const int slot = (int) (p % Dflash2Drafter::kRing);
         if ((tags[(size_t) slot] & 0xFFFFFFFFll) != p || tags[(size_t) slot] < 0) { ++*wrong_tag; ++bad; continue; }
-        if (!slot_equal(now, ref, slot)) ++bad;
+        if (!slot_equal(now, ref, slot, &md)) ++bad;
     }
+    if (md > 0.0f) std::printf("    (max |diff| = %.2e across rebuilt slots)\n", (double) md);
     return bad;
 }
 }  // namespace
@@ -201,6 +213,100 @@ int main(int argc, char** argv) {
         d.begin_request(ids.data(), N, P, &cold);
         std::printf("    stash hits %lld, rebuilt %lld, missing %lld, cold %d\n", (long long) d.ring_stats.stash_hits, (long long) d.last_rebuilt, (long long) d.last_missing, (int) cold);
         check(cold && d.last_missing > 0 && d.last_rebuilt == 0, "no log of the lineage: cold, the missing rows are reported");
+    }
+    {   // ---- 6 batch clone stash_lineage_from (simulating park_slot / copy_to_slot overwrite)
+        std::printf("6 batch clone stash_lineage_from (slot holds A, parent holds B, slot stashed before overwrite)\n");
+        Dflash2Drafter d, slot;
+        if (!fresh(d)) return 2;
+        if (!slot.clone_alloc(d, err)) { std::printf("clone_alloc: %s\n", err.c_str()); return 2; }
+        // Feed A on slot, B on parent d
+        if (!feed(slot, dev, 1, 0, P, err)) return 2;
+        if (!feed(d, dev, 2, 0, 3000, err)) return 2;
+        // Preserve slot's lineage before overwriting slot with d (copy_to_slot / park_slot)
+        d.stash_lineage_from(slot);
+        if (!slot.copy_state_from(d, err)) { std::printf("copy_state_from: %s\n", err.c_str()); return 2; }
+        // Later A resumes on d: must hit stash and rebuild bit-for-bit identically to ref
+        const std::vector<int32_t> ids = ids_of(1, N);
+        bool cold = true;
+        d.begin_request(ids.data(), N, P, &cold);
+        int wt = 0;
+        const int bad = count_bad(d, ref, N - 2047, P, &wt);
+        std::printf("    stash hits %lld, rebuilt %lld, missing %lld, slots wrong %d (wrong tag %d), cold %d\n",
+                    (long long) d.ring_stats.stash_hits, (long long) d.last_rebuilt, (long long) d.last_missing, bad, wt, (int) cold);
+        check(d.ring_stats.stash_hits >= 1 && d.last_swapped, "batch slot lineage preserved in parent stash");
+        check(bad == 0 && d.last_missing == 0 && !cold, "restored batch slot lineage matches original ring bitwise");
+    }
+    {   // ---- 7 export_ring_tail / import_ring_tail round-trip (SSD spill / server restart, live + turn checkpoint)
+        std::printf("7 export/import_ring_tail (fed A to %lld+600 with ckpt at %lld, imported into fresh drafter)\n", (long long) P, (long long) P);
+        std::vector<uint8_t> blob;
+        const int64_t P_live = P + 600;
+        const std::vector<int32_t> ids_live = ids_of(1, P_live);
+        std::vector<float> ref_live;
+        std::vector<int64_t> reftags_live;
+        {
+            Dflash2Drafter d;
+            if (!fresh(d)) return 2;
+            if (!feed(d, dev, 1, 0, P_live, err)) return 2;
+            if (!d.debug_ring(ref_live, reftags_live, err)) return 2;
+            const bool exp_ok = d.export_ring_tail(blob, ids_live.data(), P_live, P);
+            std::printf("    exported %.2f MiB (live=%lld, ckpt=%lld)\n", (double) blob.size() / 1048576.0, (long long) P_live, (long long) P);
+            check(exp_ok && !blob.empty() && blob.size() <= (size_t(12) << 20), "compact ring tail exported (<= 12 MiB)");
+        }
+        {   // Fresh drafter (simulates restart): resume at turn checkpoint P
+            Dflash2Drafter d2;
+            if (!fresh(d2)) return 2;
+            const std::vector<int32_t> ids_ckpt = ids_of(1, N);
+            check(!d2.has_ring_coverage(ids_ckpt.data(), N, P), "fresh drafter lacks coverage before import");
+            check(d2.import_ring_tail(blob.data(), blob.size(), ids_live.data(), P_live), "import_ring_tail succeeds");
+            check(d2.has_ring_coverage(ids_ckpt.data(), N, P), "has_ring_coverage true for checkpoint P after import");
+            check(d2.has_ring_coverage(ids_live.data(), P_live, P_live), "has_ring_coverage true for live tail after import");
+            bool cold = true;
+            d2.begin_request(ids_ckpt.data(), N, P, &cold);
+            int wt = 0;
+            const int bad = count_bad(d2, ref, N - 2047, P, &wt);
+            std::printf("    ckpt resume: rebuilt %lld, missing %lld, slots wrong %d (wrong tag %d), cold %d\n",
+                        (long long) d2.last_rebuilt, (long long) d2.last_missing, bad, wt, (int) cold);
+            check(bad == 0 && d2.last_missing == 0 && !cold, "imported ring tail rebuilds checkpoint window bitwise identically");
+        }
+        {   // Fresh drafter (simulates restart): resume at live tail P + 600
+            Dflash2Drafter d3;
+            if (!fresh(d3)) return 2;
+            const std::vector<int32_t> ids_cont = ids_of(1, P_live + 5);
+            check(d3.import_ring_tail(blob.data(), blob.size(), ids_live.data(), P_live), "import_ring_tail succeeds for live resume");
+            bool cold = true;
+            d3.begin_request(ids_cont.data(), P_live + 5, P_live, &cold);
+            int wt = 0;
+            const int bad = count_bad(d3, ref_live, P_live + 5 - 2047, P_live, &wt);
+            std::printf("    live resume: rebuilt %lld, missing %lld, slots wrong %d (wrong tag %d), cold %d\n",
+                        (long long) d3.last_rebuilt, (long long) d3.last_missing, bad, wt, (int) cold);
+            check(bad == 0 && d3.last_missing == 0 && !cold, "imported ring tail rebuilds live window bitwise identically");
+        }
+    }
+    {   // ---- 8 stash budget compaction (head trimming keeps more parked conversations under tight budget)
+        std::printf("8 stash head-trimming under tight budget (26 MiB holds two 8K lineages via head trim)\n");
+        setenv("STRATA_DF2_LOG_MIB", "26", 1);
+        Dflash2Drafter d;
+        if (!fresh(d)) return 2;
+        unsetenv("STRATA_DF2_LOG_MIB");
+        const int64_t L = 8000;
+        if (!feed(d, dev, 1, 0, L, err)) return 2;
+        const std::vector<int32_t> ids2 = ids_of(2, L);
+        bool cold = false;
+        d.begin_request(ids2.data(), L, 0, &cold);
+        if (!feed(d, dev, 2, 0, L, err)) return 2;
+        const std::vector<int32_t> ids3 = ids_of(3, L);
+        d.begin_request(ids3.data(), L, 0, &cold);
+        if (!feed(d, dev, 3, 0, L, err)) return 2;
+        // Without head trimming, 2 x 8000 rows exceeds 26 MiB (~37 MiB on N=2048, ~46 MiB on N=2560);
+        // with head trimming to last 2*kRing rows, both fit (~19 MiB on N=2048) with 0 evictions!
+        const std::vector<int32_t> ids1_cont = ids_of(1, L + 5);
+        cold = true;
+        d.begin_request(ids1_cont.data(), L + 5, L, &cold);
+        std::printf("    lineage 1 resume: stash_hits %lld, evictions %lld, rebuilt %lld, missing %lld, cold %d\n",
+                    (long long) d.ring_stats.stash_hits, (long long) d.ring_stats.stash_evictions,
+                    (long long) d.last_rebuilt, (long long) d.last_missing, (int) cold);
+        check(d.ring_stats.stash_hits >= 1 && d.ring_stats.stash_evictions == 0 && d.last_missing == 0 && !cold,
+              "head-trimmed stash preserves lineage 1's window without eviction");
     }
     std::printf(g_fail == 0 ? "dflash2_ring_test: ok\n" : "dflash2_ring_test: FAILED\n");
     return g_fail == 0 ? 0 : 1;

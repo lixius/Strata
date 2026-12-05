@@ -29,6 +29,7 @@
 #    DF2_PACK_CTR=/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack
 #    DF2_VOCAB_CTR=/work/Strata-data/dflash2/qwen4_vocab_144k.bin (仅 DF2_HEAD=pruned 时生效)
 #    DRAFT_CONF=0.30  DF2_MIN_T=2  DF2_LOOKUP_SKIP=8  DF2_ATTN_MODE=causal|noncausal  DF2_PROB=1  DF2_HEAD=native|pruned (默认 native 全量 248K SoA 零漏词最优)
+#    DF2_BYPASS=1 (无损 EWMA 低命中自动旁路, 高熵散文跳过草稿以 T=1 满速解码并定期探针恢复)  DF2_LOG_MIB=512 (DFlash2 环日志内存预算)
 #    SPEC=8 (DFlash2 默认 8, MTP 默认 3)  SPEC_COST=0|1  HC_Q8_MODE=4|1|2
 #    VISION=cpu|off (默认 cpu: 0 显存占用, 需存在 mmproj-Qwen4-35B-A3B-BF16.gguf 与 strata-vision)  VISION_THREADS=18  VISION_MAX_TOKENS=1024
 #    PLE_Q8=auto|1|0 (默认 auto: 存在 Qwen4-35B-A3B-GGUF/engram/Qwen4-35B-A3B-PLE-Q8_0.gguf 时自动启用 8-bit Q8_0 Engram 表, 0 额外显存)
@@ -265,6 +266,12 @@ DF2_LOOKUP_SKIP="${DF2_LOOKUP_SKIP:-8}"
 DF2_ATTN_MODE="${DF2_ATTN_MODE:-causal}"
 DF2_PROB="${DF2_PROB:-1}"
 DF2_HEAD="${DF2_HEAD:-native}"
+DF2_BYPASS="${DF2_BYPASS:-1}"
+DF2_BYPASS_MIN_TPR="${DF2_BYPASS_MIN_TPR:-}"
+DF2_BYPASS_CONSEC="${DF2_BYPASS_CONSEC:-}"
+DF2_BYPASS_PROBE="${DF2_BYPASS_PROBE:-}"
+DF2_BYPASS_LOG="${DF2_BYPASS_LOG:-0}"
+DF2_LOG_MIB="${DF2_LOG_MIB:-512}"
 
 DF2_DEFAULT_SPEC="${DF2_DEFAULT_SPEC:-8}"
 ACTIVE_DRAFTER="off"
@@ -638,6 +645,9 @@ env = {
     "STRATA_DF2_MIN_T": "$DF2_MIN_T",
     "STRATA_DF2_LOOKUP_SKIP": "$DF2_LOOKUP_SKIP",
     "STRATA_DF2_ATTN_MODE": "$DF2_ATTN_MODE",
+    "STRATA_DF2_BYPASS": "$DF2_BYPASS",
+    "STRATA_DF2_BYPASS_LOG": "$DF2_BYPASS_LOG",
+    "STRATA_DF2_LOG_MIB": "$DF2_LOG_MIB",
     "STRATA_CKPT_POOL": "$CKPT_POOL",
     "STRATA_CKPT_POOL_READY": "$CKPT_POOL_READY",
     "STRATA_PARK_HOST_MEMCPY": "$PARK_HOST_MEMCPY",
@@ -645,6 +655,13 @@ env = {
 if "$EXPERT_RAM_MODE" in ("resident", "mmap"):
     # All 10,240 Qwen4-35B-A3B experts live in VRAM; disable file-tier IO prefetch threads so aux-cpus stay quiet
     env["STRATA_IO_PREFETCH"] = "0"
+for _k, _v in [
+    ("STRATA_DF2_BYPASS_MIN_TPR", "$DF2_BYPASS_MIN_TPR"),
+    ("STRATA_DF2_BYPASS_CONSEC", "$DF2_BYPASS_CONSEC"),
+    ("STRATA_DF2_BYPASS_PROBE", "$DF2_BYPASS_PROBE"),
+]:
+    if _v:
+        env[_k] = _v
 if int("$PARALLEL") >= 2:
     env.update({
         "STRATA_SLOT_CKPT_MOVE": "$SLOT_CKPT_MOVE",
@@ -724,7 +741,7 @@ fi
 
 DRAFTER_DESC="$ACTIVE_DRAFTER"
 if [[ "$ACTIVE_DRAFTER" == "dflash2" ]]; then
-  DRAFTER_DESC="dflash2(head=${ACTIVE_DF2_HEAD},conf=${DRAFT_CONF},min_t=${DF2_MIN_T},skip=${DF2_LOOKUP_SKIP},attn=${DF2_ATTN_MODE},prob=${DF2_PROB})"
+  DRAFTER_DESC="dflash2(head=${ACTIVE_DF2_HEAD},conf=${DRAFT_CONF},min_t=${DF2_MIN_T},skip=${DF2_LOOKUP_SKIP},attn=${DF2_ATTN_MODE},prob=${DF2_PROB},bypass=${DF2_BYPASS},log=${DF2_LOG_MIB}MiB)"
 fi
 echo "Starting Qwen4-35B-A3B [preset=$PRESET quant=$QUANT ple=$ACTIVE_PLE exp_ram=$EXPERT_RAM_MODE P=$PARALLEL ctx=$CTX kv=$KV_TYPE kv_res=$KV_RESIDENT drafter=$DRAFTER_DESC spec=$SPEC vision=$ACTIVE_VISION hc_q8_mode=$HC_Q8_MODE conv_ram=${CONV_CACHE_MIB}MiB/${CONV_CACHE_SLOTS}slots spill=${CONV_SPILL_MIB}MiB(persist=$CONV_SPILL_PERSIST)] on http://${HOST}:${PORT}"
 if [[ "$DAEMON" == "1" ]]; then

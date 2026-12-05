@@ -13719,6 +13719,9 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: DFlash2 lossless selector rejection sampling ON (STRATA_DF2_PROB=1, dt=%.2f, min_temp=%.2f, conf=%.2f)\n",
                                  strata::core::Dflash2Drafter::prob_temp_scale(), strata::core::Dflash2Drafter::prob_min_temp(),
                                  strata::core::Dflash2Drafter::prob_conf_override() >= 0.0 ? strata::core::Dflash2Drafter::prob_conf_override() : o.draft_conf);
+                if (const auto bc = strata::spec::df2_bypass_config_from_env(); bc.enabled)
+                    std::fprintf(stderr, "strata serve: DFlash2 lossless EWMA auto-bypass ON (STRATA_DF2_BYPASS=1, min_tpr=%.2f, consec=%d, probe=%d..%d, alpha=%.2f)\n",
+                                 bc.min_tpr, bc.consec, bc.probe_every, bc.probe_max, bc.alpha);
             }
         }
         // the taps of the window just run (rows 0..rows-1), where the drafter reads them: the verifier's own buffer on one card; on a layer split every
@@ -14307,6 +14310,9 @@ int main(int argc, char** argv) {
             const strata::core::QsaState* draft_last;     ///< ... with the last stage's image (a split: the drafter's GPU)
             bool with_reuse;                              ///< the retained K/V describes this source (the main session's)
             std::string what;                             ///< the log's words after the token count ("", " from slot 1")
+#if defined(STRATA_HAVE_DFLASH2)
+            strata::core::Dflash2Drafter* df2_src = nullptr;   ///< DFlash2 drafter to export compact ring tail from (or none)
+#endif
         };
         // Save only on a switch/rewind, not on each continuing request. No graph
         // addresses change: all parked images live in ordinary host vectors.
@@ -14467,6 +14473,9 @@ int main(int argc, char** argv) {
                 err.clear();
             }
             estimate += stage_estimate;
+#if defined(STRATA_HAVE_DFLASH2)
+            if (src.df2_src != nullptr && src.df2_src->ring_log_on()) estimate += (size_t(12) << 20);
+#endif
             // A park carrying its own retained K/V replaces memory the cache
             // already held, so capacity is make_room's call - it runs next either
             // way, and put()'s accounting still bounds the budget. The with-reuse
@@ -14590,6 +14599,17 @@ int main(int argc, char** argv) {
                         return false;
                     image.stage_images.push_back(std::move(part));
                 }
+#if defined(STRATA_HAVE_DFLASH2)
+                if (src.df2_src != nullptr && src.df2_src->ring_log_on() && !image.live.ids.empty()) {
+                    std::string df2_ign;
+                    (void) src.df2_src->context_wait(df2_ign);
+                    int64_t deepest_ck = -1;
+                    for (const auto& ck : image.checkpoints)
+                        if (ck.ids.size() < image.live.ids.size() && (int64_t) ck.ids.size() > deepest_ck)
+                            deepest_ck = (int64_t) ck.ids.size();
+                    (void) src.df2_src->export_ring_tail(image.df2_ring, image.live.ids.data(), (int64_t) image.live.ids.size(), deepest_ck);
+                }
+#endif
                 auto mem_after = strata::core::sample_host_memory();
                 // (the park pools' idle memory is the first RAM to go back here too: a park the check refuses with the pools held would pass without them)
                 if (!strata::core::conversation_memory_admit(
@@ -14631,6 +14651,9 @@ int main(int argc, char** argv) {
             ParkSource src{live, live_imgs, checks, cvec_cached, ss, {},
                            (n_st > 0 && !mtp_first) || !use_mtp ? nullptr : &mtp.kv_state(),
                            use_mtp && !mtp_first && n_st > 0 ? &mtp.kv_state() : nullptr, true, ""};
+#if defined(STRATA_HAVE_DFLASH2)
+            src.df2_src = use_df2 ? &df2 : nullptr;
+#endif
             for (auto& st : stages) src.stage_sessions.push_back(&st->ss);
             return park_source(src, held);
         };
@@ -16898,6 +16921,7 @@ int main(int argc, char** argv) {
             bool draft_ready = false;
             std::array<float, strata::kernels::kVerifyNarrowT> dprob{};   ///< DFlash2 slot drafts: the selector's probability of each draft
             int n_drafts = 1;              ///< STRATA_PIPED_MTP: how many of `draft` its next window checks
+            strata::spec::Df2BypassState df2_bypass;   ///< STRATA_DF2_BYPASS: lossless EWMA auto-bypass when nact == 1
             // STRATA_PIPED_LOOKUP: the lookup's proposal at position lk_at (asked once a position: lk_n tokens behind a
             // match of lk_m), and the drafts its window in flight carries (w_n of them; w_lk: the lookup's, else the
             // draft layer's)
@@ -17124,6 +17148,16 @@ int main(int argc, char** argv) {
             if (batch_df2) {
                 // The solo drafter's ring holds the prompt (its taps came with the prompt read): the slot's drafter starts from an exact copy of it.
 #if defined(STRATA_HAVE_DFLASH2)
+                // Preserve the outgoing slot's DFlash2 lineage into df2's stash before overwriting it.
+                {
+                    auto& sd = *slot_df2[(size_t) b];
+                    if (sd.has_deferred()) {
+                        std::string df2_ign;
+                        (void) sd.catch_up(sd.deferred_hi(), df2_ign);
+                        sd.clear_deferred();
+                    }
+                    df2.stash_lineage_from(sd);
+                }
                 if (!slot_df2[(size_t) b]->copy_state_from(df2, e)) return false;
 #endif
             } else
@@ -17209,6 +17243,10 @@ int main(int argc, char** argv) {
             }
             if (batch_df2) {
 #if defined(STRATA_HAVE_DFLASH2)
+                if (slot_df2[(size_t) b]->has_deferred()) {
+                    if (!slot_df2[(size_t) b]->catch_up(slot_df2[(size_t) b]->deferred_hi(), e)) return false;
+                    slot_df2[(size_t) b]->clear_deferred();
+                }
                 if (!df2.copy_state_from(*slot_df2[(size_t) b], e)) return false;   // a returning solo request goes on from the slot's ring
 #endif
             } else
@@ -17239,6 +17277,18 @@ int main(int argc, char** argv) {
         // or the engine.
         auto park_slot = [&](int b) {
             BSlot& sl = bs[(size_t) b];
+#if defined(STRATA_HAVE_DFLASH2)
+            // Always preserve the idle slot's DFlash2 ring log in df2's stash before any early return or overwrite.
+            if (batch_df2 && !sl.active && sl.cached && !sl.img && !sl.ids.empty()) {
+                auto& sd = *slot_df2[(size_t) b];
+                if (sd.has_deferred()) {
+                    std::string df2_ign;
+                    (void) sd.catch_up(sd.deferred_hi(), df2_ign);
+                    sd.clear_deferred();
+                }
+                df2.stash_lineage_from(sd);
+            }
+#endif
             if (!conversations.enabled() || sl.active || !sl.cached || sl.img || sl.ids.empty()) return;
             auto prefix_of = [&](const std::vector<int32_t>& whole) {
                 return whole.size() >= sl.ids.size() && std::equal(sl.ids.begin(), sl.ids.end(), whole.begin());
@@ -17285,6 +17335,9 @@ int main(int argc, char** argv) {
                            (n_st > 0 && !mtp_first) || !batch_mtp || batch_df2 ? nullptr : &slot_mtp[(size_t) b]->kv_state(),
                            batch_mtp && !batch_df2 && !mtp_first && n_st > 0 ? &slot_mtp[(size_t) b]->kv_state() : nullptr, false,
                            " from slot " + std::to_string(b)};
+#if defined(STRATA_HAVE_DFLASH2)
+            src.df2_src = batch_df2 ? slot_df2[(size_t) b].get() : nullptr;
+#endif
             for (size_t k = 1; k < bslot_ss.size(); ++k) src.stage_sessions.push_back(bslot_ss[k][(size_t) b].get());
             try {
                 if (park_source(src, 0)) return;
@@ -17336,8 +17389,11 @@ int main(int argc, char** argv) {
                     if (!batch_df2_fixed)
                         want = std::min<int>(want, (int) std::max<int64_t>(0, strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1));
                     want = std::min<int>(want, (int) std::max<int64_t>(0, (int64_t) o.max_context - q.p - 2));
-                    if (q.draft_ready) {
+                    if (nact == 1 && q.df2_bypass.skip_verify_drafts()) {
+                        want = 0;
+                    } else if (q.draft_ready) {
                         want = std::min(want, std::max(0, q.n_drafts));
+                        const int want_cap = want;
                         const double active_conf = (nact == 1 && df2_solo_conf > 0.0) ? df2_solo_conf : df2_conf;
                         if (active_conf > 0.0) {   // a draft row is worth its cost where the chain so far is likely: the product of the selector's probabilities
                             double chain = 1.0;
@@ -17345,6 +17401,7 @@ int main(int argc, char** argv) {
                             while (keep_n < want && (chain *= (double) q.dprob[(size_t) keep_n]) >= active_conf) ++keep_n;
                             want = keep_n;
                         }
+                        if (nact == 1 && q.df2_bypass.is_probe() && want_cap > 0 && want == 0) want = 1;
                     }
                     if (act_ids[k] < (int) (sizeof df2_extra / sizeof df2_extra[0])) df2_extra[act_ids[k]] = want;
                 }
@@ -17553,6 +17610,11 @@ int main(int argc, char** argv) {
                     if (fin != nullptr) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
+                        if (sl.df2_bypass.cfg.log && sl.df2_bypass.total_bypassed > 0)
+                            std::fprintf(stderr, "strata batch df2_bypass: slot %d bypassed=%lld probes=%lld probe_hits=%lld entries=%lld (tokens=%lld)\n",
+                                         b, (long long) sl.df2_bypass.total_bypassed, (long long) sl.df2_bypass.total_probes,
+                                         (long long) sl.df2_bypass.total_probe_hits, (long long) sl.df2_bypass.total_entries,
+                                         (long long) sl.produced);
                         sl.active = false;
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
                         break;
@@ -17630,7 +17692,16 @@ int main(int argc, char** argv) {
                     const int kp = keep[b];
                     d.note_rows(tok + first[t], kp, pos[first[t]]);
                     const int nd_want = (b >= 0 && b < 64 && rank_of[b] >= 0) ? df2_base_want(nact_rem, rank_of[b]) : 0;
-                    if (nd_want > 0 || !batch_df2_defer) {
+                    bool slot_bypass = false;
+                    if (sl.df2_bypass.enabled()) {
+                        if (nact_rem == 1) {
+                            const bool was_spec = (A == 1) && (nrow[t] > 1);
+                            slot_bypass = sl.df2_bypass.on_round_committed(was_spec, kp - 1);
+                        } else {
+                            sl.df2_bypass.on_multi_slot();
+                        }
+                    }
+                    if (!slot_bypass && (nd_want > 0 || !batch_df2_defer)) {
                         const int nd_run = nd_want > 0 ? nd_want : (int) strata::core::Dflash2Drafter::kDrafts;
                         if (d.has_deferred() && !d.catch_up(pos[first[t]], err)) {
                             drain_async_commit();
@@ -17640,12 +17711,14 @@ int main(int argc, char** argv) {
                         d.clear_deferred();
                         df2_cands.push_back({t, b, kp, nd_run});
                     } else {
-                        // no spare row for the slot: no draft, no drafter work; the rows' taps wait on the host until spare rows return
-                        float* dst = d.defer_rows(pos[first[t]], kp, err);
-                        if (dst == nullptr || !ver.gather_taps_host(dst, first[t], kp, err)) {
-                            drain_async_commit();
-                            std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
-                            return false;
+                        // no spare row for the slot (or single-slot EWMA bypass): no draft, no drafter GPU work; the rows' taps wait on the host
+                        for (int r = 0; r < kp; ++r) {
+                            float* dst = d.defer_rows(pos[first[t]] + r, 1, err);
+                            if (dst == nullptr || !ver.gather_taps_host(dst, first[t] + r, 1, err)) {
+                                drain_async_commit();
+                                std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
+                                return false;
+                            }
                         }
                         sl.draft_ready = false;
                         sl.n_drafts = 0;
@@ -20138,6 +20211,17 @@ int main(int argc, char** argv) {
                             }
                             if (result == strata::core::ConversationSwap::swapped) {
                                 swapped_parked = true;
+#if defined(STRATA_HAVE_DFLASH2)
+                                if (use_df2 && df2.ring_log_on() && !outgoing.live.ids.empty()) {
+                                    std::string df2_ign;
+                                    (void) df2.context_wait(df2_ign);
+                                    int64_t deepest_ck = -1;
+                                    for (const auto& ck : outgoing.checkpoints)
+                                        if (ck.ids.size() < outgoing.live.ids.size() && (int64_t) ck.ids.size() > deepest_ck)
+                                            deepest_ck = (int64_t) ck.ids.size();
+                                    (void) df2.export_ring_tail(outgoing.df2_ring, outgoing.live.ids.data(), (int64_t) outgoing.live.ids.size(), deepest_ck);
+                                }
+#endif
                                 const size_t snapshot_bytes = outgoing.bytes();
                                 bool stored = false;
                                 try {
@@ -20285,6 +20369,8 @@ int main(int argc, char** argv) {
                 std::printf("ERR the K/V cannot grow to the parked conversation: no VRAM is left\n");
                 return 1;
             }
+            std::vector<uint8_t> restored_df2_ring;
+            std::vector<int32_t> restored_df2_ids;
             if (borrow) {
                 const auto t0 = Clock::now();
                 const strata::core::SavedConversation* donor = conversations.find(parked.serial);   // still parked
@@ -20296,6 +20382,10 @@ int main(int argc, char** argv) {
                     std::printf("ERR restoring a borrowed conversation prefix: %s\n",
                                 err.empty() ? "gone" : err.c_str());
                     return 1;
+                }
+                if (!donor->df2_ring.empty()) {
+                    restored_df2_ring = donor->df2_ring;
+                    restored_df2_ids = donor->live.ids;
                 }
                 // the donor's checkpoints on this prompt's path, copied: the donor keeps its own (the one at
                 // parked.tokens is mounted below, as for any checkpoint resume)
@@ -20365,6 +20455,10 @@ int main(int argc, char** argv) {
                     std::vector<std::vector<strata::core::ConversationKv>> stage_kv;   // every stage's, for its next park
                     for (auto& si : incoming->stage_images) stage_kv.push_back(std::move(si.kv));
                     conversations.retain(std::move(incoming->kv), int64_t(live.size()), std::move(stage_kv), live);
+                }
+                if (!incoming->df2_ring.empty()) {
+                    restored_df2_ring = std::move(incoming->df2_ring);
+                    restored_df2_ids = live;
                 }
                 incoming.reset(); // Running-state/checkpoint copies are no longer needed.
                 lent_slot = -1;   // (the main session holds the parked conversation now)
@@ -20498,8 +20592,17 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
             if (use_df2) {   // the drafter's ring goes on from the live conversation, or starts over (a parked or edited one)
                 std::vector<int32_t> idv(ids.begin(), ids.end());
+                const int64_t df2_res = reread_to > 0 ? 0 : resume;
+                if (df2.ring_log_on() && df2_res > 0 && !restored_df2_ring.empty() &&
+                    !df2.has_ring_coverage(idv.data(), (int64_t) idv.size(), df2_res)) {
+                    if (df2.import_ring_tail(restored_df2_ring.data(), restored_df2_ring.size(),
+                                             restored_df2_ids.data(), (int64_t) restored_df2_ids.size())) {
+                        std::fprintf(stderr, "strata serve: DFlash2: imported persisted ring tail (%.2f MiB) for %lld-token conversation\n",
+                                     (double) restored_df2_ring.size() / 1048576.0, (long long) restored_df2_ids.size());
+                    }
+                }
                 bool cold = false;
-                df2.begin_request(idv.data(), (int64_t) idv.size(), reread_to > 0 ? 0 : resume, &cold);
+                df2.begin_request(idv.data(), (int64_t) idv.size(), df2_res, &cold);
                 if (df2.last_rebuilt > 0)
                     std::fprintf(stderr, "strata serve: DFlash2: %s%lld context rows of the window rebuilt from the drafter's log in %.1f ms%s\n",
                                  df2.last_swapped ? "a parked conversation came back: " : "", (long long) df2.last_rebuilt, df2.last_ms,
@@ -22982,6 +23085,10 @@ int main(int argc, char** argv) {
             };
             // the next round's drafts from the committed rows' taps (DFlash2), as the CLI loop does
             auto draft_df2 = [&](int a_) -> bool {
+                if (df2.has_deferred()) {
+                    if (!df2.catch_up(p, err)) return false;
+                    df2.clear_deferred();
+                }
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                 float pp[strata::core::Dflash2Drafter::kDrafts];
                 const float* tp = df2_win_taps(a_ + 1, err);
@@ -23004,8 +23111,40 @@ int main(int argc, char** argv) {
                 }
                 return true;
             };
+            // STRATA_DF2_BYPASS: defer committed rows' taps to pinned host RAM (zero drafter GPU kernels);
+            // catch_up replays them in batch on the next probe round or at request end.
+            auto defer_df2_rows = [&](int a_) -> bool {
+                for (int i = 0; i <= a_; ++i) {
+                    float* dst = df2.defer_rows(p + i, 1, err);
+                    if (dst == nullptr) {
+                        err.clear();
+                        if (df2.has_deferred()) {
+                            if (!df2.catch_up(p, err)) return false;
+                            df2.clear_deferred();
+                        }
+                        const float* tp = df2_win_taps(a_ + 1, err);
+                        if (tp == nullptr || !df2.context_async(tp, a_ + 1, p, err)) return false;
+                        keep_pending = true;
+                        break;
+                    }
+                    if (!ver.gather_taps_host(dst, i, 1, err)) return false;
+                }
+                if (ss.ple.ready() && ss.ple.table != nullptr) {
+                    int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+                    uint32_t rows16[strata::kernels::PLE_N_HEADS];
+                    int32_t tok = outv[(size_t) a_];
+                    strata::kernels::ngram_rows(&tok, prev, 1, ss.ple.consts, rows16);
+                    ss.ple.table->prefetch_rows(rows16);
+                }
+                return true;
+            };
 #else
             auto draft_df2 = [&](int) -> bool { return false; };
+            auto defer_df2_rows = [&](int) -> bool { return false; };
+#endif
+            strata::spec::Df2BypassState df2_bypass;
+#if defined(STRATA_HAVE_DFLASH2)
+            if (req_df2 && !gated_proposal) df2_bypass.reset(strata::spec::df2_bypass_config_from_env());
 #endif
             if (df2_trace != nullptr) std::fprintf(df2_trace, "# request prompt %lld df2 %d spec %d\n", (long long) n, req_df2 ? 1 : 0, S_mtp);
             while (!pl_ran && !cancelled && produced_n < cap_now()) {
@@ -23020,6 +23159,10 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
                 if (df2_deferred) {   // the draft skipped for a long lookup match: the lookup if the policy takes it, else the draft now (same taps and rows)
                     df2_deferred = false;
+                    if (df2.has_deferred()) {
+                        if (!df2.catch_up(dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                        df2.clear_deferred();
+                    }
                     const int kd = sfx.propose(S_look - 1, sbuf.data());
                     const int md = sfx.last_match();
                     const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
@@ -23034,6 +23177,8 @@ int main(int argc, char** argv) {
                     }
                 }
 #endif
+                const bool df2_bypass_round = req_df2 && !first_window && !dfr_lookup && df2_bypass.skip_verify_drafts();
+                const bool draft_avail = draft_on && !df2_bypass_round;
                 if (gated_proposal) {
                     const int room = (int) std::min<int64_t>(S, o.max_context - p);
                     source_policy.apply_costs(p);   // held round times whose draws are all committed now
@@ -23045,11 +23190,12 @@ int main(int argc, char** argv) {
                     T = proposal.T; from_sfx = proposal.from_sfx;
                     if (first_window && merge_T > 0) T = merge_T;   // STRATA_ADMIT_MERGE_FIRST: the prompt's last tokens ride in this window
                 } else {
-                    T = draft_on ? S_mtp : 1;   // no drafter: one token a round unless a lookup draft fires
-                    {   // the window rule of this request's ACTIVE source (spec/window_rule.hpp), as in the CLI loop: the MTP chain's cost rule
+                    T = draft_avail ? S_mtp : 1;   // no drafter (or bypassed): one token a round unless a lookup draft fires
+                    if (!df2_bypass_round) {   // the window rule of this request's ACTIVE source (spec/window_rule.hpp), as in the CLI loop: the MTP chain's cost rule
                         // and probabilities do not govern DFlash2's candidates, though the MTP may stay loaded beside it
                         strata::spec::WindowRuleIn wr;
                         wr.use_mtp = use_mtp; wr.draft_on = draft_on; wr.df2_active = req_df2; wr.spec_cost = spec_cost; wr.first_window = first_window;
+                        wr.force_min_t2 = req_df2 && df2_bypass.is_probe();
                         wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = req_spec_min_p;
                         wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
 #if defined(STRATA_HAVE_DFLASH2)
@@ -23078,7 +23224,7 @@ int main(int argc, char** argv) {
                             false;
 #endif
                         const bool probabilistic = (use_mtp && !req_df2 && mtp.prob()) || df2_prob_on;
-                        if (k > 0 && (probabilistic || !draft_on || sbuf[0] == drafts[0])) {
+                        if (k > 0 && (probabilistic || !draft_avail || sbuf[0] == drafts[0])) {
                             // a learning stretch may run a longer window than the proposal to time that size: the extra rows repeat the proposal's last
                             // token, which the verifier rejects (a deterministic proposal only: a probabilistic window keeps its own draws)
                             const strata::spec::DraftPolicy::Pick pk = probabilistic
@@ -23095,7 +23241,7 @@ int main(int argc, char** argv) {
                                 if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
                                 T = t;
                             }
-                        } else if (k == 0 && dc_learning && draft_on && !probabilistic && !trace_nopick) {
+                        } else if (k == 0 && dc_learning && draft_avail && !probabilistic && !trace_nopick) {
                             // no proposal at all: a learning stretch may still time a lookup-type window size (every row after the first is filler,
                             // the MTP's own first guess repeated; the verifier rejects them), so that sizes only lookups reach get measured
                             const int s = policy.explore_lookup(std::min<int>(S_look, (int) sbuf.size() + 1));
@@ -23124,7 +23270,7 @@ int main(int argc, char** argv) {
                 if (df2_trace != nullptr) std::copy(drafts.begin(), drafts.begin() + (std::ptrdiff_t) std::min<size_t>(drafts.size(), 8), tr_d.begin());
                 // --lookup-chain: what followed an earlier occurrence of the context + the MTP's drafts, after them
                 int chain_n = 0, cm = 0;
-                if (o.lookup_chain > 0 && !first_window && !from_sfx && T < S) {
+                if (o.lookup_chain > 0 && !first_window && !from_sfx && !df2_bypass_round && T < S) {
                     int csrc = -1;
                     const int nt = chain_tail(sfx, drafts.data(), T - 1, ctail);
                     chain_n = strata::spec::propose_from_sources(lookup_src, ctail.data(), nt, T - 1,
@@ -23152,7 +23298,7 @@ int main(int argc, char** argv) {
 #else
                     false;
 #endif
-                if (dc_learning && draft_on && !first_window && !merged && !from_sfx && chain_n == 0 && !gated_proposal && !(use_mtp && !req_df2 && mtp.prob()) && !df2_prob_win) {
+                if (dc_learning && draft_avail && !first_window && !merged && !from_sfx && chain_n == 0 && !gated_proposal && !(use_mtp && !req_df2 && mtp.prob()) && !df2_prob_win) {
                     const int sx = policy.explore_window(T, std::min<int>(S_mtp, (int) drafts.size() + 1));
                     if (sx > 0 && p + sx <= o.max_context) { T = sx; win_forced = true; }
                 }
@@ -23354,7 +23500,7 @@ int main(int argc, char** argv) {
                 if (gated_proposal) ver.set_spec_proposal(proposal.n_q ? proposal.mu.data() : nullptr, proposal.n_q);
                 else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
 #if defined(STRATA_HAVE_DFLASH2)
-                else if (strata::spec::df2_q_applies(req_df2, df2.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(df2.spec_q(), T_mtp - 1);   // STRATA_DF2_PROB: selector's q lists
+                else if (strata::spec::df2_q_applies(req_df2 && !df2_bypass_round, df2.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(df2.spec_q(), T_mtp - 1);   // STRATA_DF2_PROB: selector's q lists
 #endif
                 const auto decode_pool_fn = (use_mtp && mtp.prob()) || df2_prob_now ? invariant_win_pool_fn : win_pool_fn;
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
@@ -23505,14 +23651,23 @@ int main(int argc, char** argv) {
                 // leave a hole of a + 1 positions behind it, which a later turn that resumes after this one finds blank (and cannot rebuild). Update them now.
                 static const bool df2_end_update = std::getenv("STRATA_DF2_END_UPDATE") == nullptr || std::getenv("STRATA_DF2_END_UPDATE")[0] != '0';   // =0: the pre-fix behaviour (diagnostics)
                 if (df2_end_update && use_df2 && req_df2 && !merged && (eos || produced_n >= cap_now())) {
+                    if (df2.has_deferred()) {
+                        if (!df2.catch_up(p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                        df2.clear_deferred();
+                    }
                     const float* tp_end = df2_win_taps(a + 1, err);   // (on a layer split: every stage's taps gathered onto the drafter's card)
                     if (tp_end == nullptr || !df2.context(tp_end, a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                 }
 #endif
+                const bool was_df2_spec = req_df2 && !initial_round && !merged && !from_sfx && !df2_bypass_round && T_mtp > 1;
+                const bool df2_skip_draft = (req_df2 && !merged && !eos && produced_n < cap_now() && df2_bypass.enabled())
+                                                ? df2_bypass.on_round_committed(was_df2_spec, a)
+                                                : false;
                 const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
                 const bool drafted = !draft_on || eos || produced_n >= cap_now() ||
-                                     (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
-                                                                               nullptr, gated_proposal ? &generation : nullptr));
+                                     (req_df2 ? (df2_skip_draft ? defer_df2_rows(a) : ((!merged && defer_df2(a)) || draft_df2(a)))
+                                              : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
+                                                               nullptr, gated_proposal ? &generation : nullptr));
                 {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
@@ -23595,6 +23750,20 @@ int main(int argc, char** argv) {
             // (a --batch admission is a GEN of one token whose hold may be that one token: the slot must not start then)
             if (hold_on && std::strcmp(finish, "length") == 0 && produced_n >= req_hold_n && (produced_n < max_new || admit_slot >= 0)) finish = "hold";
             if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
+#if defined(STRATA_HAVE_DFLASH2)
+            if (use_df2 && df2.has_deferred()) {
+                if (std::strcmp(finish, "nonfinite") != 0 && !df2.catch_up(df2.deferred_hi(), err)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    return 1;
+                }
+                df2.clear_deferred();
+            }
+            if ((dec_timing || df2_bypass.cfg.log) && df2_bypass.total_bypassed > 0)
+                std::fprintf(stderr, "strata df2_bypass: bypassed=%lld probes=%lld probe_hits=%lld entries=%lld (tokens=%lld rounds=%lld)\n",
+                             (long long) df2_bypass.total_bypassed, (long long) df2_bypass.total_probes,
+                             (long long) df2_bypass.total_probe_hits, (long long) df2_bypass.total_entries,
+                             (long long) produced_n, (long long) (rounds - rounds_at_start));
+#endif
             const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
             dc_last_end = Clock::now();   // the busy run goes on when the next request starts within CostLearner::kIdleS of this
             if (use_df2 && o.draft_auto && bandit_key != 0 && produced_n >= 48 && decode_ms > 0.0) {
@@ -24008,6 +24177,7 @@ int main(int argc, char** argv) {
                         for (int j = 0; j < strata::core::Dflash2Drafter::kDrafts && j < (int) sl.draft.size(); ++j) { sl.draft[(size_t) j] = dd[j]; sl.dprob[(size_t) j] = pp[j]; }
                         sl.n_drafts = strata::core::Dflash2Drafter::kDrafts;
                         sl.draft_ready = true;
+                        sl.df2_bypass.reset(strata::spec::df2_bypass_config_from_env());
                     } else
 #endif
                     if (batch_mtp) {

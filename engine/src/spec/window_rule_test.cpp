@@ -103,6 +103,66 @@ int main() {
         check(!mtp_q_applies(true, false, false, false, false, 4), "greedy / mode off: no q");
         check(!mtp_q_applies(false, false, true, false, false, 4), "no MTP: no q");
     }
+    {   // 4. force_min_t2 (DFlash2 bypass probe) and Df2BypassState
+        const float low_p[8] = {0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f};
+        WindowRuleIn in;
+        in.draft_on = true; in.df2_active = true; in.cap = 8; in.start = 8; in.draft_conf = 0.35; in.dprob = low_p;
+        in.force_min_t2 = true;
+        check(choose_window(in) == 2, "DFlash2 probe force_min_t2=true keeps T >= 2 even when dprob[0] < draft_conf");
+        in.cap = 1; in.start = 1;
+        check(choose_window(in) == 1, "DFlash2 probe force_min_t2=true still respects cap == 1");
+
+        Df2BypassConfig cfg;
+        cfg.enabled = false;
+        Df2BypassState st;
+        st.reset(cfg);
+        bool any_skip = false;
+        for (int i = 0; i < 30; ++i) any_skip = any_skip || st.on_round_committed(true, 0);
+        check(!any_skip && st.total_bypassed == 0, "Df2BypassState disabled: never bypasses");
+
+        // High-acceptance code (avg 3-4 tok/round) with a brief 3-round cold dip must NOT falsely bypass
+        cfg.enabled = true;
+        cfg.min_tpr = 1.42;
+        cfg.consec = 3;
+        cfg.probe_every = 12;
+        cfg.probe_max = 24;
+        cfg.alpha = 0.25;
+        cfg.warmup_rounds = 2;
+        st.reset(cfg);
+        for (int i = 0; i < 12; ++i) check(!st.on_round_committed(true, 3), "code stretch stays active");
+        for (int i = 0; i < 3; ++i) (void) st.on_round_committed(true, 0);
+        for (int i = 0; i < 6; ++i) (void) st.on_round_committed(true, 2);
+        check(st.total_entries == 0 && st.total_bypassed == 0, "code with brief 3-zero dip never triggers bypass");
+
+        // High-entropy prose: enters bypass, probes after probe_every, backs off to probe_max on 2nd failed probe
+        st.reset(cfg);
+        int entered_at = -1;
+        for (int i = 0; i < 10; ++i) {
+            if (st.on_round_committed(true, 0)) { entered_at = i; break; }
+        }
+        check(entered_at == 3 && st.total_entries == 1 && st.skip_verify_drafts(), "prose enters bypass after warmup + consec low rounds");
+        // 11 bypassed rounds stay bypassed; 12th schedules a probe (returns false, is_probe() true)
+        bool stay_ok = true;
+        for (int i = 0; i < 11; ++i) stay_ok = stay_ok && st.on_round_committed(false, 0) && st.skip_verify_drafts();
+        check(stay_ok, "stays bypassed for probe_every - 1 rounds");
+        check(!st.on_round_committed(false, 0) && !st.skip_verify_drafts() && st.is_probe(), "probe_every-th bypassed round schedules probe");
+        // Probe #1 fails (accepted == 0): stays bypassed, cur_probe_every still 12
+        check(st.on_round_committed(true, 0) && st.skip_verify_drafts() && st.total_probes == 1 && st.cur_probe_every == 12, "first failed probe keeps probe_every");
+        for (int i = 0; i < 11; ++i) (void) st.on_round_committed(false, 0);
+        check(!st.on_round_committed(false, 0) && st.is_probe(), "second probe scheduled");
+        // Probe #2 fails -> backs off to 24
+        check(st.on_round_committed(true, 0) && st.skip_verify_drafts() && st.cur_probe_every == 24, "two failed probes back off to probe_max=24");
+        for (int i = 0; i < 23; ++i) (void) st.on_round_committed(false, 0);
+        check(!st.on_round_committed(false, 0) && st.is_probe(), "backed-off probe fires after 24 rounds");
+        // Prose -> code transition: probe hits accepted == 3 -> exits bypass and resets probe interval
+        check(!st.on_round_committed(true, 3) && !st.skip_verify_drafts() && !st.bypassed && st.total_probe_hits == 1 && st.cur_probe_every == 12,
+              "strong probe hit exits bypass immediately and resets backoff");
+        // Multi-slot cleanly leaves bypass
+        for (int i = 0; i < 10; ++i) (void) st.on_round_committed(true, 0);
+        check(st.bypassed, "re-entered bypass before multi-slot check");
+        st.on_multi_slot();
+        check(!st.bypassed && !st.skip_verify_drafts() && !st.is_probe(), "on_multi_slot leaves bypass cleanly");
+    }
     std::printf("%s\n", g_fail == 0 ? "window_rule_test: ok" : "window_rule_test: FAILED");
     return g_fail == 0 ? 0 : 1;
 }
