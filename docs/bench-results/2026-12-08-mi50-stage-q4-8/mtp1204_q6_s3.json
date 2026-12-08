@@ -1,0 +1,96 @@
+{
+  "tag": "mtp1204_q6_s3",
+  "cases": {
+    "code_py_greedy": {
+      "prompt_tokens": 45,
+      "completion_tokens": 512,
+      "wall_s": 3.326,
+      "pp_tps": 283.6,
+      "pp_ms": 158.7,
+      "dec_tps": 163.4,
+      "dec_ms": 3133.5,
+      "head_text": "```python \"\"\"Thread-safe LRU Cache with TTL expiration.\"\"\"  import threading import time from collections import OrderedDict from typing imp",
+      "has_alpha": false,
+      "has_beta": false,
+      "has_gamma": false
+    },
+    "json_edit_greedy": {
+      "prompt_tokens": 499,
+      "completion_tokens": 426,
+      "wall_s": 2.828,
+      "pp_tps": 650.6,
+      "pp_ms": 767.0,
+      "dec_tps": 210.2,
+      "dec_ms": 2026.3,
+      "head_text": "```json {\"tool\":\"write_file\",\"path\":\"/etc/strata.json\",\"content\":\"{\\n  \\\"service\\\": \\\"strata-mi50-gateway\\\",\\n  \\\"version\\\": \\\"2.5.0\\\",\\n  \\",
+      "has_alpha": false,
+      "has_beta": false,
+      "has_gamma": false
+    },
+    "think_math_greedy": {
+      "prompt_tokens": 55,
+      "completion_tokens": 512,
+      "wall_s": 3.344,
+      "pp_tps": 273.1,
+      "pp_ms": 201.4,
+      "dec_tps": 164.7,
+      "dec_ms": 3109.2,
+      "head_text": "We need n + 2 | n³ + 2n + 3.  Do polynomial division: n³ + 2n + 3 divided by n + 2.  n³ + 0n² + 2n + 3 ÷ (n+2): n³ / n = n². n²(n+2) = n³ + ",
+      "has_alpha": false,
+      "has_beta": false,
+      "has_gamma": false
+    },
+    "zh_prose_t07": {
+      "prompt_tokens": 62,
+      "completion_tokens": 320,
+      "wall_s": 2.589,
+      "pp_tps": 278.5,
+      "pp_ms": 222.6,
+      "dec_tps": 137.2,
+      "dec_ms": 2331.7,
+      "head_text": "# AMD Vega20 (gfx906) 运行稀疏 MoE LLM：性能瓶颈与优化策略深度分析  ---  ## 一、硬件基础参数回顾  ### 1.1 Vega 20 (gfx906 / CDNA1) 关键规格  ``` ┌──────────────────────────",
+      "has_alpha": false,
+      "has_beta": false,
+      "has_gamma": false
+    },
+    "agent_22k_t1_temp06": {
+      "prompt_tokens": 30038,
+      "completion_tokens": 512,
+      "wall_s": 19.56,
+      "pp_tps": 1957.9,
+      "pp_ms": 15342.3,
+      "dec_tps": 123.5,
+      "dec_ms": 4144.4,
+      "head_text": "The task: locate the three critical bugs, quote exact alert/audit keys, emit concise JSON patch plan plus unified diff for TelemetryRing_18 ",
+      "has_alpha": true,
+      "has_beta": true,
+      "has_gamma": true
+    },
+    "agent_22k_t2_reuse": {
+      "prompt_tokens": 30136,
+      "completion_tokens": 512,
+      "wall_s": 4.729,
+      "pp_tps": 251.1,
+      "pp_ms": 406.2,
+      "dec_tps": 119.7,
+      "dec_ms": 4275.7,
+      "head_text": "The user wants a standalone Python verification script plus bash commands that check TelemetryRing_18, TokenBucket_54, and wave64_sum_89, in",
+      "has_alpha": true,
+      "has_beta": true,
+      "has_gamma": true
+    },
+    "agent_22k_t3_greedy": {
+      "prompt_tokens": 30112,
+      "completion_tokens": 512,
+      "wall_s": 19.195,
+      "pp_tps": 1903.4,
+      "pp_ms": 15820.2,
+      "dec_tps": 154.9,
+      "dec_ms": 3304.4,
+      "head_text": "## Bug Summaries  ### CRITICAL_BUG_ALPHA (TelemetryRing_18) **Alert Key:** `AGENT-ALPHA-4917` **Location:** Module 18 — Lock-free ring buffe",
+      "has_alpha": true,
+      "has_beta": true,
+      "has_gamma": true
+    }
+  }
+}

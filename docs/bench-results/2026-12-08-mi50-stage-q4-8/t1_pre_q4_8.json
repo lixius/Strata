@@ -1,0 +1,47 @@
+{
+  "tag": "t1_pre_q4_8",
+  "cases": {
+    "zh_tech_t1_s42": {
+      "wall_s": 3.45,
+      "prompt_tokens": 63,
+      "completion_tokens": 512,
+      "head": "The user asks for an in-depth technical analysis in Chinese about running sparse MoE models on AMD M"
+    },
+    "zh_tech_t1_s123": {
+      "wall_s": 3.447,
+      "prompt_tokens": 63,
+      "completion_tokens": 512,
+      "head": "The user asks in Chinese for a deep analysis of AMD MI50 (gfx906) running sparse MoE models: memory "
+    },
+    "code_py_t1_s42": {
+      "wall_s": 3.87,
+      "prompt_tokens": 46,
+      "completion_tokens": 512,
+      "head": "The user wants a complete, production-quality Python implementation of a thread-safe LRU cache with "
+    },
+    "math_t1_s42": {
+      "wall_s": 2.094,
+      "prompt_tokens": 52,
+      "completion_tokens": 512,
+      "head": "We need to find all integers $n$ such that $(n+2) \\mid (n^3 + 2n + 3)$.  Standard approach: reduce $"
+    },
+    "long_t1_t1_s42": {
+      "wall_s": 13.309,
+      "prompt_tokens": 19171,
+      "completion_tokens": 512,
+      "head": "The user wants me to find the three CRITICAL_BUG markers in the code, list alert key, module name, r"
+    },
+    "long_t1_reuse_s42": {
+      "wall_s": 3.948,
+      "prompt_tokens": 19257,
+      "completion_tokens": 512,
+      "head": "The user wants a complete regression test script covering the three bugs' concurrency and clock-roll"
+    },
+    "long_t06_s42": {
+      "wall_s": 3.754,
+      "prompt_tokens": 19171,
+      "completion_tokens": 512,
+      "head": "The user wants me to find three CRITICAL_BUG markers in the code, list the alert key, module name, r"
+    }
+  }
+}
