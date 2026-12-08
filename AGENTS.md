@@ -103,16 +103,20 @@ follow it whether a person or an agent writes the text. The short version:
 This personal fork maintains deep AMD Instinct MI50 (`gfx906`, 32 GiB HBM2) optimizations for `Qwen4-35B-A3B` (`q4_lite`, `UD-Q5_K_XL` + DFlash2) on branch `mi50`. See **[docs/MI50_QWEN4_35B.md](docs/MI50_QWEN4_35B.md)** for full history, ELF audits, and pitfalls.
 
 - **Environment & tooling**: Remote MI50 host is `ubuntu@192.168.98.111` (passwordless SSH alias `mi50`), container `strata714`, repo `/home/ubuntu/mi50-rocm/Strata-mi50-q4`, build dir `build-q4lite-mi50`. Use **`./deploy/mi50/dev-mi50.sh`** (`status`, `sync`, `snapshot`, `build`, `audit`, `parity`, `bench`, `deploy`, `rollback`) instead of ad-hoc commands. Never store plaintext credentials in repo files.
-- **Git & branch hygiene**:
-  - Keep `mi50` always buildable and production-ready; develop risky experiments on `exp/<name>` branches first.
+- **Git, modularity & branch hygiene**:
+  - **Always branch before optimizing**: Keep `mi50` always buildable and production-ready. Before starting any new optimization round, branch off `mi50` onto `exp/<name>` (e.g. `exp/q4-9`), and merge back to `mi50` only after all gates pass (if negative or regressed, drop the branch and log the lesson in the pitfalls section).
   - **Never `git push`** without explicit user instruction.
-  - Prefer placing new `gfx906`-only kernels in dedicated `.cuh` headers with thin `#if defined(STRATA_HIP_GFX906)` hooks inside upstream files (`native_mmvq.cu`, `iq_kernels.cu`, `verify.cpp`) to minimize upstream merge conflicts and keep `flash_next` + non-`gfx906` builds green.
-  - Gate every new optimization behind an opt-out environment variable (feature flag) for rapid A/B bisection and emergency bypass.
+  - **Dedicated `.cuh` + thin hooks**: Place new `gfx906`-only kernels in dedicated `.cuh` headers (e.g. `engine/src/kernels/cuda/gfx906_*.cuh`) with thin `#if defined(STRATA_HIP_GFX906)` hooks inside upstream files (`native_mmvq.cu`, `iq_kernels.cu`, `verify.cpp`) to minimize upstream merge conflicts and keep `flash_next` + non-`gfx906` builds green.
+  - **Feature flag every optimization**: Gate every new optimization behind an opt-out environment variable for rapid A/B bisection and emergency bypass.
 - **Mandatory quality gates before deploying a kernel change**:
   1. **Snapshot baseline first**: `./deploy/mi50/dev-mi50.sh snapshot` saves `strata.last_good` for apples-to-apples A/B and instant rollback.
   2. **ELF 0-spill gate**: `./deploy/mi50/dev-mi50.sh audit` (`deploy/mi50/elf-audit-gfx906.py`) must pass with `0 B` spill on all protected `gfx906` hot kernels.
   3. **Accuracy / parity**: `./deploy/mi50/dev-mi50.sh parity` (`mmvq_multi_parity`, `native_grouped_parity`) must report `0` failures.
   4. **Paired benchmarks (including daily `temp=1.0`)**: Do not rely on single non-greedy samples. Run `./deploy/mi50/dev-mi50.sh bench short24` / `long8` / `suite7` (fixed-seed `temp=1.0, top_p=0.95` + greedy) and verify both `tok/s` and `ms/round` without acceptance-rate regression.
+- **End-of-round documentation & archival (mandatory)**:
+  - At the end of every optimization round, update **[docs/MI50_QWEN4_35B.md](docs/MI50_QWEN4_35B.md)** with the stage summary, ELF audit, paired benchmark results, and any new pitfalls/dead-ends.
+  - Archive the benchmark scripts and raw JSON results under `docs/bench-results/<YYYY-MM-DD>-mi50-<stage>/` (do not commit raw multi-MB `.log` files).
+  - After deploying a verified round, run `./deploy/mi50/dev-mi50.sh snapshot` to update `strata.last_good` and tag the milestone locally (e.g. `mi50-stage-q4-9`).
 - **Production `:8082` & SSD conversation cache protection (critical)**:
   - Production runs `--preset q5-prod` (`q5-p2-512k`, `0.0.0.0:8082`, `CONV_CACHE_MIB=36864`, `CONV_CACHE_MIN_FREE_MIB=8192`, `CONV_CACHE_MIN_TOKENS=1024`) with a persistent **~22.8 GiB SSD conversation cache** (`123+` conversations).
   - **Never touch or write to the SSD spill cache during benchmarks**: isolated `:8089` runs must always set `CONV_SPILL_MIB=0 CONV_SPILL_PERSIST=0`.
