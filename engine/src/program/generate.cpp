@@ -16227,6 +16227,14 @@ int main(int argc, char** argv) {
                 if (!l.empty() && l.back() == '\r') l.pop_back();
                 if (l == "STOP") { st->stop_req.store(true); g_prompt_stop_req.store(true); continue; }
                 std::lock_guard<std::mutex> lk(st->mu);
+                // a STOP read before this request's line is stale; one read after it is for it.  Cleared here, in
+                // order: the main loop cleared it only after popping the line (and a profile save, a VRAM query), so
+                // a STOP the server sent in between was lost and the request ran to max_new.  A BGEN is not cleared
+                // here: in --batch it can be queued while another slot's admission is being stopped
+                if (l.rfind("GEN ", 0) == 0 || l.rfind("GENI ", 0) == 0) {
+                    st->stop_req.store(false);
+                    g_prompt_stop_req.store(false);
+                }
                 st->lines.push_back(std::move(l));
                 st->cv.notify_one();
             }
@@ -18992,8 +19000,20 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            stop_req.store(false);   // a STOP that arrived between requests is stale
-            g_prompt_stop_req.store(false);   // the prompt read's cancel flag resets with it (#962/#3675)
+            // a STOP that arrived between requests is stale.  A GEN / GENI line had it cleared as it was queued (one
+            // sent after it is for it); a BGEN (admit_slot set) and every other line are cleared here as before, unless
+            // a GEN / GENI already waits behind this line (SAVE, GEN, STOP all read before SAVE is handled): its STOP is
+            // then in the flags.  Checked and cleared under the reader's lock, so a GEN it queues now is seen or comes after
+            {
+                std::lock_guard<std::mutex> lk(in_mu);
+                bool gen_waits = false;
+                for (const std::string& q : in_lines)
+                    if (q.rfind("GEN ", 0) == 0 || q.rfind("GENI ", 0) == 0) { gen_waits = true; break; }
+                if (!gen_waits && (admit_slot >= 0 || (line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0))) {
+                    stop_req.store(false);
+                    g_prompt_stop_req.store(false);   // the prompt read's cancel flag resets with it (#962/#3675)
+                }
+            }
             err.clear();
             // Disk sessions: SAVE <path> | RESTORE <path>, between requests (the path runs to the end of the line,
             // UTF-8).  The file holds what a parked conversation holds (conversation_file.hpp).  Answers: SAVED /
@@ -20403,8 +20423,18 @@ int main(int argc, char** argv) {
             if (borrow) {
                 const auto t0 = Clock::now();
                 const strata::core::SavedConversation* donor = conversations.find(parked.serial);   // still parked
-                if (donor == nullptr ||
-                    strata::core::conversation_snapshot_restore_prefix(*donor, parked.tokens, ss, g,
+                // #7648: the donor can be dropped between the check above and this line - the outgoing conversation's
+                // park drops the copies this request supersedes (drop_superseded), and only one of that park's paths
+                // guards this one (borrow && !keep_branch && park_worth).  That first check already treats a donor that
+                // is not there as a miss ("cannot borrow from a parked conversation (gone)"); this second decision
+                // point now agrees with it - it used to ask the restore of a nullptr donor, which ended the engine.
+                if (donor == nullptr) {
+                    std::fprintf(stderr, "strata serve: conversation cache: cannot borrow from a parked conversation "
+                                         "(gone); prefilling plainly\n");
+                    borrow = false;
+                    err.clear();
+                } else {
+                if (strata::core::conversation_snapshot_restore_prefix(*donor, parked.tokens, ss, g,
                                                                        use_mtp ? &mtp.kv_state() : nullptr, err) !=
                         strata::core::ConversationRestore::restored) {
                     // validated above and guarded while parking: a failure here is fatal, as for a whole restore
@@ -20431,6 +20461,7 @@ int main(int argc, char** argv) {
                              "conversation, which stays parked, in %.1f ms; parked=%zu bytes=%zu borrowed=%zu\n",
                              (long long) resume, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes(), conversations.borrowed());
+                }
             }
             if (incoming) {
                 const auto t0 = swapped_parked ? swap_t0 : Clock::now();

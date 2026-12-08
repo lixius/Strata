@@ -768,7 +768,9 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     const unsigned max_thr = std::thread::hardware_concurrency();
     const unsigned n_thr = (impl_->data != nullptr && n >= 2048 && max_thr > 1) ? std::min(8u, max_thr) : 1u;
     if (n_thr > 1u) {
-        const bool in_ram = impl_->locked || impl_->faulted;
+        // Only a LOCKED table is sure to be in RAM (#7930). One touched at open but not locked is reclaimable;
+        // keep WILLNEED hints for unlocked tables so pages evicted during expert fill do not suffer major faults.
+        const bool in_ram = impl_->locked;
         const uint8_t* data = impl_->data;
         const uint64_t n_rows = impl_->n_rows;
         const size_t rb = impl_->rb;
