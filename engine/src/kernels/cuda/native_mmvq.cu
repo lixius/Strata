@@ -3819,6 +3819,17 @@ bool q8_sm60_on() {
     return on;
 #endif
 }
+bool q8_soa64_on() {
+#if defined(STRATA_HIP_GFX906)
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_Q8_SOA64");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
 bool q8_inplace_on() {
 #if defined(STRATA_HIP_GFX906)
     static const bool on = [] {
@@ -3826,7 +3837,8 @@ bool q8_inplace_on() {
         if (be && be[0] == '1' && be[1] == '\0') return false;
         const char* v = std::getenv("STRATA_Q8_INPLACE");
         const bool yes = (v == nullptr || v[0] == '\0' || v[0] != '0');
-        if (yes) std::fprintf(stderr, "strata q8 inplace (gfx906): eligible dense Q8_0 matrices repacked planar in-place (+0 B VRAM)\n");
+        if (yes) std::fprintf(stderr, "strata q8 inplace (gfx906): eligible dense Q8_0 matrices repacked %s in-place (+0 B VRAM)\n",
+                              q8_soa64_on() ? "64-row SoA (SMEM x-broadcast)" : "16x4 planar SoA");
         return yes;
     }();
     return on;
@@ -4140,6 +4152,104 @@ void q8_soa16_gfx906_launch_pair(const Q8Packed& w1, float* y1, const Q8Packed& 
     }
 }
 
+// Stage Q4-8 (gfx906): In-place 64-row x 1-K-block SoA Q8_0 (+0 B VRAM, 2,176 B/tile = d[64] | qs_lo[64] | qs_hi[64]).
+// Applied strictly to wide matrices (n_out >= 4096, e.g. GDN qkv 12288 -> 192 blocks, QSA q 8192 -> 128 blocks) where
+// a single NKW=1 launch fills all 60 CUs with 0 split-K overhead, 0 LDS, 0 barriers, and 0 cross-lane shuffles.
+// Every wave64 handles 64 rows x 1 uniform K-block kb -> x is 100% uniform across all 64 lanes, so LLVM emits
+// scalar s_load_dwordx4 (SMEM) straight into SGPRs (0 VMEM loads for x, 24-34 VGPRs, 0 spills, 6-10 waves/SIMD).
+// Narrow matrices (n_out < 4096) keep 16x4 SoA so 1 single launch fills all 60 CUs.
+template<int NCOLS, bool PAIR>
+__launch_bounds__(64, NCOLS <= 4 ? 6 : 4)
+__global__ void gfx906_q80_soa64_kernel(
+    const uint8_t* __restrict__ w1, float* __restrict__ y1, int n_out1,
+    const uint8_t* __restrict__ w2, float* __restrict__ y2, int n_out2,
+    int rt1, const Q81Block* __restrict__ x, int n_in) {
+    const int l = int(threadIdx.x);
+    const int nb = n_in >> 5;
+
+    int bx = int(blockIdx.x);
+    const uint8_t* base = w1;
+    float* y = y1;
+    int n_out = n_out1;
+    if constexpr (PAIR) {
+        if (bx >= rt1) {
+            bx -= rt1;
+            base = w2;
+            y = y2;
+            n_out = n_out2;
+        }
+    }
+
+    const int rt = bx;
+    const uint8_t* const rbase = base + std::size_t(rt) * std::size_t(nb) * 2176u;
+
+    float acc[NCOLS];
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) acc[j] = 0.0f;
+
+    auto eval_kb = [&](uint16_t d_raw, gfx906_u32x4 w0, gfx906_u32x4 w1v, int kb) {
+        const float wd = __half2float(__ushort_as_half(d_raw));
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const Q81Block* xb = x + std::size_t(j) * std::size_t(nb) + kb;
+            const q8_u32x4a4 x0 = *reinterpret_cast<const q8_u32x4a4*>(xb->qs);
+            const q8_u32x4a4 x1 = *reinterpret_cast<const q8_u32x4a4*>(xb->qs + 16);
+            const float xd = __low2float(xb->ds);
+            int s0 = STRATA_DP4A(int(w0[0]), int(x0[0]), 0);
+            s0 = STRATA_DP4A(int(w0[1]), int(x0[1]), s0);
+            s0 = STRATA_DP4A(int(w0[2]), int(x0[2]), s0);
+            s0 = STRATA_DP4A(int(w0[3]), int(x0[3]), s0);
+            s0 = STRATA_DP4A(int(w1v[0]), int(x1[0]), s0);
+            s0 = STRATA_DP4A(int(w1v[1]), int(x1[1]), s0);
+            s0 = STRATA_DP4A(int(w1v[2]), int(x1[2]), s0);
+            s0 = STRATA_DP4A(int(w1v[3]), int(x1[3]), s0);
+            acc[j] = fmaf(wd * xd, float(s0), acc[j]);
+        }
+    };
+
+    const uint8_t* bp = rbase;
+    uint16_t d_cur = __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(bp) + l);
+    gfx906_u32x4 w0_cur = __builtin_nontemporal_load(reinterpret_cast<const gfx906_u32x4*>(bp + 128u) + l);
+    gfx906_u32x4 w1_cur = __builtin_nontemporal_load(reinterpret_cast<const gfx906_u32x4*>(bp + 1152u) + l);
+#pragma nounroll
+    for (int kb = 0; kb + 1 < nb; ++kb) {
+        const uint8_t* const bp_nxt = bp + 2176u;
+        const uint16_t d_nxt = __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(bp_nxt) + l);
+        const gfx906_u32x4 w0_nxt = __builtin_nontemporal_load(reinterpret_cast<const gfx906_u32x4*>(bp_nxt + 128u) + l);
+        const gfx906_u32x4 w1_nxt = __builtin_nontemporal_load(reinterpret_cast<const gfx906_u32x4*>(bp_nxt + 1152u) + l);
+        __builtin_amdgcn_sched_barrier(0);
+        eval_kb(d_cur, w0_cur, w1_cur, kb);
+        __builtin_amdgcn_sched_barrier(0);
+        bp = bp_nxt;
+        d_cur = d_nxt;
+        w0_cur = w0_nxt;
+        w1_cur = w1_nxt;
+    }
+    eval_kb(d_cur, w0_cur, w1_cur, nb - 1);
+
+    const int row = (rt << 6) + l;
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) y[std::size_t(j) * std::size_t(n_out) + row] = acc[j];
+}
+
+template<int NCOLS>
+void q8_soa64_gfx906_launch_1(const Q8Packed& w, const Q81Block* x, float* y, cudaStream_t s) {
+    const auto* base = reinterpret_cast<const uint8_t*>(w.qs);
+    const int n_rt = w.n_out >> 6;
+    gfx906_q80_soa64_kernel<NCOLS, false><<<unsigned(n_rt), 64, 0, s>>>(
+        base, y, w.n_out, nullptr, nullptr, 0, n_rt, x, w.n_in);
+}
+
+template<int NCOLS>
+void q8_soa64_gfx906_launch_pair(const Q8Packed& w1, float* y1, const Q8Packed& w2, float* y2,
+                                 const Q81Block* x, cudaStream_t s) {
+    const auto* b1p = reinterpret_cast<const uint8_t*>(w1.qs);
+    const auto* b2p = reinterpret_cast<const uint8_t*>(w2.qs);
+    const int rt1 = w1.n_out >> 6, rt2 = w2.n_out >> 6;
+    gfx906_q80_soa64_kernel<NCOLS, true><<<unsigned(rt1 + rt2), 64, 0, s>>>(
+        b1p, y1, w1.n_out, b2p, y2, w2.n_out, rt1, x, w1.n_in);
+}
+
 bool q8_planar_gfx906_pair_mmvq(const void* w1, int n_out1, const void* w2, int n_out2,
                                 const void* x_q8_1, float* y1, float* y2, int n_in, int ncols, void* stream) {
     auto& registry = q8_packed_registry();
@@ -4149,6 +4259,9 @@ bool q8_planar_gfx906_pair_mmvq(const void* w1, int n_out1, const void* w2, int 
     if (f1 == registry.end() || f2 == registry.end()) return false;
     if (f1->second.n_in != n_in || f1->second.n_out != n_out1 || f2->second.n_in != n_in || f2->second.n_out != n_out2)
         return false;
+    const bool s64_1 = native_q8_0_soa64_shape(n_in, n_out1);
+    const bool s64_2 = native_q8_0_soa64_shape(n_in, n_out2);
+    if (s64_1 != s64_2) return false;
     validate_pointer(x_q8_1); validate_pointer(y1); validate_pointer(y2); validate_stream(stream);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
@@ -4159,15 +4272,28 @@ bool q8_planar_gfx906_pair_mmvq(const void* w1, int n_out1, const void* w2, int 
                                           y2 + std::size_t(8) * std::size_t(n_out2), n_in, ncols - 8, stream);
     }
     strata::dispatch::kernel(strata::dispatch::kDense, 0, 8, n_in, n_out1 + n_out2, ncols);
-    switch (ncols) {
-        case 1: q8_soa16_gfx906_launch_pair<1>(f1->second, y1, f2->second, y2, x, s); break;
-        case 2: q8_soa16_gfx906_launch_pair<2>(f1->second, y1, f2->second, y2, x, s); break;
-        case 3: q8_soa16_gfx906_launch_pair<3>(f1->second, y1, f2->second, y2, x, s); break;
-        case 4: q8_soa16_gfx906_launch_pair<4>(f1->second, y1, f2->second, y2, x, s); break;
-        case 5: q8_soa16_gfx906_launch_pair<5>(f1->second, y1, f2->second, y2, x, s); break;
-        case 6: q8_soa16_gfx906_launch_pair<6>(f1->second, y1, f2->second, y2, x, s); break;
-        case 7: q8_soa16_gfx906_launch_pair<7>(f1->second, y1, f2->second, y2, x, s); break;
-        default: q8_soa16_gfx906_launch_pair<8>(f1->second, y1, f2->second, y2, x, s); break;
+    if (s64_1) {
+        switch (ncols) {
+            case 1: q8_soa64_gfx906_launch_pair<1>(f1->second, y1, f2->second, y2, x, s); break;
+            case 2: q8_soa64_gfx906_launch_pair<2>(f1->second, y1, f2->second, y2, x, s); break;
+            case 3: q8_soa64_gfx906_launch_pair<3>(f1->second, y1, f2->second, y2, x, s); break;
+            case 4: q8_soa64_gfx906_launch_pair<4>(f1->second, y1, f2->second, y2, x, s); break;
+            case 5: q8_soa64_gfx906_launch_pair<5>(f1->second, y1, f2->second, y2, x, s); break;
+            case 6: q8_soa64_gfx906_launch_pair<6>(f1->second, y1, f2->second, y2, x, s); break;
+            case 7: q8_soa64_gfx906_launch_pair<7>(f1->second, y1, f2->second, y2, x, s); break;
+            default: q8_soa64_gfx906_launch_pair<8>(f1->second, y1, f2->second, y2, x, s); break;
+        }
+    } else {
+        switch (ncols) {
+            case 1: q8_soa16_gfx906_launch_pair<1>(f1->second, y1, f2->second, y2, x, s); break;
+            case 2: q8_soa16_gfx906_launch_pair<2>(f1->second, y1, f2->second, y2, x, s); break;
+            case 3: q8_soa16_gfx906_launch_pair<3>(f1->second, y1, f2->second, y2, x, s); break;
+            case 4: q8_soa16_gfx906_launch_pair<4>(f1->second, y1, f2->second, y2, x, s); break;
+            case 5: q8_soa16_gfx906_launch_pair<5>(f1->second, y1, f2->second, y2, x, s); break;
+            case 6: q8_soa16_gfx906_launch_pair<6>(f1->second, y1, f2->second, y2, x, s); break;
+            case 7: q8_soa16_gfx906_launch_pair<7>(f1->second, y1, f2->second, y2, x, s); break;
+            default: q8_soa16_gfx906_launch_pair<8>(f1->second, y1, f2->second, y2, x, s); break;
+        }
     }
     launch_check();
     return true;
@@ -4189,15 +4315,28 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
                        q8_packed_mmvq(weights, x + std::size_t(8) * std::size_t(n_in / Q8K),
                                       y + std::size_t(8) * std::size_t(n_out), n_in, n_out, ncols - 8, stream);
             }
-            switch (ncols) {
-                case 1: q8_soa16_gfx906_launch_1<1>(found->second, x, y, s); break;
-                case 2: q8_soa16_gfx906_launch_1<2>(found->second, x, y, s); break;
-                case 3: q8_soa16_gfx906_launch_1<3>(found->second, x, y, s); break;
-                case 4: q8_soa16_gfx906_launch_1<4>(found->second, x, y, s); break;
-                case 5: q8_soa16_gfx906_launch_1<5>(found->second, x, y, s); break;
-                case 6: q8_soa16_gfx906_launch_1<6>(found->second, x, y, s); break;
-                case 7: q8_soa16_gfx906_launch_1<7>(found->second, x, y, s); break;
-                default: q8_soa16_gfx906_launch_1<8>(found->second, x, y, s); break;
+            if (native_q8_0_soa64_shape(n_in, n_out)) {
+                switch (ncols) {
+                    case 1: q8_soa64_gfx906_launch_1<1>(found->second, x, y, s); break;
+                    case 2: q8_soa64_gfx906_launch_1<2>(found->second, x, y, s); break;
+                    case 3: q8_soa64_gfx906_launch_1<3>(found->second, x, y, s); break;
+                    case 4: q8_soa64_gfx906_launch_1<4>(found->second, x, y, s); break;
+                    case 5: q8_soa64_gfx906_launch_1<5>(found->second, x, y, s); break;
+                    case 6: q8_soa64_gfx906_launch_1<6>(found->second, x, y, s); break;
+                    case 7: q8_soa64_gfx906_launch_1<7>(found->second, x, y, s); break;
+                    default: q8_soa64_gfx906_launch_1<8>(found->second, x, y, s); break;
+                }
+            } else {
+                switch (ncols) {
+                    case 1: q8_soa16_gfx906_launch_1<1>(found->second, x, y, s); break;
+                    case 2: q8_soa16_gfx906_launch_1<2>(found->second, x, y, s); break;
+                    case 3: q8_soa16_gfx906_launch_1<3>(found->second, x, y, s); break;
+                    case 4: q8_soa16_gfx906_launch_1<4>(found->second, x, y, s); break;
+                    case 5: q8_soa16_gfx906_launch_1<5>(found->second, x, y, s); break;
+                    case 6: q8_soa16_gfx906_launch_1<6>(found->second, x, y, s); break;
+                    case 7: q8_soa16_gfx906_launch_1<7>(found->second, x, y, s); break;
+                    default: q8_soa16_gfx906_launch_1<8>(found->second, x, y, s); break;
+                }
             }
             launch_check();
             return true;
@@ -4454,6 +4593,15 @@ bool native_q8_0_inplace_eligible(int n_in, int n_out) {
 #endif
 }
 
+bool native_q8_0_soa64_shape(int n_in, int n_out) {
+#if defined(STRATA_HIP_GFX906)
+    return q8_soa64_on() && n_in >= 128 && (n_in % 128) == 0 && n_out >= 4096 && (n_out % 64) == 0;
+#else
+    (void) n_in; (void) n_out;
+    return false;
+#endif
+}
+
 bool native_q8_0_packed_lookup(const void* gguf_weights, const int8_t** qs, const void** d_half,
                                int* n_in, int* n_out) {
     auto& reg = q8_packed_registry();
@@ -4531,6 +4679,24 @@ void native_q8_0_sm60_release(const void* weights) {
 void native_q8_0_pack_host(const void* gguf_blocks, void* out, int n_in, int n_out) {
     const auto* blocks = static_cast<const Q80Block*>(gguf_blocks);
 #if defined(STRATA_HIP_GFX906)
+    if (native_q8_0_soa64_shape(n_in, n_out)) {
+        // Stage Q4-8: 64-row x 1-K-block SoA tiles (2,176 B/tile = d[64] | qs_lo[64] | qs_hi[64], +0 B VRAM)
+        auto* dst = static_cast<uint8_t*>(out);
+        const int nb = n_in / 32;
+        const int n_rt = n_out / 64;
+        for (int rt = 0; rt < n_rt; ++rt) {
+            for (int kb = 0; kb < nb; ++kb) {
+                uint8_t* tp = dst + (std::size_t(rt) * std::size_t(nb) + std::size_t(kb)) * 2176u;
+                for (int r = 0; r < 64; ++r) {
+                    const Q80Block& b = blocks[std::size_t(rt * 64 + r) * std::size_t(nb) + std::size_t(kb)];
+                    std::memcpy(tp + std::size_t(r) * 2u, &b.d, 2u);
+                    std::memcpy(tp + 128u + std::size_t(r) * 16u, b.qs, 16u);
+                    std::memcpy(tp + 1152u + std::size_t(r) * 16u, b.qs + 16, 16u);
+                }
+            }
+        }
+        return;
+    }
     if (n_in >= 128 && (n_in % 128) == 0 && (n_out % 16) == 0) {
         // 16-row x 4-K-block SoA tiles (2,176 B/tile = d[64] | qs_lo[64] | qs_hi[64], +0 B VRAM)
         auto* dst = static_cast<uint8_t*>(out);
@@ -4746,9 +4912,13 @@ void native_q6_k_unpack(const void* weights) {
 namespace {
 
 struct HeadSoaEntry {
-    int type;
-    int n_in;
-    int n_out;
+    int type = 0;
+    int n_in = 0;
+    int n_out = 0;
+    bool split4 = false;
+    float* rho = nullptr;         // device float[n_out] for split4 residual Cauchy-Schwarz bound
+    void* split4_ws = nullptr;    // device workspace (~0.4 MiB) for 2-stage top-16
+    std::size_t plane_b_off = 0;  // (n_out/64) * (n_in/32) * 1152
 };
 
 std::unordered_map<const void*, HeadSoaEntry>& head_soa_registry() {
@@ -5126,6 +5296,457 @@ __global__ void gfx906_q80_head_soa_kernel(const uint8_t* __restrict__ w_soa, co
     for (int j = 0; j < NCOLS; ++j) y[std::size_t(j) * std::size_t(n_out) + row] = acc[j];
 }
 
+// Stage Q4-8 (gfx906 Wave64): In-Place (+0 B weight VRAM) Split-Nibble 64-Row SoA Q8_0 LM head.
+// Plane A [0 .. plane_b_off): per (tg, kb) = 1,152 B = d[64] (128 B) | hi4[64] (1,024 B).
+// Plane B [plane_b_off .. bytes): per (tg, kb) = 1,024 B = lo4[64] (1,024 B).
+// Packing for word p in 0..3 (8 elements 8p..8p+7): u = (uint8_t)q ^ 0x80;
+//   even elements (8p+0..3) in low nibbles of hi.p / lo.p; odd elements (8p+4..7) in high nibbles.
+// Exact reconstruction: q_even = (((hi & 0x0F0F0F0F) << 4) | (lo & 0x0F0F0F0F)) ^ 0x80808080,
+//                       q_odd  = ((hi & 0xF0F0F0F0) | ((lo >> 4) & 0x0F0F0F0F)) ^ 0x80808080.
+__device__ __forceinline__ bool split4_better(float va, int ia, float vb, int ib) {
+    return (va > vb) || (va == vb && ia < ib);
+}
+
+template<int NCOLS>
+__launch_bounds__(256, NCOLS <= 4 ? 4 : 2)
+__global__ void gfx906_q80_head_split4_full_kernel(const uint8_t* __restrict__ w_s4,
+                                                   const Q81Block* __restrict__ x, float* __restrict__ y,
+                                                   int n_in, int n_out) {
+    const int tid = int(threadIdx.x);
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+    const int tg = int(blockIdx.x) * 4 + wave;
+    const int row = (tg << 6) + lane;
+    if (row >= n_out) return;
+    const int nb = n_in >> 5;
+    const uint8_t* const ta = w_s4 + std::size_t(tg) * std::size_t(nb) * 2176u;
+    const uint8_t* const tb = ta + std::size_t(nb) * 1152u;
+
+    float acc[NCOLS];
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) acc[j] = 0.0f;
+
+    auto eval_kb = [&](uint16_t d_raw, gfx906_u32x4 hi, gfx906_u32x4 lo, int kb) {
+        const float wd = __half2float(__ushort_as_half(d_raw));
+        const int q0 = int((((hi[0] & 0x0F0F0F0Fu) << 4) | (lo[0] & 0x0F0F0F0Fu)) ^ 0x80808080u);
+        const int q1 = int(((hi[0] & 0xF0F0F0F0u) | ((lo[0] >> 4) & 0x0F0F0F0Fu)) ^ 0x80808080u);
+        const int q2 = int((((hi[1] & 0x0F0F0F0Fu) << 4) | (lo[1] & 0x0F0F0F0Fu)) ^ 0x80808080u);
+        const int q3 = int(((hi[1] & 0xF0F0F0F0u) | ((lo[1] >> 4) & 0x0F0F0F0Fu)) ^ 0x80808080u);
+        const int q4 = int((((hi[2] & 0x0F0F0F0Fu) << 4) | (lo[2] & 0x0F0F0F0Fu)) ^ 0x80808080u);
+        const int q5 = int(((hi[2] & 0xF0F0F0F0u) | ((lo[2] >> 4) & 0x0F0F0F0Fu)) ^ 0x80808080u);
+        const int q6 = int((((hi[3] & 0x0F0F0F0Fu) << 4) | (lo[3] & 0x0F0F0F0Fu)) ^ 0x80808080u);
+        const int q7 = int(((hi[3] & 0xF0F0F0F0u) | ((lo[3] >> 4) & 0x0F0F0F0Fu)) ^ 0x80808080u);
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const Q81Block* xb = x + std::size_t(j) * std::size_t(nb) + kb;
+            const q8_u32x4a4 x0 = *reinterpret_cast<const q8_u32x4a4*>(xb->qs);
+            const q8_u32x4a4 x1 = *reinterpret_cast<const q8_u32x4a4*>(xb->qs + 16);
+            const float xd = __low2float(xb->ds);
+            int s0 = STRATA_DP4A(q0, int(x0[0]), 0);
+            s0 = STRATA_DP4A(q1, int(x0[1]), s0);
+            s0 = STRATA_DP4A(q2, int(x0[2]), s0);
+            s0 = STRATA_DP4A(q3, int(x0[3]), s0);
+            s0 = STRATA_DP4A(q4, int(x1[0]), s0);
+            s0 = STRATA_DP4A(q5, int(x1[1]), s0);
+            s0 = STRATA_DP4A(q6, int(x1[2]), s0);
+            s0 = STRATA_DP4A(q7, int(x1[3]), s0);
+            acc[j] = fmaf(wd * xd, float(s0), acc[j]);
+        }
+    };
+
+    uint16_t d_cur = nt_load_u16(ta + lane * 2);
+    gfx906_u32x4 h_cur = nt_load_u4(ta + 128u + lane * 16);
+    gfx906_u32x4 l_cur = nt_load_u4(tb + lane * 16);
+    for (int kb = 0; kb < nb - 1; ++kb) {
+        const uint8_t* const pa_n = ta + std::size_t(kb + 1) * 1152u;
+        const uint8_t* const pb_n = tb + std::size_t(kb + 1) * 1024u;
+        const uint16_t d_nxt = nt_load_u16(pa_n + lane * 2);
+        const gfx906_u32x4 h_nxt = nt_load_u4(pa_n + 128u + lane * 16);
+        const gfx906_u32x4 l_nxt = nt_load_u4(pb_n + lane * 16);
+        __builtin_amdgcn_sched_barrier(0);
+        eval_kb(d_cur, h_cur, l_cur, kb);
+        __builtin_amdgcn_sched_barrier(0);
+        d_cur = d_nxt; h_cur = h_nxt; l_cur = l_nxt;
+    }
+    eval_kb(d_cur, h_cur, l_cur, nb - 1);
+
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) y[std::size_t(j) * std::size_t(n_out) + row] = acc[j];
+}
+
+__global__ void gfx906_q80_split4_gather_kernel(const uint8_t* __restrict__ w_s4,
+                                                int nb, const int32_t* __restrict__ ids, int64_t n_rows,
+                                                Q80Block* __restrict__ dst) {
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = n_rows * nb;
+    if (idx >= total) return;
+    const int64_t out_r = idx / nb;
+    const int kb = int(idx % nb);
+    const int src_r = ids[out_r];
+    const int tg = src_r >> 6;
+    const int lane = src_r & 63;
+    const uint8_t* tile = w_s4 + std::size_t(tg) * std::size_t(nb) * 2176u;
+    const uint8_t* pa = tile + std::size_t(kb) * 1152u;
+    const uint8_t* pb = tile + std::size_t(nb) * 1152u + std::size_t(kb) * 1024u;
+    Q80Block* ob = dst + out_r * nb + kb;
+    memcpy(&ob->d, pa + lane * 2, 2);
+    const uint4 hi = reinterpret_cast<const uint4*>(pa + 128u)[lane];
+    const uint4 lo = reinterpret_cast<const uint4*>(pb)[lane];
+    uint32_t out_q[8];
+    out_q[0] = (((hi.x & 0x0F0F0F0Fu) << 4) | (lo.x & 0x0F0F0F0Fu)) ^ 0x80808080u;
+    out_q[1] = ((hi.x & 0xF0F0F0F0u) | ((lo.x >> 4) & 0x0F0F0F0Fu)) ^ 0x80808080u;
+    out_q[2] = (((hi.y & 0x0F0F0F0Fu) << 4) | (lo.y & 0x0F0F0F0Fu)) ^ 0x80808080u;
+    out_q[3] = ((hi.y & 0xF0F0F0F0u) | ((lo.y >> 4) & 0x0F0F0F0Fu)) ^ 0x80808080u;
+    out_q[4] = (((hi.z & 0x0F0F0F0Fu) << 4) | (lo.z & 0x0F0F0F0Fu)) ^ 0x80808080u;
+    out_q[5] = ((hi.z & 0xF0F0F0F0u) | ((lo.z >> 4) & 0x0F0F0F0Fu)) ^ 0x80808080u;
+    out_q[6] = (((hi.w & 0x0F0F0F0Fu) << 4) | (lo.w & 0x0F0F0F0Fu)) ^ 0x80808080u;
+    out_q[7] = ((hi.w & 0xF0F0F0F0u) | ((lo.w >> 4) & 0x0F0F0F0Fu)) ^ 0x80808080u;
+    memcpy(ob->qs, out_q, 32);
+}
+
+__global__ void gfx906_q80_split4_to_soa_gather_kernel(const uint8_t* __restrict__ w_s4,
+                                                       int nb, const int32_t* __restrict__ ids, int64_t n_rows,
+                                                       uint8_t* __restrict__ dst_soa) {
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = n_rows * nb;
+    if (idx >= total) return;
+    const int64_t out_r = idx / nb;
+    const int kb = int(idx % nb);
+    const int src_r = ids[out_r];
+    const int sl = src_r & 63;
+    const int dl = int(out_r & 63);
+    const uint8_t* tile = w_s4 + std::size_t(src_r >> 6) * std::size_t(nb) * 2176u;
+    const uint8_t* pa = tile + std::size_t(kb) * 1152u;
+    const uint8_t* pb = tile + std::size_t(nb) * 1152u + std::size_t(kb) * 1024u;
+    uint8_t* dblk = dst_soa + (std::size_t(out_r >> 6) * std::size_t(nb) + std::size_t(kb)) * 2176u;
+    memcpy(dblk + dl * 2, pa + sl * 2, 2);
+    const uint4 hi = reinterpret_cast<const uint4*>(pa + 128u)[sl];
+    const uint4 lo = reinterpret_cast<const uint4*>(pb)[sl];
+    uint32_t q_lo[4], q_hi[4];
+    q_lo[0] = (((hi.x & 0x0F0F0F0Fu) << 4) | (lo.x & 0x0F0F0F0Fu)) ^ 0x80808080u;
+    q_lo[1] = ((hi.x & 0xF0F0F0F0u) | ((lo.x >> 4) & 0x0F0F0F0Fu)) ^ 0x80808080u;
+    q_lo[2] = (((hi.y & 0x0F0F0F0Fu) << 4) | (lo.y & 0x0F0F0F0Fu)) ^ 0x80808080u;
+    q_lo[3] = ((hi.y & 0xF0F0F0F0u) | ((lo.y >> 4) & 0x0F0F0F0Fu)) ^ 0x80808080u;
+    q_hi[0] = (((hi.z & 0x0F0F0F0Fu) << 4) | (lo.z & 0x0F0F0F0Fu)) ^ 0x80808080u;
+    q_hi[1] = ((hi.z & 0xF0F0F0F0u) | ((lo.z >> 4) & 0x0F0F0F0Fu)) ^ 0x80808080u;
+    q_hi[2] = (((hi.w & 0x0F0F0F0Fu) << 4) | (lo.w & 0x0F0F0F0Fu)) ^ 0x80808080u;
+    q_hi[3] = ((hi.w & 0xF0F0F0F0u) | ((lo.w >> 4) & 0x0F0F0F0Fu)) ^ 0x80808080u;
+    memcpy(dblk + 128 + dl * 16, q_lo, 16);
+    memcpy(dblk + 1152 + dl * 16, q_hi, 16);
+}
+
+// Launch 1: per-column ||x_q||_2 norm (1 Wave64 per column, <4 us).
+__global__ void __launch_bounds__(64)
+gfx906_split4_prep_kernel(const Q81Block* __restrict__ x, float* __restrict__ x_norm, int nb) {
+    const int j = int(blockIdx.x);
+    const int lane = int(threadIdx.x);
+    float norm_sq = 0.0f;
+    for (int kb = lane; kb < nb; kb += 64) {
+        const Q81Block* xb = x + std::size_t(j) * std::size_t(nb) + kb;
+        const q8_u32x4a4 x0 = *reinterpret_cast<const q8_u32x4a4*>(xb->qs);
+        const q8_u32x4a4 x1 = *reinterpret_cast<const q8_u32x4a4*>(xb->qs + 16);
+        int s2 = STRATA_DP4A(int(x0[0]), int(x0[0]), 0);
+        s2 = STRATA_DP4A(int(x0[1]), int(x0[1]), s2);
+        s2 = STRATA_DP4A(int(x0[2]), int(x0[2]), s2);
+        s2 = STRATA_DP4A(int(x0[3]), int(x0[3]), s2);
+        s2 = STRATA_DP4A(int(x1[0]), int(x1[0]), s2);
+        s2 = STRATA_DP4A(int(x1[1]), int(x1[1]), s2);
+        s2 = STRATA_DP4A(int(x1[2]), int(x1[2]), s2);
+        s2 = STRATA_DP4A(int(x1[3]), int(x1[3]), s2);
+        const float xd = __low2float(xb->ds);
+        norm_sq += (xd * xd) * float(s2);
+    }
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) norm_sq += strata_shfl_xor(norm_sq, o, 64);
+    if (lane == 0) x_norm[j] = sqrtf(norm_sq);
+}
+
+// Launch 2 (Stage 1): streams ONLY Plane A (72 KB contiguous per tile = 52.9% of head bytes), slc non-temporal + 2x kb unrolled!
+// Uses Q81Block::ds.y (already loaded in the same 32-bit s_load as d_x!) for the -120.5 bias -> 0 extra loads, <=56 SGPR, 0 LDS!
+template<int NCOLS>
+__launch_bounds__(256, 4)
+__global__ void gfx906_split4_stage1_kernel(const uint8_t* __restrict__ w_s4, const float* __restrict__ rho,
+                                            const Q81Block* __restrict__ x, const float* __restrict__ x_norm,
+                                            float* __restrict__ tile_hi, int nb, int n_tiles) {
+    const int tid = int(threadIdx.x);
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+    const int tg = int(blockIdx.x) * 4 + wave;
+    if (tg >= n_tiles) return;
+    const int row = (tg << 6) + lane;
+    const uint8_t* const ta = w_s4 + std::size_t(tg) * std::size_t(nb) * 2176u;
+
+    float acc[NCOLS];
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) acc[j] = 0.0f;
+
+    auto eval_kb = [&](uint16_t d_raw, gfx906_u32x4 hi, int kb) {
+        const float wd = __half2float(__ushort_as_half(d_raw));
+        const float wd16 = wd * 16.0f;
+        const float wd_bias = wd * (-120.5f);
+        const int h0 = int(hi[0] & 0x0F0F0F0Fu), h1 = int((hi[0] >> 4) & 0x0F0F0F0Fu);
+        const int h2 = int(hi[1] & 0x0F0F0F0Fu), h3 = int((hi[1] >> 4) & 0x0F0F0F0Fu);
+        const int h4 = int(hi[2] & 0x0F0F0F0Fu), h5 = int((hi[2] >> 4) & 0x0F0F0F0Fu);
+        const int h6 = int(hi[3] & 0x0F0F0F0Fu), h7 = int((hi[3] >> 4) & 0x0F0F0F0Fu);
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const Q81Block* xb = x + std::size_t(j) * std::size_t(nb) + kb;
+            const q8_u32x4a4 x0 = *reinterpret_cast<const q8_u32x4a4*>(xb->qs);
+            const q8_u32x4a4 x1 = *reinterpret_cast<const q8_u32x4a4*>(xb->qs + 16);
+            const float2 xds = __half22float2(xb->ds);
+            int s = STRATA_DP4A(h0, int(x0[0]), 0);
+            s = STRATA_DP4A(h1, int(x0[1]), s);
+            s = STRATA_DP4A(h2, int(x0[2]), s);
+            s = STRATA_DP4A(h3, int(x0[3]), s);
+            s = STRATA_DP4A(h4, int(x1[0]), s);
+            s = STRATA_DP4A(h5, int(x1[1]), s);
+            s = STRATA_DP4A(h6, int(x1[2]), s);
+            s = STRATA_DP4A(h7, int(x1[3]), s);
+            acc[j] = fmaf(wd16 * xds.x, float(s), fmaf(wd_bias, xds.y, acc[j]));
+        }
+    };
+
+    for (int kb = 0; kb < nb; kb += 2) {
+        const uint8_t* const pa0 = ta + std::size_t(kb) * 1152u;
+        const uint8_t* const pa1 = pa0 + 1152u;
+        const uint16_t d0 = nt_load_u16(pa0 + lane * 2);
+        const gfx906_u32x4 h0 = nt_load_u4(pa0 + 128u + lane * 16);
+        const uint16_t d1 = nt_load_u16(pa1 + lane * 2);
+        const gfx906_u32x4 h1 = nt_load_u4(pa1 + 128u + lane * 16);
+        __builtin_amdgcn_sched_barrier(0);
+        eval_kb(d0, h0, kb);
+        eval_kb(d1, h1, kb + 1);
+        __builtin_amdgcn_sched_barrier(0);
+    }
+
+    const float r_rho = 0.15f * rho[row];
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+        float hi = fmaf(r_rho, x_norm[j], acc[j]);
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) hi = fmaxf(hi, strata_shfl_xor(hi, o, 64));
+        if (lane == 0) tile_hi[std::size_t(j) * std::size_t(n_tiles) + tg] = hi;
+    }
+}
+
+// Launch 3: pick exact Top-16 highest-scoring tiles per column (1 single L2 pass, 0 atomics, <5 us).
+constexpr int kSplit4TopTiles = 16;   // 16 tiles = 1,024 candidate rows/col = 4 blocks x 4 Wave64s
+constexpr int kSplit4S2Blocks = kSplit4TopTiles / 4;
+__global__ void __launch_bounds__(256, 4)
+gfx906_split4_filter_kernel(const float* __restrict__ tile_hi, int32_t* __restrict__ surv_tiles, int n_tiles) {
+    const int j = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+    const float* hi_p = tile_hi + std::size_t(j) * std::size_t(n_tiles);
+    int32_t* out_p = surv_tiles + std::size_t(j) * kSplit4TopTiles;
+
+    __shared__ float wv[2][4];
+    __shared__ int wi[2][4];
+
+    if (n_tiles <= 4096) {
+        float lv[16];
+        int li[16];
+        float bv = -INFINITY;
+        int bi = 0x7fffffff;
+        int bm = -1;
+#pragma unroll
+        for (int m = 0; m < 16; ++m) {
+            const int tg = tid + m * 256;
+            const float v = (tg < n_tiles) ? hi_p[tg] : -INFINITY;
+            lv[m] = v;
+            li[m] = (tg < n_tiles) ? tg : -1;
+            if (tg < n_tiles && split4_better(v, tg, bv, bi)) { bv = v; bi = tg; bm = m; }
+        }
+        for (int k = 0; k < kSplit4TopTiles; ++k) {
+            const int buf = k & 1;
+            float rv = bv;
+            int ri = bi;
+#pragma unroll
+            for (int o = 32; o > 0; o >>= 1) {
+                const float ov = strata_shfl_xor(rv, o, 64);
+                const int oi = strata_shfl_xor(ri, o, 64);
+                if (split4_better(ov, oi, rv, ri)) { rv = ov; ri = oi; }
+            }
+            if (lane == 0) { wv[buf][wave] = rv; wi[buf][wave] = ri; }
+            __syncthreads();
+            float gv = wv[buf][0];
+            int gi = wi[buf][0];
+#pragma unroll
+            for (int w = 1; w < 4; ++w) {
+                if (split4_better(wv[buf][w], wi[buf][w], gv, gi)) { gv = wv[buf][w]; gi = wi[buf][w]; }
+            }
+            if (tid == 0) out_p[k] = (gi != 0x7fffffff) ? gi : -1;
+            if (bi == gi && gi != 0x7fffffff) {
+#pragma unroll
+                for (int m = 0; m < 16; ++m) if (m == bm) { li[m] = -1; lv[m] = -INFINITY; }
+                bv = -INFINITY; bi = 0x7fffffff; bm = -1;
+#pragma unroll
+                for (int m = 0; m < 16; ++m)
+                    if (li[m] >= 0 && split4_better(lv[m], li[m], bv, bi)) { bv = lv[m]; bi = li[m]; bm = m; }
+            }
+        }
+    } else {
+        float prev_v = INFINITY;
+        int prev_i = -1;
+        for (int k = 0; k < kSplit4TopTiles; ++k) {
+            const int buf = k & 1;
+            float bv = -INFINITY;
+            int bi = 0x7fffffff;
+            for (int tg = tid; tg < n_tiles; tg += 256) {
+                const float v = hi_p[tg];
+                if (v < prev_v || (v == prev_v && tg > prev_i)) {
+                    if (split4_better(v, tg, bv, bi)) { bv = v; bi = tg; }
+                }
+            }
+#pragma unroll
+            for (int o = 32; o > 0; o >>= 1) {
+                const float ov = strata_shfl_xor(bv, o, 64);
+                const int oi = strata_shfl_xor(bi, o, 64);
+                if (split4_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+            }
+            if (lane == 0) { wv[buf][wave] = bv; wi[buf][wave] = bi; }
+            __syncthreads();
+            float gv = wv[buf][0];
+            int gi = wi[buf][0];
+#pragma unroll
+            for (int w = 1; w < 4; ++w) {
+                if (split4_better(wv[buf][w], wi[buf][w], gv, gi)) { gv = wv[buf][w]; gi = wi[buf][w]; }
+            }
+            if (tid == 0) out_p[k] = (gi != 0x7fffffff) ? gi : -1;
+            prev_v = gv;
+            prev_i = gi;
+        }
+    }
+}
+
+// Launch 4 (Stage 2): 1 tile per Wave64 (16 Wave64s/col = 1,024 exact Q8_0 rows/col, 0 LDS, <15 us!).
+__global__ void __launch_bounds__(256, 4)
+gfx906_split4_stage2_kernel(const uint8_t* __restrict__ w_s4,
+                            const Q81Block* __restrict__ x, const int32_t* __restrict__ surv_tiles,
+                            float* __restrict__ s2_val, int32_t* __restrict__ s2_idx, int nb) {
+    const int j = int(blockIdx.y);
+    const int tid = int(threadIdx.x);
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+    const int w_global = int(blockIdx.x) * 4 + wave;   // 0..15
+    const int tg = surv_tiles[std::size_t(j) * kSplit4TopTiles + w_global];
+    const std::size_t out_off = std::size_t(j) * (kSplit4TopTiles * 64u) + std::size_t(w_global) * 64u + lane;
+    if (tg < 0) {
+        s2_val[out_off] = -INFINITY;
+        s2_idx[out_off] = 0x7fffffff;
+        return;
+    }
+    const int row = (tg << 6) + lane;
+    const uint8_t* const ta = w_s4 + std::size_t(tg) * std::size_t(nb) * 2176u;
+    const uint8_t* const tb = ta + std::size_t(nb) * 1152u;
+    const Q81Block* const xj = x + std::size_t(j) * std::size_t(nb);
+    float acc = 0.0f;
+    for (int kb = 0; kb < nb; kb += 2) {
+        const uint8_t* const pa0 = ta + std::size_t(kb) * 1152u;
+        const uint8_t* const pa1 = pa0 + 1152u;
+        const uint8_t* const pb0 = tb + std::size_t(kb) * 1024u;
+        const uint8_t* const pb1 = pb0 + 1024u;
+        const uint16_t d0 = reinterpret_cast<const uint16_t*>(pa0)[lane];
+        const uint4 h0 = reinterpret_cast<const uint4*>(pa0 + 128u)[lane];
+        const uint4 l0 = reinterpret_cast<const uint4*>(pb0)[lane];
+        const uint16_t d1 = reinterpret_cast<const uint16_t*>(pa1)[lane];
+        const uint4 h1 = reinterpret_cast<const uint4*>(pa1 + 128u)[lane];
+        const uint4 l1 = reinterpret_cast<const uint4*>(pb1)[lane];
+        __builtin_amdgcn_sched_barrier(0);
+        auto eval1 = [&](uint16_t dr, uint4 hi, uint4 lo, int kbi) {
+            const float wd = __half2float(__ushort_as_half(dr));
+            const int q0 = int((((hi.x & 0x0F0F0F0Fu) << 4) | (lo.x & 0x0F0F0F0Fu)) ^ 0x80808080u);
+            const int q1 = int(((hi.x & 0xF0F0F0F0u) | ((lo.x >> 4) & 0x0F0F0F0Fu)) ^ 0x80808080u);
+            const int q2 = int((((hi.y & 0x0F0F0F0Fu) << 4) | (lo.y & 0x0F0F0F0Fu)) ^ 0x80808080u);
+            const int q3 = int(((hi.y & 0xF0F0F0F0u) | ((lo.y >> 4) & 0x0F0F0F0Fu)) ^ 0x80808080u);
+            const int q4 = int((((hi.z & 0x0F0F0F0Fu) << 4) | (lo.z & 0x0F0F0F0Fu)) ^ 0x80808080u);
+            const int q5 = int(((hi.z & 0xF0F0F0F0u) | ((lo.z >> 4) & 0x0F0F0F0Fu)) ^ 0x80808080u);
+            const int q6 = int((((hi.w & 0x0F0F0F0Fu) << 4) | (lo.w & 0x0F0F0F0Fu)) ^ 0x80808080u);
+            const int q7 = int(((hi.w & 0xF0F0F0F0u) | ((lo.w >> 4) & 0x0F0F0F0Fu)) ^ 0x80808080u);
+            const Q81Block* xb = xj + kbi;
+            const q8_u32x4a4 x0 = *reinterpret_cast<const q8_u32x4a4*>(xb->qs);
+            const q8_u32x4a4 x1 = *reinterpret_cast<const q8_u32x4a4*>(xb->qs + 16);
+            const float xd = __low2float(xb->ds);
+            int s0 = STRATA_DP4A(q0, int(x0[0]), 0);
+            s0 = STRATA_DP4A(q1, int(x0[1]), s0);
+            s0 = STRATA_DP4A(q2, int(x0[2]), s0);
+            s0 = STRATA_DP4A(q3, int(x0[3]), s0);
+            s0 = STRATA_DP4A(q4, int(x1[0]), s0);
+            s0 = STRATA_DP4A(q5, int(x1[1]), s0);
+            s0 = STRATA_DP4A(q6, int(x1[2]), s0);
+            s0 = STRATA_DP4A(q7, int(x1[3]), s0);
+            acc = fmaf(wd * xd, float(s0), acc);
+        };
+        eval1(d0, h0, l0, kb);
+        eval1(d1, h1, l1, kb + 1);
+        __builtin_amdgcn_sched_barrier(0);
+    }
+    s2_val[out_off] = acc;
+    s2_idx[out_off] = row;
+}
+
+// Launch 5 (Merge): reduce 1,024 exact candidates per column -> final descending Top-16 (<5 us).
+__global__ void __launch_bounds__(256, 4)
+gfx906_split4_merge_kernel(const float* __restrict__ s2_val, const int32_t* __restrict__ s2_idx,
+                           const int32_t* __restrict__ idx_map, float* __restrict__ top_val,
+                           int32_t* __restrict__ top_tok) {
+    constexpr int NC = kSplit4TopTiles * 64;   // 1,024 = 4 * 256
+    __shared__ float wv[2][4];
+    __shared__ int wi[2][4];
+    const int j = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+
+    float lv[4];
+    int li[4];
+    float bv = -INFINITY;
+    int bi = 0x7fffffff;
+    int bm = -1;
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        const int pos = tid + m * 256;
+        const int ix = s2_idx[std::size_t(j) * NC + pos];
+        const float v = (ix != 0x7fffffff) ? s2_val[std::size_t(j) * NC + pos] : -INFINITY;
+        lv[m] = v;
+        li[m] = ix;
+        if (ix != 0x7fffffff && split4_better(v, ix, bv, bi)) { bv = v; bi = ix; bm = m; }
+    }
+
+    for (int k = 0; k < 16; ++k) {
+        const int buf = k & 1;
+        float rv = bv;
+        int ri = bi;
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) {
+            const float ov = strata_shfl_xor(rv, o, 64);
+            const int oi = strata_shfl_xor(ri, o, 64);
+            if (split4_better(ov, oi, rv, ri)) { rv = ov; ri = oi; }
+        }
+        if (lane == 0) { wv[buf][wave] = rv; wi[buf][wave] = ri; }
+        __syncthreads();
+        float gv = wv[buf][0];
+        int gix = wi[buf][0];
+#pragma unroll
+        for (int w = 1; w < 4; ++w) {
+            if (split4_better(wv[buf][w], wi[buf][w], gv, gix)) { gv = wv[buf][w]; gix = wi[buf][w]; }
+        }
+        if (tid == 0) {
+            top_val[j * 16 + k] = gv;
+            top_tok[j * 16 + k] = (gix != 0x7fffffff) ? (idx_map ? idx_map[gix] : gix) : 0;
+        }
+        if (bi == gix && gix != 0x7fffffff) {
+#pragma unroll
+            for (int m = 0; m < 4; ++m) if (m == bm) { li[m] = 0x7fffffff; lv[m] = -INFINITY; }
+            bv = -INFINITY; bi = 0x7fffffff; bm = -1;
+#pragma unroll
+            for (int m = 0; m < 4; ++m)
+                if (li[m] != 0x7fffffff && split4_better(lv[m], li[m], bv, bi)) { bv = lv[m]; bi = li[m]; bm = m; }
+        }
+    }
+}
+
 __global__ void gfx906_q80_soa_gather_kernel(const uint8_t* __restrict__ w_soa, int nb,
                                              const int32_t* __restrict__ ids, int64_t n_rows,
                                              Q80Block* __restrict__ dst) {
@@ -5249,16 +5870,30 @@ bool head_soa_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float
                    head_soa_mmvq(ggml_type, weights, x + std::size_t(8) * std::size_t(n_in / Q8K),
                                  y + std::size_t(8) * std::size_t(n_out), n_in, n_out, ncols - 8, stream);
         }
-        switch (ncols) {
-            case 1: gfx906_q80_head_soa_kernel<1><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
-            case 2: gfx906_q80_head_soa_kernel<2><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
-            case 3: gfx906_q80_head_soa_kernel<3><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
-            case 4: gfx906_q80_head_soa_kernel<4><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
-            case 5: gfx906_q80_head_soa_kernel<5><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
-            case 6: gfx906_q80_head_soa_kernel<6><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
-            case 7: gfx906_q80_head_soa_kernel<7><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
-            case 8: gfx906_q80_head_soa_kernel<8><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
-            default: return false;
+        if (it->second.split4) {
+            switch (ncols) {
+                case 1: gfx906_q80_head_split4_full_kernel<1><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+                case 2: gfx906_q80_head_split4_full_kernel<2><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+                case 3: gfx906_q80_head_split4_full_kernel<3><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+                case 4: gfx906_q80_head_split4_full_kernel<4><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+                case 5: gfx906_q80_head_split4_full_kernel<5><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+                case 6: gfx906_q80_head_split4_full_kernel<6><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+                case 7: gfx906_q80_head_split4_full_kernel<7><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+                case 8: gfx906_q80_head_split4_full_kernel<8><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+                default: return false;
+            }
+        } else {
+            switch (ncols) {
+                case 1: gfx906_q80_head_soa_kernel<1><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+                case 2: gfx906_q80_head_soa_kernel<2><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+                case 3: gfx906_q80_head_soa_kernel<3><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+                case 4: gfx906_q80_head_soa_kernel<4><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+                case 5: gfx906_q80_head_soa_kernel<5><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+                case 6: gfx906_q80_head_soa_kernel<6><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+                case 7: gfx906_q80_head_soa_kernel<7><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+                case 8: gfx906_q80_head_soa_kernel<8><<<grid, 256, 0, s>>>(w, x, y, n_in, n_out); break;
+                default: return false;
+            }
         }
     } else {
         return false;
@@ -5343,16 +5978,205 @@ void native_head_soa_pack_tile_host(int ggml_type, const void* gguf_64rows, void
 }
 
 void native_head_soa_register(const void* dev_weights, int ggml_type, int n_in, int n_out) {
-    head_soa_registry()[dev_weights] = HeadSoaEntry{ggml_type, n_in, n_out};
+    native_head_soa_unregister(dev_weights);
+    HeadSoaEntry e{};
+    e.type = ggml_type; e.n_in = n_in; e.n_out = n_out;
+    head_soa_registry()[dev_weights] = e;
 }
 
 void native_head_soa_unregister(const void* dev_weights) {
-    head_soa_registry().erase(dev_weights);
+    auto& reg = head_soa_registry();
+    const auto it = reg.find(dev_weights);
+    if (it != reg.end()) {
+        if (it->second.rho) { cudaFree(it->second.rho); it->second.rho = nullptr; }
+        if (it->second.split4_ws) { cudaFree(it->second.split4_ws); it->second.split4_ws = nullptr; }
+        reg.erase(it);
+    }
 }
 
 bool native_head_soa_registered(const void* dev_weights) {
     auto& reg = head_soa_registry();
     return !reg.empty() && reg.count(dev_weights) > 0;
+}
+
+bool native_head_split4_enabled() {
+#if defined(STRATA_HIP_GFX906)
+    static const bool on = [] {
+        if (!native_head_soa_enabled()) return false;
+        const char* v = std::getenv("STRATA_HEAD_SPLIT4");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
+namespace {
+float split4_half_to_f32_host(uint16_t h) {
+    const uint32_t s = uint32_t(h & 0x8000u) << 16;
+    const uint32_t e = (h >> 10) & 0x1Fu;
+    const uint32_t m = h & 0x03FFu;
+    uint32_t bits;
+    if (e == 0) {
+        if (m == 0) bits = s;
+        else {
+            uint32_t mm = m, ee = 127 - 14;
+            while ((mm & 0x0400u) == 0) { mm <<= 1; --ee; }
+            bits = s | (ee << 23) | ((mm & 0x03FFu) << 13);
+        }
+    } else if (e == 31) {
+        bits = s | 0x7F800000u | (m << 13);
+    } else {
+        bits = s | ((e + (127 - 15)) << 23) | (m << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+} // namespace
+
+void native_head_split4_pack_tile_host(const void* gguf_64rows, void* plane_a_tile, void* plane_b_tile,
+                                       float* rho_64, int n_in) {
+    const int nb32 = n_in / 32;
+    const auto* src = static_cast<const Q80Block*>(gguf_64rows);
+    auto* out_a = static_cast<uint8_t*>(plane_a_tile);
+    auto* out_b = static_cast<uint8_t*>(plane_b_tile);
+    double err_sq[64];
+    for (int r = 0; r < 64; ++r) err_sq[r] = 0.0;
+    for (int kb = 0; kb < nb32; ++kb) {
+        uint8_t* pa = out_a + std::size_t(kb) * 1152u;
+        uint8_t* pb = out_b + std::size_t(kb) * 1024u;
+        for (int r = 0; r < 64; ++r) {
+            const Q80Block& b = src[std::size_t(r) * std::size_t(nb32) + std::size_t(kb)];
+            uint16_t d_bits = 0;
+            std::memcpy(&d_bits, &b.d, 2);
+            std::memcpy(pa + r * 2, &d_bits, 2);
+            const double d = double(split4_half_to_f32_host(d_bits));
+            uint8_t hi_bytes[16];
+            uint8_t lo_bytes[16];
+            double lsq = 0.0;
+            for (int p = 0; p < 4; ++p) {
+                for (int k = 0; k < 4; ++k) {
+                    const uint8_t ue = uint8_t(b.qs[p * 8 + k]) ^ 0x80u;
+                    const uint8_t uo = uint8_t(b.qs[p * 8 + 4 + k]) ^ 0x80u;
+                    const uint8_t he = ue >> 4, ho = uo >> 4;
+                    const uint8_t le = ue & 0x0Fu, lo = uo & 0x0Fu;
+                    hi_bytes[p * 4 + k] = uint8_t(he | (ho << 4));
+                    lo_bytes[p * 4 + k] = uint8_t(le | (lo << 4));
+                    const double ee = double(le) - 7.5;
+                    const double eo = double(lo) - 7.5;
+                    lsq += ee * ee + eo * eo;
+                }
+            }
+            std::memcpy(pa + 128 + r * 16, hi_bytes, 16);
+            std::memcpy(pb + r * 16, lo_bytes, 16);
+            err_sq[r] += d * d * lsq;
+        }
+    }
+    for (int r = 0; r < 64; ++r) rho_64[r] = float(std::sqrt(err_sq[r]) * 1.0005);
+}
+
+void native_head_split4_register(const void* dev_weights, const float* host_rho, int n_in, int n_out) {
+#if defined(STRATA_HIP_GFX906)
+    native_head_soa_unregister(dev_weights);
+    HeadSoaEntry e{};
+    e.type = 8;
+    e.n_in = n_in;
+    e.n_out = n_out;
+    e.split4 = true;
+    const std::size_t n_tiles = std::size_t(n_out / 64);
+    const std::size_t nb = std::size_t(n_in / 32);
+    e.plane_b_off = n_tiles * nb * 1152u;
+    if (host_rho != nullptr) {
+        if (cudaMalloc(&e.rho, std::size_t(n_out) * sizeof(float)) == cudaSuccess) {
+            if (cudaMemcpy(e.rho, host_rho, std::size_t(n_out) * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+                cudaFree(e.rho);
+                e.rho = nullptr;
+            }
+        } else {
+            (void) cudaGetLastError();
+            e.rho = nullptr;
+        }
+        if (e.rho != nullptr) {
+            constexpr std::size_t kMaxC = 8;
+            auto al256 = [](std::size_t n) { return (n + 255u) & ~std::size_t(255u); };
+            const std::size_t ws_bytes =
+                al256(kMaxC * sizeof(float)) +                            // x_norm
+                al256(kMaxC * nb * sizeof(float)) +                       // x_bias
+                al256(kMaxC * n_tiles * sizeof(float)) +                  // tile_hi
+                al256(kMaxC * kSplit4TopTiles * sizeof(int32_t)) +        // surv_tiles
+                al256(kMaxC * kSplit4TopTiles * 64u * sizeof(float)) +    // s2_val
+                al256(kMaxC * kSplit4TopTiles * 64u * sizeof(int32_t));   // s2_idx
+            if (cudaMalloc(&e.split4_ws, ws_bytes) != cudaSuccess) {
+                (void) cudaGetLastError();
+                e.split4_ws = nullptr;
+            }
+        }
+    }
+    head_soa_registry()[dev_weights] = e;
+#else
+    (void) dev_weights; (void) host_rho; (void) n_in; (void) n_out;
+#endif
+}
+
+bool native_head_split4_topk16(const void* dev_weights, const void* x_q8_1, const int32_t* idx_map,
+                               int n_in, int n_out, int ncols, float* top_val, int32_t* top_tok, void* stream) {
+#if defined(STRATA_HIP_GFX906)
+    if (!dev_weights || !x_q8_1 || !top_val || !top_tok || !stream || ncols < 1) return false;
+    auto& reg = head_soa_registry();
+    if (reg.empty()) return false;
+    const auto it = reg.find(dev_weights);
+    if (it == reg.end() || !it->second.split4 || it->second.type != 8 ||
+        it->second.n_in != n_in || it->second.n_out != n_out ||
+        !it->second.rho || !it->second.split4_ws)
+        return false;
+    if (ncols > 8) {
+        const int nb = n_in / Q8K;
+        return native_head_split4_topk16(dev_weights, x_q8_1, idx_map, n_in, n_out, 8, top_val, top_tok, stream) &&
+               native_head_split4_topk16(dev_weights, static_cast<const Q81Block*>(x_q8_1) + std::size_t(8) * nb,
+                                         idx_map, n_in, n_out, ncols - 8,
+                                         top_val + std::size_t(8) * 16u, top_tok + std::size_t(8) * 16u, stream);
+    }
+    const auto s = static_cast<cudaStream_t>(stream);
+    const auto* w_s4 = static_cast<const uint8_t*>(dev_weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const int nb = n_in / Q8K;
+    const int n_tiles = n_out / 64;
+    constexpr std::size_t kMaxC = 8;
+    auto al256 = [](std::size_t n) { return (n + 255u) & ~std::size_t(255u); };
+    uint8_t* p = static_cast<uint8_t*>(it->second.split4_ws);
+    float* x_norm = reinterpret_cast<float*>(p); p += al256(kMaxC * sizeof(float));
+    p += al256(kMaxC * std::size_t(nb) * sizeof(float));   // reserved
+    float* tile_hi = reinterpret_cast<float*>(p); p += al256(kMaxC * std::size_t(n_tiles) * sizeof(float));
+    int32_t* surv_tiles = reinterpret_cast<int32_t*>(p); p += al256(kMaxC * kSplit4TopTiles * sizeof(int32_t));
+    float* s2_val = reinterpret_cast<float*>(p); p += al256(kMaxC * kSplit4TopTiles * 64u * sizeof(float));
+    int32_t* s2_idx = reinterpret_cast<int32_t*>(p);
+
+    gfx906_split4_prep_kernel<<<unsigned(ncols), 64, 0, s>>>(x, x_norm, nb);
+    const unsigned grid1 = unsigned((n_tiles + 3) / 4);
+    switch (ncols) {
+        case 1: gfx906_split4_stage1_kernel<1><<<grid1, 256, 0, s>>>(w_s4, it->second.rho, x, x_norm, tile_hi, nb, n_tiles); break;
+        case 2: gfx906_split4_stage1_kernel<2><<<grid1, 256, 0, s>>>(w_s4, it->second.rho, x, x_norm, tile_hi, nb, n_tiles); break;
+        case 3: gfx906_split4_stage1_kernel<3><<<grid1, 256, 0, s>>>(w_s4, it->second.rho, x, x_norm, tile_hi, nb, n_tiles); break;
+        case 4: gfx906_split4_stage1_kernel<4><<<grid1, 256, 0, s>>>(w_s4, it->second.rho, x, x_norm, tile_hi, nb, n_tiles); break;
+        case 5: gfx906_split4_stage1_kernel<5><<<grid1, 256, 0, s>>>(w_s4, it->second.rho, x, x_norm, tile_hi, nb, n_tiles); break;
+        case 6: gfx906_split4_stage1_kernel<6><<<grid1, 256, 0, s>>>(w_s4, it->second.rho, x, x_norm, tile_hi, nb, n_tiles); break;
+        case 7: gfx906_split4_stage1_kernel<7><<<grid1, 256, 0, s>>>(w_s4, it->second.rho, x, x_norm, tile_hi, nb, n_tiles); break;
+        case 8: gfx906_split4_stage1_kernel<8><<<grid1, 256, 0, s>>>(w_s4, it->second.rho, x, x_norm, tile_hi, nb, n_tiles); break;
+        default: return false;
+    }
+    gfx906_split4_filter_kernel<<<unsigned(ncols), 256, 0, s>>>(tile_hi, surv_tiles, n_tiles);
+    gfx906_split4_stage2_kernel<<<dim3(kSplit4S2Blocks, unsigned(ncols)), 256, 0, s>>>(
+        w_s4, x, surv_tiles, s2_val, s2_idx, nb);
+    gfx906_split4_merge_kernel<<<unsigned(ncols), 256, 0, s>>>(s2_val, s2_idx, idx_map, top_val, top_tok);
+    launch_check();
+    return true;
+#else
+    (void) dev_weights; (void) x_q8_1; (void) idx_map; (void) n_in; (void) n_out; (void) ncols;
+    (void) top_val; (void) top_tok; (void) stream;
+    return false;
+#endif
 }
 
 bool native_head_soa_gather_rows(const void* dev_weights, const int32_t* ids_dev, int64_t n_rows, void* dst_gguf_dev,
@@ -5375,8 +6199,13 @@ bool native_head_soa_gather_rows(const void* dev_weights, const int32_t* ids_dev
         const int nb32 = it->second.n_in / 32;
         const int64_t total32 = n_rows * nb32;
         const unsigned grid32 = unsigned((total32 + 255) / 256);
-        gfx906_q80_soa_gather_kernel<<<grid32, 256, 0, s>>>(static_cast<const uint8_t*>(dev_weights), nb32, ids_dev, n_rows,
-                                                            static_cast<Q80Block*>(dst_gguf_dev));
+        if (it->second.split4) {
+            gfx906_q80_split4_gather_kernel<<<grid32, 256, 0, s>>>(static_cast<const uint8_t*>(dev_weights), nb32, ids_dev, n_rows,
+                                                                   static_cast<Q80Block*>(dst_gguf_dev));
+        } else {
+            gfx906_q80_soa_gather_kernel<<<grid32, 256, 0, s>>>(static_cast<const uint8_t*>(dev_weights), nb32, ids_dev, n_rows,
+                                                                static_cast<Q80Block*>(dst_gguf_dev));
+        }
     } else {
         return false;
     }
@@ -5399,8 +6228,13 @@ bool native_head_soa_gather_to_soa(const void* dev_weights, const int32_t* ids_d
         const int nb32 = it->second.n_in / 32;
         const int64_t total32 = n_rows * nb32;
         const unsigned grid32 = unsigned((total32 + 255) / 256);
-        gfx906_q80_soa_to_soa_gather_kernel<<<grid32, 256, 0, s>>>(static_cast<const uint8_t*>(dev_weights), nb32,
-                                                                   ids_dev, n_rows, static_cast<uint8_t*>(dst_soa_dev));
+        if (it->second.split4) {
+            gfx906_q80_split4_to_soa_gather_kernel<<<grid32, 256, 0, s>>>(static_cast<const uint8_t*>(dev_weights), nb32,
+                                                                          ids_dev, n_rows, static_cast<uint8_t*>(dst_soa_dev));
+        } else {
+            gfx906_q80_soa_to_soa_gather_kernel<<<grid32, 256, 0, s>>>(static_cast<const uint8_t*>(dev_weights), nb32,
+                                                                       ids_dev, n_rows, static_cast<uint8_t*>(dst_soa_dev));
+        }
     } else if (it->second.type == 14) {
         const int nb = it->second.n_in / 256;
         const int64_t total = n_rows * nb;

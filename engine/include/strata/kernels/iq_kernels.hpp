@@ -194,4 +194,14 @@ bool gemm_iq_f16_grouped(int ty, const void* W, size_t expert_bytes, int n_out, 
 void iq_set_old_kernels(bool old);
 bool iq_old_kernels();
 
+/// STRATA_MOE_SH9 (gfx906 Wave64): fold Q8_0 16x4-SoA shared expert (ffn_*_shexp, N=2048, n_ff=512) as a 9th route
+/// at blockIdx.y == 0 inside routed MoE gate/up and down launches (eliminates 120 low-occupancy launches/step).
+bool native_expert_sh9_enabled();
+bool native_expert_sh9_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff);
+bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                               const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
+                               int64_t cap_groups, int64_t cap_entries, const void* x_q8_1, void* scratch, float* out,
+                               const void* sh_gate, const void* sh_up, const void* sh_down, void* sh_hq, float* sh_out,
+                               int sh_ntok, void* stream);
+
 }  // namespace strata::kernels

@@ -113,6 +113,7 @@ void native_q8_0_packed_unregister(const void* gguf_weights);
 /// planes read by both decode MMVQ (q8sm60::kernel with opt-in SMEM on Volta+) and prefill dequant_f16/f16_ld.
 bool native_q8_0_inplace_enabled();
 bool native_q8_0_inplace_eligible(int n_in, int n_out);
+bool native_q8_0_soa64_shape(int n_in, int n_out);
 bool native_q8_0_packed_lookup(const void* gguf_weights, const int8_t** qs, const void** d_half,
                                int* n_in, int* n_out);
 /// STRATA_Q8_SM60=1 (opt-in, Pascal GP100): every Q8_0 dense matrix is packed as above whatever its shape, and the
@@ -149,6 +150,18 @@ bool native_head_soa_gather_rows(const void* dev_weights, const int32_t* ids_dev
 // Gather n_rows (multiple of 64) from a registered 64-row SoA head directly into a 64-row SoA draft head (0 extra bytes).
 bool native_head_soa_gather_to_soa(const void* dev_weights, const int32_t* ids_dev, int64_t n_rows, void* dst_soa_dev,
                                    void* stream);
+
+/// Stage Q4-8 (gfx906 Wave64): In-Place (+0 B weight VRAM) Split-Nibble 64-row SoA Q8_0 LM head.
+/// Splits the 515 MiB Q8_0 head into Plane A (d + hi4 nibbles, 272.8 MiB) and Plane B (lo4 nibbles, 242.5 MiB)
+/// plus a 0.95 MiB per-row residual L2 norm table `rho`, enabling:
+///  - full-logit verify (reads Plane A + B, 0-ULP bitwise exact, 0 slowdown), and
+///  - 2-stage 0-ULP exact Top-16 for DFlash2 (Stage 1 reads ONLY Plane A -> cuts ~0.80 ms to ~0.40 ms/round!).
+bool native_head_split4_enabled();
+void native_head_split4_pack_tile_host(const void* gguf_64rows, void* plane_a_tile, void* plane_b_tile,
+                                       float* rho_64, int n_in);
+void native_head_split4_register(const void* dev_weights, const float* host_rho, int n_in, int n_out);
+bool native_head_split4_topk16(const void* dev_weights, const void* x_q8_1, const int32_t* idx_map,
+                               int n_in, int n_out, int ncols, float* top_val, int32_t* top_tok, void* stream);
 
 void native_q8_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream);

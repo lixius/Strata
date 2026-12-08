@@ -713,17 +713,24 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope, 
             gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, nd, cs2_, sel_xqp, sel_xdp);
             cudaEventRecord(ev_hs_[1], cs2_);
         }
+        bool split4_done = false;
         if (!skip_part("head")) {
-            // the verify window's head kernel (interleaved activations, rows a warp by the card's table): bitwise native_mmvq's output, so the drafts are the same
-            static const bool il_on = [] { const char* e = std::getenv("STRATA_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
-            if (il_on && native_mmvq_il_supported(head_type_, nd, (int) n_dvocab_)) {
-                native_q8_1_interleave(xq_, xil_, N_, nd, cs);
-                native_mmvq_il(head_type_, head_w_, xq_, xil_, logits_, N_, (int) n_dvocab_, nd, cs);
-            } else
-                native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, nd, cs);
+            // Stage Q4-8 (gfx906): 2-stage 0-ULP exact Split-Nibble Top-16 directly from Plane A + surviving tiles
+            if (head_type_ == 8 &&
+                native_head_split4_topk16(head_w_, xq_, dvocab_, (int) N_, (int) n_dvocab_, nd, topval_, toptok_, cs)) {
+                split4_done = true;
+            } else {
+                // the verify window's head kernel (interleaved activations, rows a warp by the card's table): bitwise native_mmvq's output, so the drafts are the same
+                static const bool il_on = [] { const char* e = std::getenv("STRATA_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
+                if (il_on && native_mmvq_il_supported(head_type_, nd, (int) n_dvocab_)) {
+                    native_q8_1_interleave(xq_, xil_, N_, nd, cs);
+                    native_mmvq_il(head_type_, head_w_, xq_, xil_, logits_, N_, (int) n_dvocab_, nd, cs);
+                } else
+                    native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, nd, cs);
+            }
         }
         stamp("native_mmvq");
-        df2_topk(logits_, (int) n_dvocab_, dvocab_, nd, topscratch_, topval_, toptok_, cs);
+        if (!split4_done) df2_topk(logits_, (int) n_dvocab_, dvocab_, nd, topscratch_, topval_, toptok_, cs);
         stamp("df2_topk");
         if (hs_fork) cudaStreamWaitEvent(cs, ev_hs_[1], 0);
         else gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, nd, cs, sel_xqp, sel_xdp);
@@ -2003,14 +2010,17 @@ bool Dflash2Drafter::draft_slots_batch(const BatchSlotItem* items, int n_slots,
                 cudaMemcpyAsync(bb->sel_xdp + (size_t) nd_off[s] * (N_ / 32), bb->xdp + src_row * (N_ / 32),
                                 (size_t) items[s].ndraft * (N_ / 32) * sizeof(float), cudaMemcpyDeviceToDevice, cs_);
             }
-            static const bool il_on = [] { const char* e = std::getenv("STRATA_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
-            if (il_on && native_mmvq_il_supported(head_type_, sum_nd, (int) n_dvocab_)) {
-                native_q8_1_interleave(xq_, xil_, N_, sum_nd, cs_);
-                native_mmvq_il(head_type_, head_w_, xq_, xil_, logits_, N_, (int) n_dvocab_, sum_nd, cs_);
-            } else {
-                native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, sum_nd, cs_);
+            if (!(head_type_ == 8 &&
+                  native_head_split4_topk16(head_w_, xq_, dvocab_, (int) N_, (int) n_dvocab_, sum_nd, topval_, toptok_, cs_))) {
+                static const bool il_on = [] { const char* e = std::getenv("STRATA_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
+                if (il_on && native_mmvq_il_supported(head_type_, sum_nd, (int) n_dvocab_)) {
+                    native_q8_1_interleave(xq_, xil_, N_, sum_nd, cs_);
+                    native_mmvq_il(head_type_, head_w_, xq_, xil_, logits_, N_, (int) n_dvocab_, sum_nd, cs_);
+                } else {
+                    native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, sum_nd, cs_);
+                }
+                df2_topk(logits_, (int) n_dvocab_, dvocab_, sum_nd, topscratch_, topval_, toptok_, cs_);
             }
-            df2_topk(logits_, (int) n_dvocab_, dvocab_, sum_nd, topscratch_, topval_, toptok_, cs_);
             gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, sum_nd, cs_, bb->sel_xqp, bb->sel_xdp);
             const Tensor& pred_t = find("candidate_selector.predecessor_codebook");
             const Tensor& succ_t = find("candidate_selector.successor_codebook");

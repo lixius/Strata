@@ -1566,6 +1566,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                n <= kVerifyMaxT && shared_expert_native_bf16_enabled();
     };
     bool sg_gated_[2] = {false, false};   // per group: the combine applies the shared gate
+#if defined(STRATA_HIP_GFX906)
+    struct Sh9State {
+        bool on = false;
+        const void* gate = nullptr;
+        const void* up = nullptr;
+        const void* down = nullptr;
+    };
+    Sh9State sh9_[2];
+#endif
     if (!batch_rec_) groups_[T] = G;
     // Programmatic dependent launch (pdl.hpp; sm_90+, opt-in: STRATA_DF_PDL=1): the window's quantizations and dense
     // projections may start while the kernel before them finishes, loading their weights before they wait for its
@@ -3092,6 +3101,41 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
             nsw.q8_1 = sh_fork ? sh_xq_ : xq_;
             nsw.q8_1_il = (sh_fork || !g_mmvq_il()) ? nullptr : xil_;
+            bool sh9_use = false;
+#if defined(STRATA_HIP_GFX906)
+            sh9_[grp] = Sh9State{};
+            {
+                const auto& lay_sh9 = strata::kernels::cpu::expert_layout();
+                if ((ar_on() || dev_hits) && !sh_fork && sg_ready && dec_batch && n >= 1 && n <= 8 &&
+                    N == 2048 && g.n_ff == 512 && lay_sh9.native &&
+                    wsg->native_type == 8 && wsu->native_type == 8 && wsd->native_type == 8 &&
+                    native_expert_sh9_enabled()) {
+                    const auto& f_sh9 = lay_sh9.fmt[(size_t) l];
+                    const bool nib_on =
+#if STRATA_EXPERT_NIBBLE_BUILT
+                        strata::core::nibble::layer(l).on;
+#else
+                        false;
+#endif
+                    if (!nib_on && !f_sh9.had_gu && !f_sh9.had_d &&
+                        native_expert_sh9_supported(f_sh9.gu_type, f_sh9.d_type, f_sh9.n_embd, f_sh9.n_ff)) {
+                        const int8_t *pg = nullptr, *pu = nullptr, *pd = nullptr;
+                        int ing = 0, outg = 0, inu = 0, outu = 0, ind = 0, outd = 0;
+                        if (native_q8_0_packed_lookup(wsg->native_data, &pg, nullptr, &ing, &outg) &&
+                            native_q8_0_packed_lookup(wsu->native_data, &pu, nullptr, &inu, &outu) &&
+                            native_q8_0_packed_lookup(wsd->native_data, &pd, nullptr, &ind, &outd) &&
+                            ing == 2048 && outg == 512 && inu == 2048 && outu == 512 && ind == 512 && outd == 2048 &&
+                            !native_q8_0_soa64_shape(ing, outg) && !native_q8_0_soa64_shape(inu, outu) &&
+                            !native_q8_0_soa64_shape(ind, outd)) {
+                            sh9_use = true;
+                            sh9_[grp] = {true, pg, pu, pd};
+                            sg_gated_[grp] = true;
+                        }
+                    }
+                }
+            }
+#endif
+            if (!sh9_use) {
             // STRATA_VERIFY_QDEDUP=1 (not with the forked shared-expert stream, which quantizes into its own buffer): the
             // experts' q8_1 image of xm is made first and the shared expert's gate/up read it (quantize_q8_1_rows and
             // native_quantize_q8_1 write the same bytes)
@@ -3119,6 +3163,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (sh_fork) {
                 note_prio_tail(sh_cs_, -1);
                 cudaEventRecord(ev_join_, sh_cs_);
+            }
             }
         }
         if (strata::kernels::cpu::expert_layout().native) {
@@ -3180,6 +3225,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
 #endif
                 if (f.had_d) { L.had_block = f.had_block; L.d_signs = had_sh_; }   // APR: h is rotated in there
+#if defined(STRATA_HIP_GFX906)
+                if (vram && sh9_[grp].on) {
+                    if (native_expert_grouped_sh9(L, gp, gs, gn, p_dst, p_tok, cap, cap,
+                                                  nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf,
+                                                  sh9_[grp].gate, sh9_[grp].up, sh9_[grp].down,
+                                                  sh_gate_ + (size_t) tb * g.n_ff, shared_ + tb * N, n, cs))
+                        return;
+                }
+#endif
                 native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
                                       nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy);
             } else {

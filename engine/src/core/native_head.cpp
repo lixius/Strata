@@ -246,9 +246,35 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                              strata::kernels::native_head_soa_enabled() &&
                              strata::kernels::native_head_soa_eligible((int) tensor->type, (int) n_in, (int) n_out) &&
                              !((int) tensor->type == 14 && strata::kernels::native_q6_k_packed_enabled()));
+        const bool do_split4 = do_soa && ((int) tensor->type == 8) && strata::kernels::native_head_split4_enabled();
+        std::vector<float> split4_rho;
         strata::platform::advise_willneed(gguf.tensor_data(*tensor), bytes);
         if (status == cudaSuccess && host == nullptr) {
-            if (do_soa) {
+            if (do_split4) {
+                // Stage Q4-8: In-Place (+0 B weight VRAM) Per-Tile Split-Nibble 64-row SoA Q8_0 head:
+                // Each 64-row tile (nb*2176 B = 136 KB) holds [Plane A: nb*1152 B (72 KB) | Plane B: nb*1024 B (64 KB)],
+                // staying inside the same 2MB TLB page for zero-slowdown full verify while Stage 1 streams 72 KB contiguous Plane A.
+                const auto* raw = static_cast<const uint8_t*>(gguf.tensor_data(*tensor));
+                const uint64_t nb = (uint64_t) (n_in / 32);
+                const uint64_t tile_b = 64ull * nb * 34ull;
+                const uint64_t tile_a_b = nb * 1152ull;
+                const int64_t n_tiles = n_out / 64;
+                constexpr int64_t kChunkTiles = 64;
+                std::vector<uint8_t> stage((size_t) std::min(n_tiles, kChunkTiles) * (size_t) tile_b);
+                split4_rho.resize((size_t) n_out);
+                for (int64_t t0 = 0; t0 < n_tiles && status == cudaSuccess; t0 += kChunkTiles) {
+                    const int64_t nt = std::min(n_tiles - t0, kChunkTiles);
+                    for (int64_t i = 0; i < nt; ++i) {
+                        uint8_t* dst_tile = stage.data() + (size_t) i * (size_t) tile_b;
+                        strata::kernels::native_head_split4_pack_tile_host(
+                            raw + (uint64_t) (t0 + i) * tile_b,
+                            dst_tile, dst_tile + tile_a_b,
+                            split4_rho.data() + (size_t) (t0 + i) * 64u, (int) n_in);
+                    }
+                    status = cudaMemcpy(static_cast<uint8_t*>(weights) + (uint64_t) t0 * tile_b, stage.data(),
+                                        (size_t) nt * (size_t) tile_b, cudaMemcpyHostToDevice);
+                }
+            } else if (do_soa) {
                 // Stage 11.2: In-Place 64-row SoA Tile Repack on CPU in 64-tile (~8.6 MiB) chunks -> +0 B VRAM!
                 const auto* raw = static_cast<const uint8_t*>(gguf.tensor_data(*tensor));
                 const uint64_t row_b = bytes / (uint64_t) n_out;
@@ -286,7 +312,11 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         n_in_ = (int) n_in;
         n_out_ = (int) n_out;
         type_ = (int) tensor->type;
-        if (do_soa) {
+        if (do_split4) {
+            strata::kernels::native_head_split4_register(weights_, split4_rho.data(), n_in_, n_out_);
+            std::fprintf(stderr, "strata generate: Stage Q4-8 In-Place Split-Nibble 64-row SoA %s head repacked (+0 B weight VRAM, %d x %d)\n",
+                         strata::ggml_type_name((uint32_t) type_), n_out_, n_in_);
+        } else if (do_soa) {
             strata::kernels::native_head_soa_register(weights_, type_, n_in_, n_out_);
             std::fprintf(stderr, "strata generate: Stage 11.2 In-Place 64-row SoA %s head repacked (+0 B VRAM, %d x %d)\n",
                          strata::ggml_type_name((uint32_t) type_), n_out_, n_in_);
