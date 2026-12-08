@@ -108,6 +108,10 @@ This personal fork maintains deep AMD Instinct MI50 (`gfx906`, 32 GiB HBM2) opti
   - **Never `git push`** without explicit user instruction.
   - **Dedicated `.cuh` + thin hooks**: Place new `gfx906`-only kernels in dedicated `.cuh` headers (e.g. `engine/src/kernels/cuda/gfx906_*.cuh`) with thin `#if defined(STRATA_HIP_GFX906)` hooks inside upstream files (`native_mmvq.cu`, `iq_kernels.cu`, `verify.cpp`) to minimize upstream merge conflicts and keep `flash_next` + non-`gfx906` builds green.
   - **Feature flag every optimization**: Gate every new optimization behind an opt-out environment variable for rapid A/B bisection and emergency bypass.
+- **Fast kernel-iteration workflow (avoid multi-hour tuning loops)**:
+  - **One kernel family per step & commit**: Never bundle two unrelated kernel families (e.g. HC and Router) into the same step or build/debug cycle.
+  - **Converge ISA/VGPR on a minimal build target first**: Large multi-template TUs (`fused_gr.cu`, `native_mmvq.cu`, `kernels.cu`) cost 3–4 min per rebuild+test round. First verify `0 B` spill, VGPR occupancy cliffs, `readfirstlane` SMEM broadcasts, and cross-CTA `glc` coherence on a standalone microbench or single-`T` instantiation (`ninja <single_target>`), then expand to the full template matrix.
+  - **Audit all live tensor dtype paths before repacking weights**: On `UD-Q5_K_XL`, check every variant in the GGUF (e.g. `hc_*_inject` uses `Q8_0`, `q8_inject != nullptr`) before wiring in-place weight repacks so dispatchers never fall back to legacy kernels on repacked buffers.
 - **Mandatory quality gates before deploying a kernel change**:
   1. **Snapshot baseline first**: `./deploy/mi50/dev-mi50.sh snapshot` saves `strata.last_good` for apples-to-apples A/B and instant rollback.
   2. **ELF 0-spill gate**: `./deploy/mi50/dev-mi50.sh audit` (`deploy/mi50/elf-audit-gfx906.py`) must pass with `0 B` spill on all protected `gfx906` hot kernels.

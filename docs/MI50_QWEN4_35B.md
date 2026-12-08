@@ -410,6 +410,8 @@ API_KEY="your-secret" ./deploy/mi50/strata-qwen4-35b.sh -H 0.0.0.0 -p 8082 -d
    - **高 VGPR 核内勿盲插 `__builtin_amdgcn_sched_barrier(0)`，且 `LDS-X` 并非总是优于 Split-K**：BF16 Router 中强加 `sched_barrier(0)` 导致寄存器溢出、延迟暴跌 `3×`（`0.428 → 1.224 ms`）；`LDS-X` 方案因 7 次 `__syncthreads()` 同步也严格慢于多 Wave Split-K。
    - **按值传参的指针数组与非标量化 Wave ID 是隐性 Spill 元凶**：`block_scores_multi_kernel` 运行期索引按值传入的 `QsaScoreRows` 制造 `48 B` spill（改为独立共享键核 + 常索引 LDS 解包后 `0 B` spill）；`gdn_chunk_scan_gfx906_kernel` 因未对 Wave 均匀的 `w = tid >> 6` 调 `__builtin_amdgcn_readfirstlane` 且将 `sg/sexpg/sbeta` 拆为 3 个独立 `__shared__` 数组而产生 `40 B` spill（标量化 `w` + 合并 `ScalarBuf` + `kac/kbc` 拆分后降至 `V=123, 0 B spill`）。
    - **HIP Graph 捕获期间严禁 `cudaMalloc`/`cudaMemset`**：Split-K scratch 必须在权重加载阶段按设备预分配，运行期仅做无分配流绑定。
+   - **HC `Q8_0` 原地重排三坑（`q8_inject` / `c16 glc` / `readfirstlane`）**：`UD-Q5_K_XL` 的 `hc_*_inject` 同样是 `Q8_0`（`q8_inject != nullptr`），原地重排后分发器必须全覆盖 `q8_inject` 分支，否则会回退旧内核错读重排权重；跨 CTA 读回中间缓冲（如 `c16` 读 `mixed`）必须用 agent-scope `__hip_atomic_load` (`glc`) 防 L1 脏缓存；Wave 均匀循环变量与指针偏移（如 `kw`）务必用 `__builtin_amdgcn_readfirstlane` 标量化以保 `s_load` 广播、防止 VGPR 跨过 `T=8` 占用率悬崖（`79 VGPR`）。
+   - **重模板 `.cu` 快迭代纪律（防单步拉长至 1+ 小时）**：`fused_gr.cu` / `native_mmvq.cu` / `kernels.cu` 全模板重编加真机校验单轮需 3–4 分钟；探索新核时应先在独立 microbench 或单 `T` 编译单元中用 `llvm-objdump` 与 `elf-audit` 锁死 VGPR、`0 B` spill 与指令形态，收敛后再合入全模板矩阵；两套独立内核（如 HC 与 Router）拆成独立步骤与 commit，避免绑在同一迭代环里。
 
 ### 8.2 后续优化空间与外部参考评估（`jwyjohn/qwen4-35b-a3b-mi50` 拆解）
 
