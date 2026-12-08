@@ -2,9 +2,10 @@
 # =============================================================================
 #  strata-qwen4-35b.sh — AMD Instinct MI50 (gfx906) Qwen4-35B-A3B 生产级部署脚本
 #  支持 UD-Q5_K_XL / UD-Q4_K_XL 全显存常驻 + Engram 内存常驻 (--ple-io ram)
-#  完整启用 Stage Q4-0 ~ Q4-8 全部 gfx906 专核（纯 FP32 Q8_0 HCF、SoA64 宽稠密 Q8_0、
-#  i8b64 V4 K-quant 预填充、Wave64 融合 Router+Plan、0-spill K-quant + SH9 共享专家折叠、
-#  原位 Per-Tile Split-Nibble Q8_0 词表头 + RadixArk DFlash2 块扩散投机解码）
+#  完整启用 Stage Q4-0 ~ Q4-9 全部 gfx906 专核（纯 FP32 Q8_0 HCF / 64-row SoA HC、
+#  SoA64 宽稠密 Q8_0 + out-proj Split-K、Split-K Wave64 BF16 Router + O(1) Bitmask Plan、
+#  i8b64 V4 K-quant 预填充 + 0-spill GDN Chunk Scan + blk.39 末层早退、0-spill K-quant + SH9、
+#  0-spill Wave64 DPP QSA Scorer、原位 Split-Nibble Q8_0 词表头 + DFlash2 Q4_0 SoA64 + FP16 Ring 64-key Attn）
 #
 #  用法:
 #    ./strata-qwen4-35b.sh --preset q5-prod -d      # 线上生产固定档 (= q5-p2-512k + 0.0.0.0:8082 + 36G/8G/1024 会话缓存，推荐一键启动)
@@ -785,6 +786,14 @@ if "$DRAFT_LOG" == "1":
     env["STRATA_DRAFT_LOG"] = "1"
 for _k, _v in [
     ("STRATA_Q8_SOA64", "${STRATA_Q8_SOA64:-}"),
+    ("STRATA_Q8_SOA64_OUT", "${STRATA_Q8_SOA64_OUT:-}"),
+    ("STRATA_HC_Q8_SOA64", "${STRATA_HC_Q8_SOA64:-}"),
+    ("STRATA_BF16_W64_V2", "${STRATA_BF16_W64_V2:-}"),
+    ("STRATA_DF2_Q4_SOA64", "${STRATA_DF2_Q4_SOA64:-}"),
+    ("STRATA_DF2_RING_FP16", "${STRATA_DF2_RING_FP16:-}"),
+    ("STRATA_DF2_ATTN_CHUNK", "${STRATA_DF2_ATTN_CHUNK:-}"),
+    ("STRATA_PF_LAST_KV_ONLY", "${STRATA_PF_LAST_KV_ONLY:-}"),
+    ("STRATA_QSA_SCORES_GFX906", "${STRATA_QSA_SCORES_GFX906:-}"),
     ("STRATA_MOE_SH9", "${STRATA_MOE_SH9:-}"),
     ("STRATA_HEAD_SPLIT4", "${STRATA_HEAD_SPLIT4:-}"),
 ]:

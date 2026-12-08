@@ -1,0 +1,1082 @@
+{
+  "short24": {
+    "last_good": {
+      "n_reqs": 24,
+      "tokens": 6144,
+      "ms": 40184,
+      "rounds": 2615,
+      "agg_tok_s": 152.9,
+      "ms_per_round": 15.367,
+      "acc": 3529,
+      "att": 6318,
+      "acc_rate_pct": 55.86,
+      "tokens_per_round": 2.35,
+      "requests": [
+        {
+          "prompt": 46,
+          "gen": 256,
+          "ms": 1479,
+          "tok_s": 173.1,
+          "acc": 168,
+          "att": 285,
+          "rounds": 88
+        },
+        {
+          "prompt": 46,
+          "gen": 256,
+          "ms": 1470,
+          "tok_s": 174.2,
+          "acc": 167,
+          "att": 275,
+          "rounds": 89
+        },
+        {
+          "prompt": 48,
+          "gen": 256,
+          "ms": 2071,
+          "tok_s": 123.6,
+          "acc": 112,
+          "att": 268,
+          "rounds": 144
+        },
+        {
+          "prompt": 48,
+          "gen": 256,
+          "ms": 1992,
+          "tok_s": 128.5,
+          "acc": 114,
+          "att": 240,
+          "rounds": 142
+        },
+        {
+          "prompt": 45,
+          "gen": 256,
+          "ms": 2186,
+          "tok_s": 117.1,
+          "acc": 89,
+          "att": 208,
+          "rounds": 167
+        },
+        {
+          "prompt": 45,
+          "gen": 256,
+          "ms": 2054,
+          "tok_s": 124.7,
+          "acc": 120,
+          "att": 287,
+          "rounds": 136
+        },
+        {
+          "prompt": 51,
+          "gen": 256,
+          "ms": 2143,
+          "tok_s": 119.4,
+          "acc": 77,
+          "att": 144,
+          "rounds": 179
+        },
+        {
+          "prompt": 51,
+          "gen": 256,
+          "ms": 1912,
+          "tok_s": 133.9,
+          "acc": 130,
+          "att": 275,
+          "rounds": 126
+        },
+        {
+          "prompt": 41,
+          "gen": 256,
+          "ms": 1648,
+          "tok_s": 155.4,
+          "acc": 150,
+          "att": 254,
+          "rounds": 106
+        },
+        {
+          "prompt": 41,
+          "gen": 256,
+          "ms": 1532,
+          "tok_s": 167.1,
+          "acc": 162,
+          "att": 275,
+          "rounds": 94
+        },
+        {
+          "prompt": 38,
+          "gen": 256,
+          "ms": 1870,
+          "tok_s": 136.9,
+          "acc": 128,
+          "att": 248,
+          "rounds": 128
+        },
+        {
+          "prompt": 38,
+          "gen": 256,
+          "ms": 1809,
+          "tok_s": 141.5,
+          "acc": 136,
+          "att": 253,
+          "rounds": 120
+        },
+        {
+          "prompt": 44,
+          "gen": 256,
+          "ms": 1777,
+          "tok_s": 144.1,
+          "acc": 146,
+          "att": 304,
+          "rounds": 110
+        },
+        {
+          "prompt": 44,
+          "gen": 256,
+          "ms": 1694,
+          "tok_s": 151.1,
+          "acc": 148,
+          "att": 274,
+          "rounds": 108
+        },
+        {
+          "prompt": 44,
+          "gen": 256,
+          "ms": 1634,
+          "tok_s": 156.6,
+          "acc": 151,
+          "att": 251,
+          "rounds": 105
+        },
+        {
+          "prompt": 44,
+          "gen": 256,
+          "ms": 1542,
+          "tok_s": 166.0,
+          "acc": 159,
+          "att": 258,
+          "rounds": 97
+        },
+        {
+          "prompt": 52,
+          "gen": 256,
+          "ms": 899,
+          "tok_s": 284.8,
+          "acc": 214,
+          "att": 258,
+          "rounds": 42
+        },
+        {
+          "prompt": 52,
+          "gen": 256,
+          "ms": 1003,
+          "tok_s": 255.3,
+          "acc": 206,
+          "att": 270,
+          "rounds": 50
+        },
+        {
+          "prompt": 48,
+          "gen": 256,
+          "ms": 1300,
+          "tok_s": 196.9,
+          "acc": 183,
+          "att": 284,
+          "rounds": 73
+        },
+        {
+          "prompt": 48,
+          "gen": 256,
+          "ms": 1152,
+          "tok_s": 222.2,
+          "acc": 195,
+          "att": 281,
+          "rounds": 61
+        },
+        {
+          "prompt": 40,
+          "gen": 256,
+          "ms": 1874,
+          "tok_s": 136.6,
+          "acc": 128,
+          "att": 249,
+          "rounds": 128
+        },
+        {
+          "prompt": 40,
+          "gen": 256,
+          "ms": 1799,
+          "tok_s": 142.3,
+          "acc": 145,
+          "att": 319,
+          "rounds": 111
+        },
+        {
+          "prompt": 44,
+          "gen": 256,
+          "ms": 1759,
+          "tok_s": 145.6,
+          "acc": 146,
+          "att": 300,
+          "rounds": 110
+        },
+        {
+          "prompt": 44,
+          "gen": 256,
+          "ms": 1585,
+          "tok_s": 161.5,
+          "acc": 155,
+          "att": 258,
+          "rounds": 101
+        }
+      ]
+    },
+    "stage_q4_9": {
+      "n_reqs": 24,
+      "tokens": 6144,
+      "ms": 35952,
+      "rounds": 2502,
+      "agg_tok_s": 170.89,
+      "ms_per_round": 14.369,
+      "acc": 3642,
+      "att": 6342,
+      "acc_rate_pct": 57.43,
+      "tokens_per_round": 2.456,
+      "requests": [
+        {
+          "prompt": 46,
+          "gen": 256,
+          "ms": 1379,
+          "tok_s": 185.6,
+          "acc": 163,
+          "att": 263,
+          "rounds": 93
+        },
+        {
+          "prompt": 46,
+          "gen": 256,
+          "ms": 1627,
+          "tok_s": 157.3,
+          "acc": 145,
+          "att": 304,
+          "rounds": 111
+        },
+        {
+          "prompt": 48,
+          "gen": 256,
+          "ms": 1680,
+          "tok_s": 152.4,
+          "acc": 136,
+          "att": 266,
+          "rounds": 120
+        },
+        {
+          "prompt": 48,
+          "gen": 256,
+          "ms": 1825,
+          "tok_s": 140.3,
+          "acc": 127,
+          "att": 302,
+          "rounds": 129
+        },
+        {
+          "prompt": 45,
+          "gen": 256,
+          "ms": 2234,
+          "tok_s": 114.6,
+          "acc": 50,
+          "att": 122,
+          "rounds": 206
+        },
+        {
+          "prompt": 45,
+          "gen": 256,
+          "ms": 1843,
+          "tok_s": 138.9,
+          "acc": 122,
+          "att": 271,
+          "rounds": 134
+        },
+        {
+          "prompt": 51,
+          "gen": 256,
+          "ms": 1740,
+          "tok_s": 147.1,
+          "acc": 131,
+          "att": 271,
+          "rounds": 125
+        },
+        {
+          "prompt": 51,
+          "gen": 256,
+          "ms": 1652,
+          "tok_s": 154.9,
+          "acc": 138,
+          "att": 264,
+          "rounds": 118
+        },
+        {
+          "prompt": 41,
+          "gen": 256,
+          "ms": 1466,
+          "tok_s": 174.6,
+          "acc": 155,
+          "att": 256,
+          "rounds": 101
+        },
+        {
+          "prompt": 41,
+          "gen": 256,
+          "ms": 1420,
+          "tok_s": 180.3,
+          "acc": 158,
+          "att": 248,
+          "rounds": 98
+        },
+        {
+          "prompt": 38,
+          "gen": 256,
+          "ms": 1615,
+          "tok_s": 158.5,
+          "acc": 142,
+          "att": 265,
+          "rounds": 114
+        },
+        {
+          "prompt": 38,
+          "gen": 256,
+          "ms": 1474,
+          "tok_s": 173.7,
+          "acc": 157,
+          "att": 282,
+          "rounds": 99
+        },
+        {
+          "prompt": 44,
+          "gen": 256,
+          "ms": 1523,
+          "tok_s": 168.0,
+          "acc": 153,
+          "att": 282,
+          "rounds": 103
+        },
+        {
+          "prompt": 44,
+          "gen": 256,
+          "ms": 1293,
+          "tok_s": 198.0,
+          "acc": 170,
+          "att": 257,
+          "rounds": 86
+        },
+        {
+          "prompt": 44,
+          "gen": 256,
+          "ms": 1489,
+          "tok_s": 171.9,
+          "acc": 154,
+          "att": 264,
+          "rounds": 102
+        },
+        {
+          "prompt": 44,
+          "gen": 256,
+          "ms": 1554,
+          "tok_s": 164.8,
+          "acc": 149,
+          "att": 276,
+          "rounds": 107
+        },
+        {
+          "prompt": 52,
+          "gen": 256,
+          "ms": 855,
+          "tok_s": 299.5,
+          "acc": 212,
+          "att": 265,
+          "rounds": 44
+        },
+        {
+          "prompt": 52,
+          "gen": 256,
+          "ms": 791,
+          "tok_s": 323.6,
+          "acc": 215,
+          "att": 246,
+          "rounds": 41
+        },
+        {
+          "prompt": 48,
+          "gen": 256,
+          "ms": 1223,
+          "tok_s": 209.4,
+          "acc": 180,
+          "att": 283,
+          "rounds": 76
+        },
+        {
+          "prompt": 48,
+          "gen": 256,
+          "ms": 979,
+          "tok_s": 261.4,
+          "acc": 202,
+          "att": 278,
+          "rounds": 54
+        },
+        {
+          "prompt": 40,
+          "gen": 256,
+          "ms": 1691,
+          "tok_s": 151.4,
+          "acc": 141,
+          "att": 312,
+          "rounds": 115
+        },
+        {
+          "prompt": 40,
+          "gen": 256,
+          "ms": 1829,
+          "tok_s": 139.9,
+          "acc": 119,
+          "att": 258,
+          "rounds": 137
+        },
+        {
+          "prompt": 44,
+          "gen": 256,
+          "ms": 1450,
+          "tok_s": 176.6,
+          "acc": 157,
+          "att": 265,
+          "rounds": 99
+        },
+        {
+          "prompt": 44,
+          "gen": 256,
+          "ms": 1320,
+          "tok_s": 193.9,
+          "acc": 166,
+          "att": 242,
+          "rounds": 90
+        }
+      ]
+    }
+  },
+  "long8": {
+    "last_good": {
+      "n_reqs": 8,
+      "tokens": 2048,
+      "ms": 12695,
+      "rounds": 710,
+      "agg_tok_s": 161.32,
+      "ms_per_round": 17.88,
+      "acc": 1338,
+      "att": 2134,
+      "acc_rate_pct": 62.7,
+      "tokens_per_round": 2.885,
+      "requests": [
+        {
+          "prompt": 17839,
+          "gen": 256,
+          "ms": 1418,
+          "tok_s": 180.5,
+          "acc": 178,
+          "att": 249,
+          "rounds": 78
+        },
+        {
+          "prompt": 17844,
+          "gen": 256,
+          "ms": 1562,
+          "tok_s": 163.9,
+          "acc": 170,
+          "att": 273,
+          "rounds": 86
+        },
+        {
+          "prompt": 17849,
+          "gen": 256,
+          "ms": 1718,
+          "tok_s": 149.0,
+          "acc": 158,
+          "att": 282,
+          "rounds": 98
+        },
+        {
+          "prompt": 17841,
+          "gen": 256,
+          "ms": 1780,
+          "tok_s": 143.8,
+          "acc": 155,
+          "att": 285,
+          "rounds": 101
+        },
+        {
+          "prompt": 17839,
+          "gen": 256,
+          "ms": 1324,
+          "tok_s": 193.4,
+          "acc": 186,
+          "att": 249,
+          "rounds": 70
+        },
+        {
+          "prompt": 17844,
+          "gen": 256,
+          "ms": 1861,
+          "tok_s": 137.6,
+          "acc": 143,
+          "att": 250,
+          "rounds": 113
+        },
+        {
+          "prompt": 17849,
+          "gen": 256,
+          "ms": 1342,
+          "tok_s": 190.8,
+          "acc": 187,
+          "att": 266,
+          "rounds": 69
+        },
+        {
+          "prompt": 17841,
+          "gen": 256,
+          "ms": 1690,
+          "tok_s": 151.5,
+          "acc": 161,
+          "att": 280,
+          "rounds": 95
+        }
+      ]
+    },
+    "stage_q4_9": {
+      "n_reqs": 8,
+      "tokens": 2048,
+      "ms": 11843,
+      "rounds": 713,
+      "agg_tok_s": 172.93,
+      "ms_per_round": 16.61,
+      "acc": 1335,
+      "att": 2152,
+      "acc_rate_pct": 62.04,
+      "tokens_per_round": 2.872,
+      "requests": [
+        {
+          "prompt": 17839,
+          "gen": 256,
+          "ms": 1355,
+          "tok_s": 188.9,
+          "acc": 176,
+          "att": 257,
+          "rounds": 80
+        },
+        {
+          "prompt": 17844,
+          "gen": 256,
+          "ms": 1758,
+          "tok_s": 145.6,
+          "acc": 150,
+          "att": 320,
+          "rounds": 106
+        },
+        {
+          "prompt": 17849,
+          "gen": 256,
+          "ms": 1642,
+          "tok_s": 155.9,
+          "acc": 152,
+          "att": 268,
+          "rounds": 104
+        },
+        {
+          "prompt": 17841,
+          "gen": 256,
+          "ms": 1337,
+          "tok_s": 191.5,
+          "acc": 181,
+          "att": 280,
+          "rounds": 75
+        },
+        {
+          "prompt": 17839,
+          "gen": 256,
+          "ms": 1255,
+          "tok_s": 204.0,
+          "acc": 185,
+          "att": 259,
+          "rounds": 71
+        },
+        {
+          "prompt": 17844,
+          "gen": 256,
+          "ms": 1759,
+          "tok_s": 145.6,
+          "acc": 140,
+          "att": 251,
+          "rounds": 116
+        },
+        {
+          "prompt": 17849,
+          "gen": 256,
+          "ms": 1539,
+          "tok_s": 166.3,
+          "acc": 159,
+          "att": 252,
+          "rounds": 97
+        },
+        {
+          "prompt": 17841,
+          "gen": 256,
+          "ms": 1198,
+          "tok_s": 213.7,
+          "acc": 192,
+          "att": 265,
+          "rounds": 64
+        }
+      ]
+    }
+  },
+  "suite7": {
+    "last_good": {
+      "n_reqs": 7,
+      "tokens": 3306,
+      "ms": 16298,
+      "rounds": 874,
+      "agg_tok_s": 202.85,
+      "ms_per_round": 18.648,
+      "acc": 2432,
+      "att": 3448,
+      "acc_rate_pct": 70.53,
+      "tokens_per_round": 3.783,
+      "requests": [
+        {
+          "prompt": 45,
+          "gen": 512,
+          "ms": 1971,
+          "tok_s": 259.8,
+          "acc": 413,
+          "att": 529,
+          "rounds": 99
+        },
+        {
+          "prompt": 499,
+          "gen": 426,
+          "ms": 1598,
+          "tok_s": 266.5,
+          "acc": 352,
+          "att": 500,
+          "rounds": 74
+        },
+        {
+          "prompt": 55,
+          "gen": 512,
+          "ms": 1926,
+          "tok_s": 265.8,
+          "acc": 415,
+          "att": 520,
+          "rounds": 97
+        },
+        {
+          "prompt": 62,
+          "gen": 320,
+          "ms": 1899,
+          "tok_s": 168.5,
+          "acc": 206,
+          "att": 360,
+          "rounds": 114
+        },
+        {
+          "prompt": 30038,
+          "gen": 512,
+          "ms": 2929,
+          "tok_s": 174.8,
+          "acc": 353,
+          "att": 516,
+          "rounds": 159
+        },
+        {
+          "prompt": 30136,
+          "gen": 512,
+          "ms": 3392,
+          "tok_s": 150.9,
+          "acc": 311,
+          "att": 495,
+          "rounds": 201
+        },
+        {
+          "prompt": 30112,
+          "gen": 512,
+          "ms": 2583,
+          "tok_s": 198.2,
+          "acc": 382,
+          "att": 528,
+          "rounds": 130
+        }
+      ]
+    },
+    "stage_q4_9": {
+      "n_reqs": 7,
+      "tokens": 3306,
+      "ms": 15226,
+      "rounds": 883,
+      "agg_tok_s": 217.13,
+      "ms_per_round": 17.243,
+      "acc": 2423,
+      "att": 3523,
+      "acc_rate_pct": 68.78,
+      "tokens_per_round": 3.744,
+      "requests": [
+        {
+          "prompt": 45,
+          "gen": 512,
+          "ms": 1869,
+          "tok_s": 273.9,
+          "acc": 411,
+          "att": 555,
+          "rounds": 101
+        },
+        {
+          "prompt": 499,
+          "gen": 426,
+          "ms": 1428,
+          "tok_s": 298.4,
+          "acc": 355,
+          "att": 483,
+          "rounds": 71
+        },
+        {
+          "prompt": 55,
+          "gen": 512,
+          "ms": 1753,
+          "tok_s": 292.2,
+          "acc": 417,
+          "att": 525,
+          "rounds": 95
+        },
+        {
+          "prompt": 62,
+          "gen": 320,
+          "ms": 1832,
+          "tok_s": 174.7,
+          "acc": 196,
+          "att": 345,
+          "rounds": 124
+        },
+        {
+          "prompt": 30038,
+          "gen": 512,
+          "ms": 2647,
+          "tok_s": 193.4,
+          "acc": 358,
+          "att": 512,
+          "rounds": 154
+        },
+        {
+          "prompt": 30136,
+          "gen": 512,
+          "ms": 3175,
+          "tok_s": 161.3,
+          "acc": 311,
+          "att": 532,
+          "rounds": 201
+        },
+        {
+          "prompt": 30112,
+          "gen": 512,
+          "ms": 2522,
+          "tok_s": 203.0,
+          "acc": 375,
+          "att": 571,
+          "rounds": 137
+        }
+      ]
+    }
+  },
+  "suite7_json": {
+    "base": {
+      "tag": "suite7_base",
+      "cases": {
+        "code_py_greedy": {
+          "prompt_tokens": 45,
+          "completion_tokens": 512,
+          "wall_s": 2.131,
+          "pp_tps": 356.6,
+          "pp_ms": 126.2,
+          "dec_tps": 259.8,
+          "dec_ms": 1970.9,
+          "head_text": "```python \"\"\"Thread-safe LRU Cache with TTL expiration.\"\"\"  import threading import time from collections import OrderedDict from typing imp",
+          "has_alpha": false,
+          "has_beta": false,
+          "has_gamma": false
+        },
+        "json_edit_greedy": {
+          "prompt_tokens": 499,
+          "completion_tokens": 426,
+          "wall_s": 2.405,
+          "pp_tps": 646.4,
+          "pp_ms": 772.0,
+          "dec_tps": 266.5,
+          "dec_ms": 1598.3,
+          "head_text": "```json {\"tool\":\"write_file\",\"path\":\"/etc/strata.json\",\"content\":\"{\\n  \\\"service\\\": \\\"strata-mi50-gateway\\\",\\n  \\\"version\\\": \\\"2.5.0\\\",\\n  \\",
+          "has_alpha": false,
+          "has_beta": false,
+          "has_gamma": false
+        },
+        "think_math_greedy": {
+          "prompt_tokens": 55,
+          "completion_tokens": 512,
+          "wall_s": 2.118,
+          "pp_tps": 348.8,
+          "pp_ms": 157.7,
+          "dec_tps": 265.8,
+          "dec_ms": 1926.5,
+          "head_text": "We need n + 2 | n\u00b3 + 2n + 3.  Do polynomial division: n\u00b3 + 2n + 3 divided by n + 2.  n\u00b3 + 0n\u00b2 + 2n + 3 \u00f7 (n+2): - n\u00b3 / n = n\u00b2, multiply: n\u00b3 ",
+          "has_alpha": false,
+          "has_beta": false,
+          "has_gamma": false
+        },
+        "zh_prose_t07": {
+          "prompt_tokens": 62,
+          "completion_tokens": 320,
+          "wall_s": 2.111,
+          "pp_tps": 348.7,
+          "pp_ms": 177.8,
+          "dec_tps": 168.5,
+          "dec_ms": 1899.2,
+          "head_text": "# AMD Vega20 (gfx906) \u8fd0\u884c\u7a00\u758f MoE \u5927\u8bed\u8a00\u6a21\u578b\uff1a\u6027\u80fd\u74f6\u9888\u4e0e\u4f18\u5316\u7b56\u7565  ---  ## \u4e00\u3001\u786c\u4ef6\u57fa\u7840\u67b6\u6784\u56de\u987e  ### 1.1 Vega20 / gfx906 \u6838\u5fc3\u89c4\u683c  ``` \u250c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500",
+          "has_alpha": false,
+          "has_beta": false,
+          "has_gamma": false
+        },
+        "agent_22k_t1_temp06": {
+          "prompt_tokens": 30038,
+          "completion_tokens": 512,
+          "wall_s": 18.279,
+          "pp_tps": 1966.4,
+          "pp_ms": 15275.5,
+          "dec_tps": 174.8,
+          "dec_ms": 2929.3,
+          "head_text": "The user wants me to locate the three critical bugs, quote exact alert/audit keys, and emit a concise JSON patch plan plus unified diff for ",
+          "has_alpha": true,
+          "has_beta": true,
+          "has_gamma": true
+        },
+        "agent_22k_t2_reuse": {
+          "prompt_tokens": 30136,
+          "completion_tokens": 512,
+          "wall_s": 3.761,
+          "pp_tps": 316.9,
+          "pp_ms": 321.9,
+          "dec_tps": 150.9,
+          "dec_ms": 3391.9,
+          "head_text": "The user wants a standalone Python verification script + bash commands that check TelemetryRing_18, TokenBucket_54, and wave64_sum_89, inclu",
+          "has_alpha": true,
+          "has_beta": true,
+          "has_gamma": true
+        },
+        "agent_22k_t3_greedy": {
+          "prompt_tokens": 30112,
+          "completion_tokens": 512,
+          "wall_s": 18.412,
+          "pp_tps": 1911.0,
+          "pp_ms": 15757.4,
+          "dec_tps": 198.2,
+          "dec_ms": 2583.2,
+          "head_text": "## Bug Summaries  ### CRITICAL_BUG_ALPHA (TelemetryRing_18) **Alert Key:** `AGENT-ALPHA-4917` **Location:** Module 18 \u2014 Lock-free ring buffe",
+          "has_alpha": true,
+          "has_beta": true,
+          "has_gamma": true
+        }
+      }
+    },
+    "new": {
+      "tag": "suite7_new",
+      "cases": {
+        "code_py_greedy": {
+          "prompt_tokens": 45,
+          "completion_tokens": 512,
+          "wall_s": 2.021,
+          "pp_tps": 381.4,
+          "pp_ms": 118.0,
+          "dec_tps": 273.9,
+          "dec_ms": 1869.0,
+          "head_text": "```python \"\"\"Thread-safe LRU Cache with TTL expiration.\"\"\"  import threading import time from collections import OrderedDict from typing imp",
+          "has_alpha": false,
+          "has_beta": false,
+          "has_gamma": false
+        },
+        "json_edit_greedy": {
+          "prompt_tokens": 499,
+          "completion_tokens": 426,
+          "wall_s": 2.184,
+          "pp_tps": 691.3,
+          "pp_ms": 721.8,
+          "dec_tps": 298.4,
+          "dec_ms": 1427.7,
+          "head_text": "```json {\"tool\":\"write_file\",\"path\":\"/etc/strata.json\",\"content\":\"{\\n  \\\"service\\\": \\\"strata-mi50-gateway\\\",\\n  \\\"version\\\": \\\"2.5.0\\\",\\n  \\",
+          "has_alpha": false,
+          "has_beta": false,
+          "has_gamma": false
+        },
+        "think_math_greedy": {
+          "prompt_tokens": 55,
+          "completion_tokens": 512,
+          "wall_s": 1.934,
+          "pp_tps": 372.4,
+          "pp_ms": 147.7,
+          "dec_tps": 292.2,
+          "dec_ms": 1752.5,
+          "head_text": "We need n + 2 | n\u00b3 + 2n + 3.  Do polynomial division: n\u00b3 + 2n + 3 divided by n + 2.  n\u00b3 + 0n\u00b2 + 2n + 3 \u00f7 (n+2): - n\u00b3 / n = n\u00b2, multiply: n\u00b3 ",
+          "has_alpha": false,
+          "has_beta": false,
+          "has_gamma": false
+        },
+        "zh_prose_t07": {
+          "prompt_tokens": 62,
+          "completion_tokens": 320,
+          "wall_s": 2.033,
+          "pp_tps": 373.0,
+          "pp_ms": 166.2,
+          "dec_tps": 174.7,
+          "dec_ms": 1832.2,
+          "head_text": "# AMD Vega20 (gfx906) \u8fd0\u884c\u7a00\u758f MoE LLM\uff1a\u6027\u80fd\u74f6\u9888\u4e0e\u4f18\u5316\u7b56\u7565  ---  ## \u4e00\u3001Vega20 (gfx906) \u786c\u4ef6\u67b6\u6784\u5168\u666f  ### 1.1 \u6838\u5fc3\u89c4\u683c  ``` \u250c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500",
+          "has_alpha": false,
+          "has_beta": false,
+          "has_gamma": false
+        },
+        "agent_22k_t1_temp06": {
+          "prompt_tokens": 30038,
+          "completion_tokens": 512,
+          "wall_s": 17.421,
+          "pp_tps": 2043.4,
+          "pp_ms": 14700.2,
+          "dec_tps": 193.4,
+          "dec_ms": 2647.2,
+          "head_text": "The task: locate the three critical bug markers, quote exact alert/audit keys, emit concise JSON patch plan plus unified diff for TelemetryR",
+          "has_alpha": true,
+          "has_beta": true,
+          "has_gamma": true
+        },
+        "agent_22k_t2_reuse": {
+          "prompt_tokens": 30136,
+          "completion_tokens": 512,
+          "wall_s": 3.525,
+          "pp_tps": 336.7,
+          "pp_ms": 302.9,
+          "dec_tps": 161.3,
+          "dec_ms": 3175.0,
+          "head_text": "The user wants a standalone Python verification script and bash commands that check TelemetryRing_18, TokenBucket_54, wave64_sum_89, includi",
+          "has_alpha": true,
+          "has_beta": true,
+          "has_gamma": true
+        },
+        "agent_22k_t3_greedy": {
+          "prompt_tokens": 30112,
+          "completion_tokens": 512,
+          "wall_s": 17.77,
+          "pp_tps": 1984.1,
+          "pp_ms": 15176.6,
+          "dec_tps": 203.0,
+          "dec_ms": 2522.2,
+          "head_text": "## Bug Summaries  ### CRITICAL_BUG_ALPHA (TelemetryRing_18) **Alert Key:** `AGENT-ALPHA-4917` **Location:** Module 18 \u2014 Lock-free ring buffe",
+          "has_alpha": true,
+          "has_beta": true,
+          "has_gamma": true
+        }
+      }
+    }
+  },
+  "p2_json": {
+    "base": {
+      "tag": "p2_base",
+      "total_tokens": 1536,
+      "total_wall_s": 7.914,
+      "agg_tok_s": 194.08,
+      "pairs": [
+        {
+          "pair": 0,
+          "pair_wall_s": 3.58,
+          "agg_tok_s": 214.5,
+          "reqs": [
+            {
+              "name": "p2_code",
+              "prompt_tokens": 43,
+              "completion_tokens": 384,
+              "wall_s": 3.581
+            },
+            {
+              "name": "p2_math",
+              "prompt_tokens": 58,
+              "completion_tokens": 384,
+              "wall_s": 3.135
+            }
+          ]
+        },
+        {
+          "pair": 1,
+          "pair_wall_s": 4.331,
+          "agg_tok_s": 177.34,
+          "reqs": [
+            {
+              "name": "p2_json",
+              "prompt_tokens": 52,
+              "completion_tokens": 384,
+              "wall_s": 4.331
+            },
+            {
+              "name": "p2_cpp",
+              "prompt_tokens": 51,
+              "completion_tokens": 384,
+              "wall_s": 3.868
+            }
+          ]
+        }
+      ]
+    },
+    "new": {
+      "tag": "p2_new",
+      "total_tokens": 1536,
+      "total_wall_s": 7.423,
+      "agg_tok_s": 206.93,
+      "pairs": [
+        {
+          "pair": 0,
+          "pair_wall_s": 3.265,
+          "agg_tok_s": 235.24,
+          "reqs": [
+            {
+              "name": "p2_code",
+              "prompt_tokens": 43,
+              "completion_tokens": 384,
+              "wall_s": 3.265
+            },
+            {
+              "name": "p2_math",
+              "prompt_tokens": 58,
+              "completion_tokens": 384,
+              "wall_s": 2.937
+            }
+          ]
+        },
+        {
+          "pair": 1,
+          "pair_wall_s": 4.155,
+          "agg_tok_s": 184.84,
+          "reqs": [
+            {
+              "name": "p2_json",
+              "prompt_tokens": 52,
+              "completion_tokens": 384,
+              "wall_s": 4.155
+            },
+            {
+              "name": "p2_cpp",
+              "prompt_tokens": 51,
+              "completion_tokens": 384,
+              "wall_s": 3.673
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

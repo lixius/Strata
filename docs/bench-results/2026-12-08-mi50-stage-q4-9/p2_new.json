@@ -1,0 +1,46 @@
+{
+  "tag": "p2_new",
+  "total_tokens": 1536,
+  "total_wall_s": 7.423,
+  "agg_tok_s": 206.93,
+  "pairs": [
+    {
+      "pair": 0,
+      "pair_wall_s": 3.265,
+      "agg_tok_s": 235.24,
+      "reqs": [
+        {
+          "name": "p2_code",
+          "prompt_tokens": 43,
+          "completion_tokens": 384,
+          "wall_s": 3.265
+        },
+        {
+          "name": "p2_math",
+          "prompt_tokens": 58,
+          "completion_tokens": 384,
+          "wall_s": 2.937
+        }
+      ]
+    },
+    {
+      "pair": 1,
+      "pair_wall_s": 4.155,
+      "agg_tok_s": 184.84,
+      "reqs": [
+        {
+          "name": "p2_json",
+          "prompt_tokens": 52,
+          "completion_tokens": 384,
+          "wall_s": 4.155
+        },
+        {
+          "name": "p2_cpp",
+          "prompt_tokens": 51,
+          "completion_tokens": 384,
+          "wall_s": 3.673
+        }
+      ]
+    }
+  ]
+}
