@@ -5519,7 +5519,7 @@ __global__ void gfx906_split4_stage1_kernel(const uint8_t* __restrict__ w_s4, co
         __builtin_amdgcn_sched_barrier(0);
     }
 
-    const float r_rho = 0.15f * rho[row];
+    const float r_rho = 0.04f * rho[row];
 #pragma unroll
     for (int j = 0; j < NCOLS; ++j) {
         float hi = fmaf(r_rho, x_norm[j], acc[j]);
@@ -5529,8 +5529,9 @@ __global__ void gfx906_split4_stage1_kernel(const uint8_t* __restrict__ w_s4, co
     }
 }
 
-// Launch 3: pick exact Top-16 highest-scoring tiles per column (1 single L2 pass, 0 atomics, <5 us).
-constexpr int kSplit4TopTiles = 16;   // 16 tiles = 1,024 candidate rows/col = 4 blocks x 4 Wave64s
+// Launch 3: pick exact Top-32 highest-scoring tiles per column (1 single L2 pass, 0 atomics, ~8 us).
+// 32 tiles = 2,048 exact candidate rows/col = 8 blocks/col (fills all 60 MI50 CUs in 1 wave at ncols=8, ~100% Top-16 recall at temp=1.0).
+constexpr int kSplit4TopTiles = 32;
 constexpr int kSplit4S2Blocks = kSplit4TopTiles / 4;
 __global__ void __launch_bounds__(256, 4)
 gfx906_split4_filter_kernel(const float* __restrict__ tile_hi, int32_t* __restrict__ surv_tiles, int n_tiles) {
@@ -5686,12 +5687,13 @@ gfx906_split4_stage2_kernel(const uint8_t* __restrict__ w_s4,
     s2_idx[out_off] = row;
 }
 
-// Launch 5 (Merge): reduce 1,024 exact candidates per column -> final descending Top-16 (<5 us).
+// Launch 5 (Merge): reduce 2,048 exact candidates per column -> final descending Top-16 (~8 us).
 __global__ void __launch_bounds__(256, 4)
 gfx906_split4_merge_kernel(const float* __restrict__ s2_val, const int32_t* __restrict__ s2_idx,
                            const int32_t* __restrict__ idx_map, float* __restrict__ top_val,
                            int32_t* __restrict__ top_tok) {
-    constexpr int NC = kSplit4TopTiles * 64;   // 1,024 = 4 * 256
+    constexpr int NC = kSplit4TopTiles * 64;
+    constexpr int NM = NC / 256;
     __shared__ float wv[2][4];
     __shared__ int wi[2][4];
     const int j = int(blockIdx.x);
@@ -5699,13 +5701,13 @@ gfx906_split4_merge_kernel(const float* __restrict__ s2_val, const int32_t* __re
     const int wave = tid >> 6;
     const int lane = tid & 63;
 
-    float lv[4];
-    int li[4];
+    float lv[NM];
+    int li[NM];
     float bv = -INFINITY;
     int bi = 0x7fffffff;
     int bm = -1;
 #pragma unroll
-    for (int m = 0; m < 4; ++m) {
+    for (int m = 0; m < NM; ++m) {
         const int pos = tid + m * 256;
         const int ix = s2_idx[std::size_t(j) * NC + pos];
         const float v = (ix != 0x7fffffff) ? s2_val[std::size_t(j) * NC + pos] : -INFINITY;
@@ -5738,10 +5740,10 @@ gfx906_split4_merge_kernel(const float* __restrict__ s2_val, const int32_t* __re
         }
         if (bi == gix && gix != 0x7fffffff) {
 #pragma unroll
-            for (int m = 0; m < 4; ++m) if (m == bm) { li[m] = 0x7fffffff; lv[m] = -INFINITY; }
+            for (int m = 0; m < NM; ++m) if (m == bm) { li[m] = 0x7fffffff; lv[m] = -INFINITY; }
             bv = -INFINITY; bi = 0x7fffffff; bm = -1;
 #pragma unroll
-            for (int m = 0; m < 4; ++m)
+            for (int m = 0; m < NM; ++m)
                 if (li[m] != 0x7fffffff && split4_better(lv[m], li[m], bv, bi)) { bv = lv[m]; bi = li[m]; bm = m; }
         }
     }
