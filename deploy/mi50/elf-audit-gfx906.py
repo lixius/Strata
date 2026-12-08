@@ -33,6 +33,14 @@ AUDIT_RULES: list[tuple[str, str, str, int]] = [
     ("iq_kernels.cu.o", "OPT-2 MoE Down (Q4K NT=8)", r"native_down_lds_kernelILi12ELi8ELb[01]EE", 0),
     ("fused_gr.cu.o", "Q4-4 HC Q8 HCF (mode=4)", r"gr_(down|up)_q8_hcf", 0),
     ("native_router.cu.o", "Q4-6 Wave64 Router+Plan", r"route_(and_plan_256x8|topk_w64_gfx906)", 0),
+    ("native_mmvq.cu.o", "Q4-9 Q8_0 SoA64 Split-K", r"gfx906_q80_soa64_splitk_kernel", 0),
+    ("fused_gr.cu.o", "Q4-9 HC Q8 SoA64", r"gr_(down|up)_q8_soa64", 0),
+    ("native_bf16.cu.o", "Q4-9 BF16 W64 Router", r"gfx906_bf16_w64_v2_kernel", 0),
+    ("verify_kernels.cu.o", "Q4-9 Route+Plan 256x8", r"r906_route_and_plan_256x8", 0),
+    ("dflash2.cu.o", "Q4-9 DFlash2 Q4 SoA64", r"(gfx906_df2_q4_soa64_kernel|df2_q4_soa64_tile_kernel)", 0),
+    ("dflash2.cu.o", "Q4-9 DFlash2 FP16 Attn", r"gfx906_df2_(attn_part|attn_merge|kv_ring_f16)", 0),
+    ("qsa_select.cu.o", "Q4-9 QSA Wave64 Scores", r"gfx906_qsa_block_scores_(multi|slots|slot_groups|rows)_kernel", 0),
+    ("kernels.cu.o", "Q4-9 GDN Chunk Scan", r"gdn_chunk_scan_gfx906_kernel", 0),
 ]
 
 

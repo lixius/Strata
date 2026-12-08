@@ -1197,6 +1197,10 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slot_groups_mul
                             early_exit, QsaScoreRows{});
 }
 
+#if defined(STRATA_HIP_GFX906)
+#include "gfx906_qsa_select.cuh"
+#endif
+
 #if defined(__HIPCC__)
 // Optional gfx1100 port of PR1825 (14bf3215): same FP32 expression and reduction tree.
 // Decode and the original top-k stay unchanged. No additional persistent weight/state allocation.
@@ -2008,6 +2012,12 @@ bool qsa_block_scores_slots(const float* const* pooled, const float* const* dead
         keys.pooled[z] = pooled[z];
         keys.dead[z] = dead[z];
     }
+#if defined(STRATA_HIP_GFX906)
+    if (qsa_scores_gfx906_on()) {
+        gfx906_qsa_block_scores_slots_kernel<<<dim3(240, (unsigned) nq), SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
+            keys, q_idx, steps, max_blocks, scores, scores_early_exit());
+    } else
+#endif
     block_scores_slots_kernel<<<dim3(256, (unsigned) nq), SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
         keys, q_idx, steps, max_blocks, scores, scores_early_exit());
     const cudaError_t e = cudaGetLastError();
@@ -2044,6 +2054,12 @@ bool qsa_block_scores_slot_groups(const QsaScoreGroups& groups, const float* q_i
         else
             block_scores_slot_groups_rows_kernel<4><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks, scores);
     } else {
+#if defined(STRATA_HIP_GFX906)
+        if (qsa_scores_gfx906_on()) {
+            gfx906_qsa_block_scores_slot_groups_kernel<<<dim3(240u, (unsigned) groups.ng), SCORE_WARPS * 32, 0, st>>>(
+                groups, q_idx, steps, max_blocks, scores, scores_early_exit());
+        } else
+#endif
         block_scores_slot_groups_multi_kernel<<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks,
                                                                                  scores, scores_early_exit());
     }
@@ -2222,6 +2238,12 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
             if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores halve: %s\n", cudaGetErrorString(e)); std::exit(1); }
             return;
         }
+#if defined(STRATA_HIP_GFX906)
+        if (qsa_scores_gfx906_on()) {
+            gfx906_qsa_block_scores_multi_kernel<<<240, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
+                pooled, dead, q_idx, steps, (int) nq, max_blocks, scores, scores_early_exit());
+        } else
+#endif
         block_scores_multi_kernel<<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, dead, q_idx, steps, (int) nq,
                                                                                      max_blocks, scores, scores_early_exit());
         const cudaError_t e = cudaGetLastError();
@@ -2300,6 +2322,12 @@ void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const i
         std::exit(1);
     }
     static const bool early = [] { const char* v = std::getenv("STRATA_QSA_EARLY_EXIT"); return v == nullptr || std::atoi(v) != 0; }();
+#if defined(STRATA_HIP_GFX906)
+    if (qsa_scores_gfx906_on()) {
+        gfx906_qsa_block_scores_rows_kernel<<<240, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
+            q_idx, steps, (int) nq, max_blocks, scores, early, rows);
+    } else
+#endif
     block_scores_multi_kernel<<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(nullptr, nullptr, q_idx, steps, (int) nq,
                                                                                  max_blocks, scores, early, rows);
     const cudaError_t e = cudaGetLastError();
