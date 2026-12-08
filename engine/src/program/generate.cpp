@@ -14934,6 +14934,8 @@ int main(int argc, char** argv) {
         // runs there, on the Prefill that ran the chunk, instead of the drafter's own per-8-row pass.  The drafts' K/V
         // come from Q8_1 x Q8_0 MMQ rather than mmvq: drafts may differ, the target's tokens never.
         static const bool split_mtp_batch = strata::program::draft_kv::split_env_on(std::getenv("STRATA_SPLIT_MTP_BATCH"));
+        sp.needs_final_R = use_mtp;
+        if (multi_gpu && !stages.empty()) stages.back()->sp.needs_final_R = use_mtp;
         sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
             // KVA: a chunk the late layers did not compute has no real final rows: its draft cells are neither built
             // nor read (the floor rises before the cells are built, so they are skipped)
@@ -24772,6 +24774,7 @@ int main(int argc, char** argv) {
 #endif
             std::fprintf(stderr, "\n");
         }
+        prefill.needs_final_R = !o.mtp.empty() || !o.dump_logits.empty();
         if (!o.mtp.empty()) {
             if (!mtp.bind(wt, &native_head, nullptr, err)) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());

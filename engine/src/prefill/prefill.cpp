@@ -4726,6 +4726,25 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         std::vector<StreamEntry> seq;
         std::vector<size_t> seq_start;
         size_t issued = 0, consumed = 0;
+        // OPT-4 (STRATA_PF_LAST_KV_ONLY=1): when nobody consumes the chunk's final residual R (e.g. DFlash2
+        // without MTP, single stage / last stage), the last QSA layer only needs to populate its KV cache and
+        // indexer keys/pool (plus block-input tap, which runs before QSA). Everything after indexer_append
+        // (Q proj, QSA selection/attention, out_proj, and the entire last-layer MoE) has zero consumers.
+        static const bool pf_last_kv_only_env = [] {
+            const char* v = std::getenv("STRATA_PF_LAST_KV_ONLY");
+            return v == nullptr || v[0] == '\0' || v[0] != '0';
+        }();
+        bool tap_needs_last_out = false;
+#if defined(STRATA_HAVE_DFLASH2)
+        tap_needs_last_out = tap_rows > 0 && !tap_block_ && !tap_slot.empty() &&
+                             tap_slot[(size_t) (g.n_layers - 1)] >= 0;
+#endif
+        const bool pf_last_kv_only =
+            pf_last_kv_only_env && !needs_final_R && next_ == nullptr && LE == g.n_layers &&
+            core::is_qsa_layer(g, g.n_layers - 1) && !kva.capture &&
+            !strata::kernels::cvec().covers(g.n_layers - 1) && !tap_needs_last_out &&
+            std::getenv("STRATA_PREFILL_DUMP_R") == nullptr &&
+            std::getenv("STRATA_PREFILL_DUMP_R_ALL") == nullptr;
         if (stream_all) {
             seq_start.assign((size_t) g.n_layers + 1, 0);
             std::vector<Stager::Job> js;
@@ -4740,6 +4759,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             // transfer plan is where the avoidable cost lives (the research handoff's "expert transfers must be
             // skipped too").  `kva_skips_layer` is the one place the two conditions meet.
             auto kva_skips_layer = [&](int64_t l) {
+                if (pf_last_kv_only && l == g.n_layers - 1) return true;
                 return kva_approx && l >= kva_split &&
                        (kva.only == KvaConfig::Only::All ||
                         (kva.only == KvaConfig::Only::Gdn) == !core::is_qsa_layer(g, l));
@@ -5061,7 +5081,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             // STRATA_KVA_SKIP=moe: the layer's attention half (GDN or QSA, outputs included) runs in full and only the MoE
             // half is skipped; `kva_state_only` is the default form, where only the state advances
             const bool kva_moe_only = kva_layer && kva.skip == KvaConfig::Skip::Moe;
-            const bool kva_state_only = kva_layer && !kva_moe_only;
+            const bool kva_state_only = (pf_last_kv_only && l == g.n_layers - 1) || (kva_layer && !kva_moe_only);
             const bool kva_subst = kva_layer && kva.mode == KvaConfig::Mode::Oracle;
             const bool kva_cap_layer = kva.capture && LB == 0 && (LE < 0 || LE == g.n_layers) && l >= kva_split;
             if (l == std::max<int64_t>(LB, 1)) {   // the PLE rows, read from layer 1 on (a wait for the SSD read of the first chunk lands on "ple")
@@ -5444,8 +5464,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         ++qsa_index;
                         if (!kv_prefetch_after(l + 1, qsa_index)) return false;
                         // no expert is consumed here: release the stream entries so the issuer cannot stall
-                        consumed = std::max(consumed, seq_start[(size_t) l + 1]);
-                        give_back(consumed);
+                        if (stream_all && (size_t) (l + 1) < seq_start.size()) {
+                            consumed = std::max(consumed, seq_start[(size_t) l + 1]);
+                            give_back(consumed);
+                        }
                         break;
                     }
                     pt.mark(kPfQsaSel, cs);
