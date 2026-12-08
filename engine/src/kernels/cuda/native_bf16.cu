@@ -582,9 +582,12 @@ bool bf16_w64_on() {
     return on;
 }
 
+#include "gfx906_bf16_router.cuh"
+
 template <bool AUX>
 void launch_w64_bf16(const float* x, int64_t ldx, const uint16_t* w1, float* y1, int64_t ldy1, int n_out1,
                      const uint16_t* w2, float* y2, int64_t ldy2, int n_out2, int n_in, int n_tok, cudaStream_t st) {
+    if (launch_w64_bf16_v2<AUX>(x, ldx, w1, y1, ldy1, n_out1, w2, y2, ldy2, n_out2, n_in, n_tok, st)) return;
     if (n_tok <= 3) {
         const unsigned grid = (unsigned) (AUX ? (n_out1 + n_out2) : n_out1);
         switch (n_tok) {

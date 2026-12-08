@@ -2799,10 +2799,21 @@ __global__ void __launch_bounds__(512) r906_route_and_plan_256x8_multi_kernel(
     const unsigned long long* slot_off, long long blob,
     int32_t* __restrict__ pl, long long capx, volatile uint32_t* plan_err) {
     __shared__ int32_t s_ids[64];
+    __shared__ unsigned long long s_mask[256];
     const int lane = (int) threadIdx.x;
     const int tk = (int) threadIdx.y;
+    const int tid = tk * 64 + lane;
+    const int nth = n_tok * 64;
+    for (int i = tid; i < 256; i += nth) s_mask[i] = 0ull;
     const int32_t sel_eid = rp906_topk_256x8_w64(logits + (size_t) tk * 256, ids + (size_t) tk * 8, weights + (size_t) tk * 8);
-    if (lane < 8) s_ids[tk * 8 + lane] = sel_eid;
+    __syncthreads();
+    if (lane < 8) {
+        const int pos = tk * 8 + lane;
+        s_ids[pos] = sel_eid;
+        if (sel_eid >= 0 && sel_eid < 256) {
+            atomicOr(&s_mask[sel_eid], 1ull << pos);
+        }
+    }
     __syncthreads();
     if (tk != 0) return;
 
@@ -2817,26 +2828,27 @@ __global__ void __launch_bounds__(512) r906_route_and_plan_256x8_multi_kernel(
         }
         return;
     }
-    int first_j = lane;
-    int rank_in_group = 0;
-    int count_same = 0;
-    if (lane < n) {
-        for (int j = 0; j < n; ++j) {
-            if (s_ids[j] == eid) {
-                if (j < first_j) first_j = j;
-                if (j < lane) ++rank_in_group;
-                ++count_same;
-            }
-        }
-    }
+    // O(1) bitmask deduplication replacing the 64-iteration O(n^2) scan, bitwise identical.
+    const unsigned long long m = (lane < n && eid >= 0 && eid < 256) ? s_mask[eid] : 0ull;
+    const int first_j = (m != 0ull) ? (__ffsll((long long) m) - 1) : lane;
+    const int count_same = __popcll(m);
+    const unsigned long long below_mask = (lane == 0) ? 0ull : ((1ull << lane) - 1ull);
+    const int rank_in_group = __popcll(m & below_mask);
+
     const bool is_first = (lane < n && first_j == lane);
     const int my_pack = is_first ? ((count_same << 16) | 1) : 0;
+    // Wave64 DPP inclusive prefix sum (4 row_shr DPP + 3 readlane, 0 ds_bpermute).
     int pref = my_pack;
-#pragma unroll
-    for (int d = 1; d < 64; d <<= 1) {
-        const int up = __shfl_up(pref, d, 64);
-        if (lane >= d) pref += up;
-    }
+    pref += __builtin_amdgcn_mov_dpp(pref, 0x111, 0xf, 0xf, true);
+    pref += __builtin_amdgcn_mov_dpp(pref, 0x112, 0xf, 0xf, true);
+    pref += __builtin_amdgcn_mov_dpp(pref, 0x114, 0xf, 0xf, true);
+    pref += __builtin_amdgcn_mov_dpp(pref, 0x118, 0xf, 0xf, true);
+    const int r0 = __builtin_amdgcn_readlane(pref, 15);
+    const int r1 = __builtin_amdgcn_readlane(pref, 31);
+    const int r2 = __builtin_amdgcn_readlane(pref, 47);
+    if (lane >= 16) pref += r0;
+    if (lane >= 32) pref += r1;
+    if (lane >= 48) pref += r2;
     const int excl = pref - my_pack;
     const int fj_tot = __shfl(excl, first_j, 64);
 
