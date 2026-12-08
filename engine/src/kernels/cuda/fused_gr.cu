@@ -30,6 +30,7 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace strata::kernels {
@@ -6360,11 +6361,13 @@ static void launch_bf16_gfx906(const GrMulti& m, float* scratch, cudaStream_t st
         default: launch_bf16_gfx906_t<8>(m, scratch, st, stamp_buf, stamp_i0); break;
     }
 }
+#include "gfx906_hc_q8_soa.cuh"
 #endif  // STRATA_HIP_GFX906
 
 template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cudaStream_t st, unsigned long long* stamp_buf,
                                   int stamp_i0) {
 #if defined(STRATA_HIP_GFX906)
+    if (launch_q8_soa64_gfx906_t<T>(m, st, stamp_buf, stamp_i0)) return;
     const int gfx906_mode = hc_q8_gfx906_mode();
     if (gfx906_mode == 4 && (LR % 64 == 0 && LR >= 128) && (N == 2048 || N == 2560) && (HC == 4) && (N % 16 == 0)) {
         gr_norm_bf16_hcf_gfx906_kernel<T><<<dim3((unsigned) T, HC), THREADS, 0, st>>>(m);
@@ -7097,6 +7100,63 @@ void fused_gr_dequant_q8_0(const uint8_t* q8, uint16_t* bf16, int64_t n_blocks, 
 void fused_gr_quantize_q8_0(const uint16_t* bf16, uint8_t* out, int64_t n_blocks, void* stream) {
     gr_quantize_q8_0_kernel<<<(unsigned) ((n_blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(bf16, out, n_blocks);
 }
+
+#if defined(STRATA_HIP_GFX906)
+bool fused_gr_hc_q8_soa64_enabled() { return gfx906_hc_soa::enabled(); }
+
+bool fused_gr_hc_q8_pack_soa64(void* dev_q8, int n_in, int n_out, bool up_interleaved, void* scratch, void* stream) {
+    if (!dev_q8 || !scratch || n_in <= 0 || (n_in % 32) != 0 || n_out <= 0 || (n_out % 64) != 0) return false;
+    if (up_interleaved && ((n_out % (HC * 16)) != 0)) return false;
+    if (!gfx906_hc_soa::init_dev_part()) return false;
+    const std::size_t n_blocks = std::size_t(n_out) * std::size_t(n_in / 32);
+    const std::size_t bytes = n_blocks * 34u;
+    const unsigned grid = unsigned((n_blocks + 255u) / 256u);
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (up_interleaved) {
+        gr_pack_q8_soa64_kernel<true><<<grid, 256, 0, st>>>(
+            static_cast<const uint8_t*>(dev_q8), static_cast<uint8_t*>(scratch), n_in, n_out);
+    } else {
+        gr_pack_q8_soa64_kernel<false><<<grid, 256, 0, st>>>(
+            static_cast<const uint8_t*>(dev_q8), static_cast<uint8_t*>(scratch), n_in, n_out);
+    }
+    if (cudaMemcpyAsync(dev_q8, scratch, bytes, cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(gfx906_hc_soa::reg_mu());
+        gfx906_hc_soa::soa_registry()[dev_q8] = up_interleaved;
+    }
+    return true;
+}
+
+void fused_gr_hc_q8_unregister_soa64(const void* dev_q8) {
+    if (!dev_q8) return;
+    std::lock_guard<std::mutex> lock(gfx906_hc_soa::reg_mu());
+    gfx906_hc_soa::soa_registry().erase(dev_q8);
+}
+
+bool fused_gr_hc_q8_is_soa64(const void* dev_q8, bool* up_interleaved) {
+    if (!dev_q8) return false;
+    std::lock_guard<std::mutex> lock(gfx906_hc_soa::reg_mu());
+    const auto& reg = gfx906_hc_soa::soa_registry();
+    const auto it = reg.find(dev_q8);
+    if (it == reg.end()) return false;
+    if (up_interleaved) *up_interleaved = it->second;
+    return true;
+}
+
+void fused_gr_dequant_q8_0_soa64(const uint8_t* q8, uint16_t* bf16, int n_in, int n_out, bool up_interleaved, void* stream) {
+    const std::size_t total = std::size_t(n_out) * std::size_t(n_in / 32) * 4u;
+    const unsigned grid = unsigned((total + 255u) / 256u);
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (up_interleaved) {
+        gr_dequant_q8_soa64_kernel<true><<<grid, 256, 0, st>>>(q8, bf16, n_in, n_out);
+    } else {
+        gr_dequant_q8_soa64_kernel<false><<<grid, 256, 0, st>>>(q8, bf16, n_in, n_out);
+    }
+}
+#endif
 
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr) {
     return n_embd == N && hc == HC && hc_lr == LR;

@@ -734,6 +734,45 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 err = "native dense (STRATA_HC_Q8): quantizing the projections failed"; return false;
             }
         }
+#if defined(STRATA_HIP_GFX906)
+        if (hc_q8_env() && strata::kernels::fused_gr_hc_q8_soa64_enabled()) {
+            uint64_t max_hc_bytes = 0;
+            for (const auto& [name, ref] : table.table_) {
+                if (ref.hc_q8 != nullptr && (name.ends_with("_down.weight") || name.ends_with("_up.weight")) &&
+                    (ref.ne0 % 32) == 0 && (ref.ne1 % 64) == 0) {
+                    const uint64_t b = (uint64_t) (ref.ne0 / 32) * 34u * (uint64_t) ref.ne1;
+                    if (b > max_hc_bytes) max_hc_bytes = b;
+                }
+            }
+            if (max_hc_bytes > 0) {
+                void* hc_tmp = nullptr;
+                if (cudaMalloc(&hc_tmp, (size_t) max_hc_bytes) == cudaSuccess) {
+                    size_t n_packed = 0;
+                    uint64_t packed_b = 0;
+                    for (auto& [name, ref] : table.table_) {
+                        if (ref.hc_q8 == nullptr) continue;
+                        const bool is_up = name.ends_with("_up.weight");
+                        const bool is_dn = name.ends_with("_down.weight");
+                        if (!is_up && !is_dn) continue;
+                        if ((ref.ne0 % 32) != 0 || (ref.ne1 % 64) != 0) continue;
+                        if (strata::kernels::fused_gr_hc_q8_pack_soa64(
+                                const_cast<void*>(ref.hc_q8), (int) ref.ne0, (int) ref.ne1, is_up, hc_tmp, nullptr)) {
+                            ++n_packed;
+                            packed_b += (uint64_t) (ref.ne0 / 32) * 34u * (uint64_t) ref.ne1;
+                        }
+                    }
+                    (void) cudaDeviceSynchronize();
+                    (void) cudaFree(hc_tmp);
+                    if (n_packed > 0) {
+                        std::fprintf(stderr, "strata: STRATA_HC_Q8_SOA64=1 (gfx906): repacked %zu HC Q8_0 matrices in-place (%.1f MiB, +0.0 MiB VRAM)\n",
+                                     n_packed, (double) packed_b / 1048576.0);
+                    }
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+        }
+#endif
         if (hc_q8_env()) {   // the scratches of hc_bf16_view (rows without a bf16 copy), here and not on first use
             uint64_t elems = 0;
             for (const auto& [name, ref] : table.table_)
@@ -850,6 +889,13 @@ const uint16_t* NativeDense::hc_bf16_view(const WeightRef& w, void* stream, int 
     if (buf == nullptr) return nullptr;
     // the prompt path: the scratch may still be read by a GEMM another stream enqueued (batch serving: several slots' prompts)
     if (cls == 0 && g_hc_ev_set[dev][slot]) cudaStreamWaitEvent((cudaStream_t) stream, g_hc_ev[dev][slot], 0);
+#if defined(STRATA_HIP_GFX906)
+    bool up_il = false;
+    if (strata::kernels::fused_gr_hc_q8_is_soa64(w.hc_q8, &up_il)) {
+        strata::kernels::fused_gr_dequant_q8_0_soa64((const uint8_t*) w.hc_q8, (uint16_t*) buf, (int) w.ne0, (int) w.ne1, up_il, stream);
+        return (const uint16_t*) buf;
+    }
+#endif
     strata::kernels::fused_gr_dequant_q8_0((const uint8_t*) w.hc_q8, (uint16_t*) buf, w.elements / 32, stream);
     return (const uint16_t*) buf;
 }

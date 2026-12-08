@@ -158,6 +158,16 @@ int main(int argc, char** argv) {
         uint8_t *dqd, *dqu, *dqm; unsigned* dcnt;
         cudaMalloc((void**) &dqd, qd.size()); cudaMemcpy(dqd, qd.data(), qd.size(), cudaMemcpyHostToDevice);
         cudaMalloc((void**) &dqu, qu.size()); cudaMemcpy(dqu, qu.data(), qu.size(), cudaMemcpyHostToDevice);
+#if defined(STRATA_HIP_GFX906)
+        if (K::fused_gr_hc_q8_soa64_enabled()) {
+            void* ptmp = nullptr;
+            cudaMalloc(&ptmp, std::max(qd.size(), qu.size()));
+            K::fused_gr_hc_q8_pack_soa64(dqd, D, LR, false, ptmp, s);
+            K::fused_gr_hc_q8_pack_soa64(dqu, LR, D, true, ptmp, s);
+            cudaStreamSynchronize(s);
+            cudaFree(ptmp);
+        }
+#endif
         cudaMalloc((void**) &dqm, (size_t) TM * (N / 32) * 36); cudaMalloc((void**) &dcnt, (N / 32) * 4);
         cudaMemset(dcnt, 0, (N / 32) * 4);
         for (int T = t_lo; T <= t_hi; ++T) for (int apply = 0; apply < 2; ++apply) {
@@ -237,6 +247,16 @@ int main(int argc, char** argv) {
             cudaMalloc((void**) &cwi[c], wi.size() * 2); cudaMemcpy(cwi[c], wi.data(), wi.size() * 2, cudaMemcpyHostToDevice);
             cudaMalloc((void**) &cqd[c], qd.size()); cudaMemcpy(cqd[c], qd.data(), qd.size(), cudaMemcpyHostToDevice);
             cudaMalloc((void**) &cqu[c], qu.size()); cudaMemcpy(cqu[c], qu.data(), qu.size(), cudaMemcpyHostToDevice);
+#if defined(STRATA_HIP_GFX906)
+            if (K::fused_gr_hc_q8_soa64_enabled()) {
+                void* ptmp = nullptr;
+                cudaMalloc(&ptmp, std::max(qd.size(), qu.size()));
+                K::fused_gr_hc_q8_pack_soa64(cqd[c], D, LR, false, ptmp, s);
+                K::fused_gr_hc_q8_pack_soa64(cqu[c], LR, D, true, ptmp, s);
+                cudaStreamSynchronize(s);
+                cudaFree(ptmp);
+            }
+#endif
             cudaMalloc((void**) &cwn[c], wn.size() * 4); cudaMemcpy(cwn[c], wn.data(), wn.size() * 4, cudaMemcpyHostToDevice);
         }
         uint8_t* dqm; unsigned* dcnt;   // the q8_1 image of mixed (STRATA_QFUSE_HC) as the engine asks for it
