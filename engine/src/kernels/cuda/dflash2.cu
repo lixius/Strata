@@ -2853,6 +2853,10 @@ __global__ void tap_gr_kernel(const float* __restrict__ R, int64_t R_stride, con
     out[(size_t) r * out_stride + i] = (rs + bo[(size_t) r * bo_stride + i] * wsum) / (float) hc;
 }
 
+#if defined(STRATA_HIP_GFX906)
+#include "gfx906_dflash2.cuh"
+#endif
+
 }  // namespace
 
 void df2_tap_gr(const float* R, int64_t R_stride, const float* bo, int64_t bo_stride, const float* inject, int64_t inj_stride, float* out, int64_t out_stride,
@@ -3064,6 +3068,9 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
     segs.n = n;
     const int8_t* xqp = static_cast<const int8_t*>(xq);
     cudaStream_t st = (cudaStream_t) stream;
+#if defined(STRATA_HIP_GFX906)
+    if (df2_q4_soa64_try_launch(mats, n, xqp, xd, n_in, ncols, st)) return;
+#endif
     if (ncols > 8) {
 #if defined(STRATA_HIP_GFX906)
         // Stage 13: multi-slot batched DFlash2 Q4_0 GEMM (STRATA_DF2_BATCH_GEMM: 0=NC8 split, 1=R1 NC16/24/32, 2=R2 NC16 R_OUTER=false)
@@ -3282,6 +3289,18 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
 }
 
 void df2_q4_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t count, void* stream) {
+#if defined(STRATA_HIP_GFX906)
+    const int64_t nb = n_in / 32;
+    const int64_t n_out = (nb > 0) ? (count / nb) : 0;
+    const bool contig = (static_cast<const uint8_t*>(dpl) == static_cast<const uint8_t*>(qs) + (size_t) n_out * (size_t) n_in / 2);
+    if (df2_q4_soa64_on() && df2_q4_soa64_mat_eligible((int) n_out, n_in) && contig) {
+        df2_soa64_scratch_table().prealloc_for_device(2);
+        df2_q4_soa64_tile_kernel<<<(unsigned) ((count + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+            static_cast<const uint8_t*>(blocks), static_cast<uint8_t*>(qs), n_in, count);
+        check("q4_soa64_tile");
+        return;
+    }
+#endif
     q4_tile_kernel<<<(unsigned) ((count + 255) / 256), 256, 0, (cudaStream_t) stream>>>(static_cast<const uint8_t*>(blocks), static_cast<uint8_t*>(qs),
                                                                                          static_cast<__half*>(dpl), n_in, count);
     check("q4_tile");
