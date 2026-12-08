@@ -951,6 +951,10 @@ public:
     /// refill reads them again).  The mappings stay; a later read faults the bytes in from the file.  Returns the bytes
     /// released (0: nothing, or not Linux).
     uint64_t drop_cached_pages(const std::function<bool(int64_t, int64_t)>& keep);
+    /// Linux: release the OS page cache of the whole mapped model files (and extra_drop_files_) once every expert
+    /// is resident in VRAM or pinned RAM. Skips whole-file drop for any shard matching `skip_path` (e.g. a shared
+    /// PLE shard under --ple-io ram) and drops only expert spans in that shard instead. Mappings stay valid.
+    uint64_t drop_all_mapped_cache(const std::string& skip_path = {});
     /// Windows, experts.bin, a file tier that reads through the file cache (--resident-experts): the startup reads -
     /// the GPU cache's fill from the profile and the RAM copy (pin_cache_complement) - go unbuffered (read_direct)
     /// with the view closed meanwhile.  Through the mapping they put the file's pages in the working set beside the

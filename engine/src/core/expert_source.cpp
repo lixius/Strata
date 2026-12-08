@@ -3017,6 +3017,52 @@ uint64_t FileExpertSource::drop_cached_pages(const std::function<bool(int64_t, i
 #endif
 }
 
+uint64_t FileExpertSource::drop_all_mapped_cache(const std::string& skip_path) {
+#if defined(__linux__)
+    if (unmapped_) return 0;
+    struct stat skip_st{};
+    const bool has_skip = !skip_path.empty() && ::stat(skip_path.c_str(), &skip_st) == 0;
+    auto same_file = [&](int fd) -> bool {
+        if (!has_skip || fd < 0) return false;
+        struct stat st{};
+        return ::fstat(fd, &st) == 0 && st.st_dev == skip_st.st_dev && st.st_ino == skip_st.st_ino;
+    };
+    uint64_t released = 0;
+    bool skipped_shared = false;
+    auto drop = [&](const uint8_t* at, uint64_t len, int fd) {
+        if (same_file(fd)) { skipped_shared = true; return; }
+        if (at != nullptr && len > 0) (void) madvise((void*) at, (size_t) len, MADV_DONTNEED);
+        if (fd >= 0) (void) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        released += len;
+    };
+    if (maps_.empty()) {
+        drop(base_, mapped_bytes_, fd_);
+    } else {
+        for (const Map& m : maps_)
+            if (!m.closed) drop(m.base, m.bytes, m.fd);
+    }
+    if (skipped_shared) {
+        // Shared PLE + expert shard: only drop the expert spans inside it, never the PLE tensor.
+        released += drop_cached_pages({});
+    }
+    for (const std::string& p : extra_drop_files_) {
+        const int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            if (!same_file(fd)) {
+                struct stat st{};
+                if (::fstat(fd, &st) == 0 && st.st_size > 0) released += (uint64_t) st.st_size;
+                (void) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            }
+            ::close(fd);
+        }
+    }
+    return released;
+#else
+    (void) skip_path;
+    return 0;
+#endif
+}
+
 bool FileExpertSource::drop_mapping_verified(std::string& why) {
 #if defined(_WIN32)
     if (direct_.empty()) { why = "the reads are not unbuffered"; return false; }

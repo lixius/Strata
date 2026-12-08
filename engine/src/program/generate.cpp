@@ -12147,7 +12147,7 @@ int main(int argc, char** argv) {
         }
         {   // the pack's and the MTP head's files: read at start, their cache is given back by the complement's drop
             std::vector<std::string> drop;
-            for (const std::string& d : {o.pack, o.mtp}) {
+            for (const std::string& d : {o.pack, o.mtp, o.draft_model}) {
                 std::error_code ec;
                 if (d.empty()) continue;
                 if (std::filesystem::is_regular_file(d, ec)) { drop.push_back(d); continue; }
@@ -13957,6 +13957,35 @@ int main(int argc, char** argv) {
         bool cvec_cached = true;   // the control vector's state the live session and the checkpoints were read with
         // without --mtp the conversation cache stays on: a parked image carries the draft layer's K/V only when there is one
         // (the snapshots accept a null draft)
+#if defined(__linux__)
+        // Release startup model file page cache (GGUF shards + pack/draft files) once all experts are already held in
+        // VRAM and/or resident pinned RAM, so the unused mapped file pages do not sit in Active(file) and force Linux
+        // reclaim to swap out conversation cache / heap. STRATA_DROP_FILE_CACHE=0 keeps the file cache.
+        if (srcp == &src && !src.is_unmapped() && !multi_gpu && stages.empty() && [] {
+                const char* v = std::getenv("STRATA_DROP_FILE_CACHE");
+                return v == nullptr || v[0] != '0';
+            }()) {
+            const int32_t keep_from = borrow != nullptr && lend_first >= 0 ? lend_first : INT32_MAX;
+            auto need_file = [&](int64_t l, int64_t e) -> bool {
+                const int32_t sl = xcache.slot_of(l, e);
+                const bool in_vram = sl != strata::core::kNotResident && (keep_from == INT32_MAX || sl < keep_from);
+                const bool in_ram = src.resident_blob(l, e) != nullptr;
+                return !(in_vram || in_ram);
+            };
+            bool any_file_needed = false;
+            for (int64_t l = 0; !any_file_needed && l < g.n_layers; ++l)
+                for (int64_t e = 0; !any_file_needed && e < g.n_expert; ++e)
+                    if (need_file(l, e)) any_file_needed = true;
+            const auto t0 = Clock::now();
+            const uint64_t freed = any_file_needed
+                ? src.drop_cached_pages(need_file)
+                : src.drop_all_mapped_cache(o.ple_io != "direct" ? o.ple_gguf : std::string{});
+            if (freed > 0)
+                std::fprintf(stderr, "strata serve: released %.2f GiB of startup model file page cache in %.1f ms (%s; STRATA_DROP_FILE_CACHE=0 keeps it)\n",
+                             (double) freed / 1073741824.0, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                             any_file_needed ? "resident experts dropped" : "all experts resident in VRAM/RAM");
+        }
+#endif
         // #3493: no --conversation-cache-mib given: size the cache for agent use from the RAM that is free now that the model is
         // loaded (an agent Harness alternates a long main conversation with shorter ones; with the cache off every request read
         // its whole prompt again, Reused 0 on 12 of 12).  An explicit value, 0 included, is never touched.
