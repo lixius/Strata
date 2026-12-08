@@ -2950,6 +2950,26 @@ void df2_attention_slots(const Df2AttnSlots& slots, int ring_slots, int window, 
         throw std::invalid_argument("df2_attention_slots: each KV head must serve whole groups of four query heads");
 #if defined(STRATA_HIP_GFX906)
     if (df2_attn_gfx906_enabled()) {
+        if (slots.ring_fp16 || slots.chunk_size != kDf2Chunk) {
+            auto launch_slots = [&](auto tag_f16, auto tag_ck, auto tag_mc) {
+                constexpr bool F16 = decltype(tag_f16)::value;
+                constexpr int CK = decltype(tag_ck)::value;
+                constexpr int MC = decltype(tag_mc)::value;
+                gfx906_df2_attn_part_slots_kernel<F16, CK><<<dim3(groups, MC, (unsigned) slots.n), 128, 0, (cudaStream_t) stream>>>(
+                    slots, ring_slots, window, g_attn_variant);
+                check("gfx906_df2_attn_part_slots");
+                gfx906_df2_attn_merge_slots_kernel<CK, MC><<<dim3(groups * 32, (unsigned) slots.n), HD, 0, (cudaStream_t) stream>>>(slots, window);
+                check("gfx906_df2_attn_merge_slots");
+            };
+            if (slots.ring_fp16) {
+                if (slots.chunk_size == 64) launch_slots(std::true_type{}, std::integral_constant<int, 64>{}, std::integral_constant<int, kDf2PartChunks>{});
+                else launch_slots(std::true_type{}, std::integral_constant<int, kDf2Chunk>{}, std::integral_constant<int, kDf2MaxChunks>{});
+            } else {
+                if (slots.chunk_size == 64) launch_slots(std::false_type{}, std::integral_constant<int, 64>{}, std::integral_constant<int, kDf2PartChunks>{});
+                else launch_slots(std::false_type{}, std::integral_constant<int, kDf2Chunk>{}, std::integral_constant<int, kDf2MaxChunks>{});
+            }
+            return;
+        }
         attn_part_slots_gfx906_kernel<<<dim3(groups, kDf2MaxChunks, (unsigned) slots.n), 128, 0, (cudaStream_t) stream>>>(
             slots, ring_slots, window, g_attn_variant);
         check("attn_part_slots_gfx906");
@@ -3001,6 +3021,47 @@ void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int3
 #endif
     check("kv_ring");
 }
+
+#if defined(STRATA_HIP_GFX906)
+void df2_kv_ring_f16(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table,
+                     void* kring_f16, void* vring_f16, int slots, int rows, int heads, float eps, void* stream,
+                     int64_t* tag, const int32_t* epoch) {
+    gfx906_df2_kv_ring_f16_kernel<<<dim3(rows, heads), 64, 0, (cudaStream_t) stream>>>(
+        kin, vin, gk, pos, table, static_cast<_Float16*>(kring_f16), static_cast<_Float16*>(vring_f16),
+        slots, heads, eps, tag, epoch);
+    check("kv_ring_f16");
+}
+
+void df2_attention_gfx906(const float* q, const void* kring, const void* vring, bool ring_fp16,
+                          const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                          int ring_slots, int window, int q_heads, int kv_heads, float* part,
+                          void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch,
+                          bool causal, int n_blk, int chunk_size) {
+    const int groups = q_heads / 4;
+    if (q_heads < 4 || q_heads % 4 || kv_heads < 1 || groups % kv_heads)
+        throw std::invalid_argument("df2_attention_gfx906: each KV head must serve whole groups of four query heads");
+    const int groups_per_kv = groups / kv_heads;
+    auto launch = [&](auto tag_f16, auto tag_ck, auto tag_mc) {
+        constexpr bool F16 = decltype(tag_f16)::value;
+        constexpr int CK = decltype(tag_ck)::value;
+        constexpr int MC = decltype(tag_mc)::value;
+        gfx906_df2_attn_part_kernel<F16, CK><<<dim3(groups, MC), 128, 0, (cudaStream_t) stream>>>(
+            q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv,
+            part, g_attn_variant, tag, epoch, n_blk, causal);
+        check("gfx906_df2_attn_part");
+        gfx906_df2_attn_merge_kernel<CK, MC><<<groups * 32, HD, 0, (cudaStream_t) stream>>>(
+            part, anchor_pos, window, static_cast<int8_t*>(xq), xd, n_blk);
+        check("gfx906_df2_attn_merge");
+    };
+    if (ring_fp16) {
+        if (chunk_size == 64) launch(std::true_type{}, std::integral_constant<int, 64>{}, std::integral_constant<int, kDf2PartChunks>{});
+        else launch(std::true_type{}, std::integral_constant<int, kDf2Chunk>{}, std::integral_constant<int, kDf2MaxChunks>{});
+    } else {
+        if (chunk_size == 64) launch(std::false_type{}, std::integral_constant<int, 64>{}, std::integral_constant<int, kDf2PartChunks>{});
+        else launch(std::false_type{}, std::integral_constant<int, kDf2Chunk>{}, std::integral_constant<int, kDf2MaxChunks>{});
+    }
+}
+#endif
 
 void df2_rope_inv(float theta, double* inv, void* stream) {
     rope_inv_kernel<<<1, 64, 0, (cudaStream_t) stream>>>(theta, inv);

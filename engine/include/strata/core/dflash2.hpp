@@ -230,6 +230,9 @@ private:
     bool make_streams(std::string& err);
     uint64_t vram_ = 0;
     bool q4_ = false;   // the pack's matrices are Q4_0 (tools/dflash2_pack.py --q4_0)
+    bool ring_fp16_ = false;   // gfx906 OPT-3B: store kring_/vring_ in FP16 (bit-exact with attn_part_gfx906)
+    int attn_chunk_ = 128;
+    size_t ring_bytes() const { return (size_t) kRing * (size_t) NKV_ * (size_t) HD_ * (ring_fp16_ ? 2u : 4u); }
     static constexpr int kMaxLayers = 8;
     int conv_stride() const { return 4 * (N_ / group_); }  // two convolutions of two taps each
     // DF2P v1 Flash-Next defaults; cfg records override these before allocation.

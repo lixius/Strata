@@ -76,8 +76,22 @@ struct Df2AttnSlots {
     int q_heads = kDf2Kv * kDf2Gqa;
     int kv_heads = kDf2Kv;
     bool causal = false;
+    bool ring_fp16 = false;
+    int chunk_size = kDf2Chunk;
 };
 void df2_attention_slots(const Df2AttnSlots& slots, int ring_slots, int window, void* stream);
+
+#if defined(STRATA_HIP_GFX906)
+/// MI50 (gfx906) OPT-3B: FP16 KV ring write & FP16/chunk-tunable attention (bit-exact with attn_part_gfx906).
+void df2_kv_ring_f16(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table,
+                     void* kring_f16, void* vring_f16, int slots, int rows, int heads, float eps, void* stream,
+                     int64_t* tag = nullptr, const int32_t* epoch = nullptr);
+void df2_attention_gfx906(const float* q, const void* kring, const void* vring, bool ring_fp16,
+                          const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                          int ring_slots, int window, int q_heads, int kv_heads, float* part,
+                          void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch,
+                          bool causal, int n_blk = kDf2Rows, int chunk_size = kDf2Chunk);
+#endif
 
 /// The Q8 GEMM the drafter's matrices run on.  A weight matrix is TILED (see the layout note in dflash2.cu; df2_q8_tile makes it from GGUF Q8_0 blocks):
 /// the int8 plane at `w` (n_out * n_in bytes) then the fp16 scale plane.  Activations are planar (df2_quant_rows and the fused quantizers below):
