@@ -97,3 +97,24 @@ follow it whether a person or an agent writes the text. The short version:
   [docs/COMMUNITY_BENCHMARKS.md](docs/COMMUNITY_BENCHMARKS.md), compare against a same-day run of the build you are
   testing, and say what you did not test.
 - Open test requests and the hardware that is wanted are listed in [docs/TEST_REQUESTS.md](docs/TEST_REQUESTS.md).
+
+## MI50 (`gfx906`) Local Fork Rules (`mi50` branch)
+
+This personal fork maintains deep AMD Instinct MI50 (`gfx906`, 32 GiB HBM2) optimizations for `Qwen4-35B-A3B` (`q4_lite`, `UD-Q5_K_XL` + DFlash2) on branch `mi50`. See **[docs/MI50_QWEN4_35B.md](docs/MI50_QWEN4_35B.md)** for full history, ELF audits, and pitfalls.
+
+- **Environment & tooling**: Remote MI50 host is `ubuntu@192.168.98.111` (passwordless SSH alias `mi50`), container `strata714`, repo `/home/ubuntu/mi50-rocm/Strata-mi50-q4`, build dir `build-q4lite-mi50`. Use **`./deploy/mi50/dev-mi50.sh`** (`status`, `sync`, `snapshot`, `build`, `audit`, `parity`, `bench`, `deploy`, `rollback`) instead of ad-hoc commands. Never store plaintext credentials in repo files.
+- **Git & branch hygiene**:
+  - Keep `mi50` always buildable and production-ready; develop risky experiments on `exp/<name>` branches first.
+  - **Never `git push`** without explicit user instruction.
+  - Prefer placing new `gfx906`-only kernels in dedicated `.cuh` headers with thin `#if defined(STRATA_HIP_GFX906)` hooks inside upstream files (`native_mmvq.cu`, `iq_kernels.cu`, `verify.cpp`) to minimize upstream merge conflicts and keep `flash_next` + non-`gfx906` builds green.
+  - Gate every new optimization behind an opt-out environment variable (feature flag) for rapid A/B bisection and emergency bypass.
+- **Mandatory quality gates before deploying a kernel change**:
+  1. **Snapshot baseline first**: `./deploy/mi50/dev-mi50.sh snapshot` saves `strata.last_good` for apples-to-apples A/B and instant rollback.
+  2. **ELF 0-spill gate**: `./deploy/mi50/dev-mi50.sh audit` (`deploy/mi50/elf-audit-gfx906.py`) must pass with `0 B` spill on all protected `gfx906` hot kernels.
+  3. **Accuracy / parity**: `./deploy/mi50/dev-mi50.sh parity` (`mmvq_multi_parity`, `native_grouped_parity`) must report `0` failures.
+  4. **Paired benchmarks (including daily `temp=1.0`)**: Do not rely on single non-greedy samples. Run `./deploy/mi50/dev-mi50.sh bench short24` / `long8` / `suite7` (fixed-seed `temp=1.0, top_p=0.95` + greedy) and verify both `tok/s` and `ms/round` without acceptance-rate regression.
+- **Production `:8082` & SSD conversation cache protection (critical)**:
+  - Production runs `--preset q5-prod` (`q5-p2-512k`, `0.0.0.0:8082`, `CONV_CACHE_MIB=36864`, `CONV_CACHE_MIN_FREE_MIB=8192`, `CONV_CACHE_MIN_TOKENS=1024`) with a persistent **~22.8 GiB SSD conversation cache** (`123+` conversations).
+  - **Never touch or write to the SSD spill cache during benchmarks**: isolated `:8089` runs must always set `CONV_SPILL_MIB=0 CONV_SPILL_PERSIST=0`.
+  - Always restore production `:8082` (`./deploy/mi50/dev-mi50.sh deploy` or `--preset q5-prod -d`) after any test and confirm `/health` OK + `conversations adopted` in the engine log.
+

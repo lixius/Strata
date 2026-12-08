@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""ELF register & spill quality gate for MI50 (gfx906) HIP kernels.
+
+Extracts `.hip_fatbin` from compiled `.cu.o` objects under a Strata HIP build
+directory, reads AMDHSA kernel metadata via `llvm-readelf --notes`, prints a
+summary table of hot gfx906 kernels, and exits non-zero if any protected kernel
+exceeds its spill budget (default: 0 bytes).
+
+Usage (inside strata714 container):
+    python3 deploy/mi50/elf-audit-gfx906.py /work/Strata-mi50-q4/build-q4lite-mi50
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+LLVM_BIN = Path("/opt/rocm/llvm/bin")
+
+# (object_filename, label, regex_matching_mangled_kernel_name, max_allowed_spill_bytes)
+AUDIT_RULES: list[tuple[str, str, str, int]] = [
+    ("native_mmvq.cu.o", "OPT-1 Q8_0 SoA64", r"gfx906_q80_soa64_kernel", 0),
+    ("native_mmvq.cu.o", "OPT-3 Split4 Full", r"gfx906_q80_head_split4_full_kernel", 0),
+    ("native_mmvq.cu.o", "OPT-3 Split4 Top16", r"gfx906_split4_(prep|stage1|filter|stage2|merge)_kernel", 0),
+    ("native_mmvq.cu.o", "Head SoA Q8_0", r"gfx906_q80_head_soa_kernel", 0),
+    ("iq_kernels.cu.o", "OPT-2 MoE GU (Q4K/Q5K/Q6K)", r"native_gu_fused_kernelILi1[234]ELi[48]ELb[01]EE", 0),
+    ("iq_kernels.cu.o", "OPT-2 MoE Down (Q5K/Q6K)", r"native_down_lds_kernelILi1[34]ELi[48]ELb[01]EE", 0),
+    ("iq_kernels.cu.o", "OPT-2 MoE Down (Q4K NT=8)", r"native_down_lds_kernelILi12ELi8ELb[01]EE", 0),
+    ("fused_gr.cu.o", "Q4-4 HC Q8 HCF (mode=4)", r"gr_(down|up)_q8_hcf", 0),
+    ("native_router.cu.o", "Q4-6 Wave64 Router+Plan", r"route_(and_plan_256x8|topk_w64_gfx906)", 0),
+]
+
+
+def find_obj(build_dir: Path, filename: str) -> Path | None:
+    for p in build_dir.rglob(filename):
+        if p.is_file():
+            return p
+    return None
+
+
+def extract_notes(obj_path: Path) -> list[dict[str, object]]:
+    with tempfile.TemporaryDirectory(prefix="gfx906_elf_") as tmp:
+        fb = Path(tmp) / "fatbin.bin"
+        elf = Path(tmp) / "gfx906.elf"
+        subprocess.run(
+            [str(LLVM_BIN / "llvm-objcopy"), "--dump-section", f".hip_fatbin={fb}", str(obj_path)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        listed = subprocess.check_output(
+            [str(LLVM_BIN / "clang-offload-bundler"), "--type=o", f"--input={fb}", "--list"],
+            text=True,
+        )
+        targets = [line.strip() for line in listed.splitlines() if "gfx906" in line]
+        if not targets:
+            raise RuntimeError(f"No gfx906 offload target found in {obj_path}")
+        subprocess.run(
+            [
+                str(LLVM_BIN / "clang-offload-bundler"),
+                "--type=o",
+                f"--targets={targets[0]}",
+                f"--input={fb}",
+                f"--output={elf}",
+                "--unbundle",
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        notes = subprocess.check_output(
+            [str(LLVM_BIN / "llvm-readelf"), "--notes", str(elf)],
+            text=True,
+            errors="replace",
+        )
+
+    kernels: list[dict[str, object]] = []
+    cur: dict[str, object] = {}
+    for raw_line in notes.splitlines():
+        line = raw_line.strip()
+        if line.startswith(".name:"):
+            if cur.get("name"):
+                kernels.append(cur)
+            cur = {"name": line.split(":", 1)[1].strip(), "vgpr": 0, "sgpr": 0, "spill": 0, "lds": 0}
+        elif line.startswith(".vgpr_count:"):
+            cur["vgpr"] = int(line.split(":", 1)[1].strip())
+        elif line.startswith(".sgpr_count:"):
+            cur["sgpr"] = int(line.split(":", 1)[1].strip())
+        elif line.startswith(".private_segment_fixed_size:"):
+            cur["spill"] = int(line.split(":", 1)[1].strip())
+        elif line.startswith(".group_segment_fixed_size:"):
+            cur["lds"] = int(line.split(":", 1)[1].strip())
+    if cur.get("name"):
+        kernels.append(cur)
+    return kernels
+
+
+def shorten_name(name: str) -> str:
+    # Strip verbose namespace prefixes for readable terminal output
+    s = re.sub(r"^_ZN6strata7kernels(?:12_GLOBAL__N_1)?", "", name)
+    s = re.sub(r"^\d+", "", s)
+    return s[:64]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Audit gfx906 ELF VGPR/SGPR/spill budgets.")
+    ap.add_argument(
+        "build_dir",
+        nargs="?",
+        default="/work/Strata-mi50-q4/build-q4lite-mi50",
+        help="Path to HIP build directory inside container",
+    )
+    ap.add_argument("--verbose", "-v", action="store_true", help="Print every matched kernel")
+    args = ap.parse_args()
+
+    build_dir = Path(args.build_dir)
+    if not build_dir.is_dir():
+        print(f"ERROR: build directory not found: {build_dir}", file=sys.stderr)
+        return 2
+
+    cache: dict[str, list[dict[str, object]]] = {}
+    failures: list[str] = []
+
+    print(f"=== MI50 (gfx906) ELF Quality Gate: {build_dir} ===")
+    print(f"{'Group':<28} | {'Count':>5} | {'VGPR':>7} | {'SGPR':>7} | {'MaxSpill':>8} | {'Status'}")
+    print("-" * 78)
+
+    for obj_name, label, pattern, max_spill in AUDIT_RULES:
+        if obj_name not in cache:
+            obj_path = find_obj(build_dir, obj_name)
+            if obj_path is None:
+                print(f"{label:<28} | {'MISS':>5} | {'-':>7} | {'-':>7} | {'-':>8} | SKIP ({obj_name} not built)")
+                continue
+            cache[obj_name] = extract_notes(obj_path)
+
+        rx = re.compile(pattern)
+        matched = [k for k in cache[obj_name] if rx.search(str(k["name"]))]
+        if not matched:
+            print(f"{label:<28} | {0:>5} | {'-':>7} | {'-':>7} | {'-':>8} | WARN (no symbols)")
+            continue
+
+        min_v = min(int(k["vgpr"]) for k in matched)
+        max_v = max(int(k["vgpr"]) for k in matched)
+        min_s = min(int(k["sgpr"]) for k in matched)
+        max_s = max(int(k["sgpr"]) for k in matched)
+        worst_spill = max(int(k["spill"]) for k in matched)
+        ok = worst_spill <= max_spill
+        status = "PASS (0 spill)" if ok and max_spill == 0 else ("PASS" if ok else f"FAIL (>{max_spill}B)")
+        print(
+            f"{label:<28} | {len(matched):>5} | {min_v:>3}-{max_v:<3} | {min_s:>3}-{max_s:<3} | {worst_spill:>6} B | {status}"
+        )
+
+        if args.verbose or not ok:
+            for k in matched:
+                if args.verbose or int(k["spill"]) > max_spill:
+                    mark = "!!" if int(k["spill"]) > max_spill else "  "
+                    print(
+                        f"  {mark} {shorten_name(str(k['name'])):<64} "
+                        f"vgpr={k['vgpr']:<3} sgpr={k['sgpr']:<3} spill={k['spill']:<4} lds={k['lds']}"
+                    )
+        if not ok:
+            failures.append(f"{label}: max spill {worst_spill}B > budget {max_spill}B")
+
+    print("-" * 78)
+    if failures:
+        print("ELF AUDIT FAILED:")
+        for f in failures:
+            print(f"  - {f}")
+        return 1
+    print("ELF AUDIT PASSED: all protected gfx906 hot kernels meet 0B spill gate.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -2,11 +2,12 @@
 # =============================================================================
 #  strata-qwen4-35b.sh — AMD Instinct MI50 (gfx906) Qwen4-35B-A3B 生产级部署脚本
 #  支持 UD-Q5_K_XL / UD-Q4_K_XL 全显存常驻 + Engram 内存常驻 (--ple-io ram)
-#  完整启用 Stage Q4-0 ~ Q4-7 全部 gfx906 专核（纯 FP32 Q8_0 HCF、SoA Q8_0/Q6_K、
-#  i8b64 V4 K-quant 预填充、Wave64 融合 Router+Plan、16-lane 双行专家解包、
-#  RadixArk DFlash2 块扩散投机解码 + 无损概率拒收采样 STRATA_DF2_PROB=1）
+#  完整启用 Stage Q4-0 ~ Q4-8 全部 gfx906 专核（纯 FP32 Q8_0 HCF、SoA64 宽稠密 Q8_0、
+#  i8b64 V4 K-quant 预填充、Wave64 融合 Router+Plan、0-spill K-quant + SH9 共享专家折叠、
+#  原位 Per-Tile Split-Nibble Q8_0 词表头 + RadixArk DFlash2 块扩散投机解码）
 #
 #  用法:
+#    ./strata-qwen4-35b.sh --preset q5-prod -d      # 线上生产固定档 (= q5-p2-512k + 0.0.0.0:8082 + 36G/8G/1024 会话缓存，推荐一键启动)
 #    ./strata-qwen4-35b.sh                          # 前台启动默认档 (q5-mtp: UD-Q5_K_XL + DFlash2/MTP, 64K FP16 KV)
 #    ./strata-qwen4-35b.sh -d                       # 后台启动并等待 /health 就绪
 #    ./strata-qwen4-35b.sh --preset q5-256k -d      # UD-Q5_K_XL + DFlash2 256K 零损 FP16 KV 流式档 (32K 驻显存 + 5 GiB 锁页内存)
@@ -20,10 +21,10 @@
 #    ./strata-qwen4-35b.sh --preset q5-p4 -d        # UD-Q5_K_XL 4路并发高精度 K8T4 + 批量 DFlash2 档 (单对话 246, 四路 217-230 聚合)
 #    ./strata-qwen4-35b.sh --preset q4-p8 -d        # UD-Q4_K_XL 8路并发吞吐档 (~242-258 tok/s 聚合)
 #    ./strata-qwen4-35b.sh -H 0.0.0.0 -p 8082 -d    # 局域网监听（推荐设 API_KEY）
-#    ./strata-qwen4-35b.sh stop | status | logs [engine] | build
+#    ./strata-qwen4-35b.sh stop | restart | status | logs [engine] | build
 #
 #  常用环境变量覆盖:
-#    PRESET=q5-mtp|q5-256k|q5-512k|q5-1m|q4-mtp|q5-solo|q4-solo|q5-p2|q5-p2-512k|q4-p4|q5-p4|q4-p8
+#    PRESET=q5-prod|q5-mtp|q5-256k|q5-512k|q5-1m|q4-mtp|q5-solo|q4-solo|q5-p2|q5-p2-512k|q4-p4|q5-p4|q4-p8
 #    CTX=65536|262144|524288|1048576  KV_TYPE=fp16|int8|k8t4  KV_RESIDENT=0|32768 (0=全显存, >0=流式KV驻显存窗)
 #    DRAFTING=auto|dflash2|mtp|dual|off (auto 在单路与 P=2/4 档优先启用 DFlash2 q4_0-selq4, 缺失时单路回退 MTP / 多路回退 off;
 #                                        dual/learn 启动引擎原生 --draft auto 双驻 DFlash2+MTP 并在推理中按请求类型 Bandit 自动切换, 仅支持单路 P=1)
@@ -55,6 +56,8 @@ BUILD_DIR="${BUILD_DIR:-$REPO_CTR/build-q4lite-mi50}"
 VENV_PY="${VENV_PY:-/work/Strata/.venv-714/bin/python}"
 
 PRESET="${PRESET:-q5-mtp}"
+HOST_SET=0; [[ -n "${HOST:-}" ]] && HOST_SET=1
+PORT_SET=0; [[ -n "${PORT:-}" ]] && PORT_SET=1
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8082}"
 API_KEY="${API_KEY:-}"
@@ -66,11 +69,12 @@ LOG_KIND="server"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     start|stop|status|build) ACTION="$1"; shift ;;
+    restart) ACTION="start"; DAEMON=1; shift ;;
     logs) ACTION="logs"; shift; if [[ $# -gt 0 && "$1" != -* ]]; then LOG_KIND="$1"; shift; fi ;;
     --preset) PRESET="$2"; shift 2 ;;
     --preset=*) PRESET="${1#*=}"; shift ;;
-    -H|--host) HOST="$2"; shift 2 ;;
-    -p|--port) PORT="$2"; shift 2 ;;
+    -H|--host) HOST="$2"; HOST_SET=1; shift 2 ;;
+    -p|--port) PORT="$2"; PORT_SET=1; shift 2 ;;
     --nr-hugepages) NR_HUGEPAGES="$2"; shift 2 ;;
     --nr-hugepages=*) NR_HUGEPAGES="${1#*=}"; shift ;;
     --expert-ram-mode) EXPERT_RAM_MODE="$2"; shift 2 ;;
@@ -114,6 +118,9 @@ USE_MTP_SET=0; [[ -n "${USE_MTP:-}" ]] && USE_MTP_SET=1
 SPEC_SET=0; [[ -n "${SPEC:-}" ]] && SPEC_SET=1
 SPEC_COST_SET=0; [[ -n "${SPEC_COST:-}" ]] && SPEC_COST_SET=1
 SPEC_PROB_SET=0; [[ -n "${SPEC_PROB:-}" ]] && SPEC_PROB_SET=1
+CONV_CACHE_MIB_SET=0; [[ -n "${CONV_CACHE_MIB:-}" ]] && CONV_CACHE_MIB_SET=1
+CONV_CACHE_MIN_FREE_MIB_SET=0; [[ -n "${CONV_CACHE_MIN_FREE_MIB:-}" ]] && CONV_CACHE_MIN_FREE_MIB_SET=1
+CONV_CACHE_MIN_TOKENS_SET=0; [[ -n "${CONV_CACHE_MIN_TOKENS:-}" ]] && CONV_CACHE_MIN_TOKENS_SET=1
 
 case "$PRESET" in
   q5-mtp|q5|default)
@@ -208,6 +215,22 @@ case "$PRESET" in
     [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
     DF2_DEFAULT_SPEC=8
     ;;
+  q5-prod|prod)
+    [[ "$QUANT_SET" == "0" ]] && QUANT="q5_k_xl"
+    [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=2
+    [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="fp16"
+    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=32768
+    [[ "$CTX_SET" == "0" ]] && CTX=524288
+    [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=1
+    [[ "$SPEC_SET" == "0" ]] && SPEC=8
+    [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
+    DF2_DEFAULT_SPEC=8
+    [[ "$HOST_SET" == "0" ]] && HOST="0.0.0.0"
+    [[ "$PORT_SET" == "0" ]] && PORT="8082"
+    [[ "$CONV_CACHE_MIB_SET" == "0" ]] && CONV_CACHE_MIB=36864
+    [[ "$CONV_CACHE_MIN_FREE_MIB_SET" == "0" ]] && CONV_CACHE_MIN_FREE_MIB=8192
+    [[ "$CONV_CACHE_MIN_TOKENS_SET" == "0" ]] && CONV_CACHE_MIN_TOKENS=1024
+    ;;
   q4-p4)
     [[ "$QUANT_SET" == "0" ]] && QUANT="q4_k_xl"
     [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=4
@@ -241,7 +264,7 @@ case "$PRESET" in
     [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
     ;;
   *)
-    echo "Unknown PRESET: $PRESET (valid: q5-mtp, q5-256k, q5-512k, q5-1m, q4-mtp, q5-solo, q4-solo, q5-p2, q5-p2-512k, q4-p4, q5-p4, q4-p8)" >&2
+    echo "Unknown PRESET: $PRESET (valid: q5-prod, q5-mtp, q5-256k, q5-512k, q5-1m, q4-mtp, q5-solo, q4-solo, q5-p2, q5-p2-512k, q4-p4, q5-p4, q4-p8)" >&2
     exit 1 ;;
 esac
 
@@ -760,6 +783,13 @@ if "$SPEC_PROB" == "1":
     env["STRATA_SPEC_PROB"] = "1"
 if "$DRAFT_LOG" == "1":
     env["STRATA_DRAFT_LOG"] = "1"
+for _k, _v in [
+    ("STRATA_Q8_SOA64", "${STRATA_Q8_SOA64:-}"),
+    ("STRATA_MOE_SH9", "${STRATA_MOE_SH9:-}"),
+    ("STRATA_HEAD_SPLIT4", "${STRATA_HEAD_SPLIT4:-}"),
+]:
+    if _v:
+        env[_k] = _v
 
 cfg = {
     "exe": "$BUILD_DIR/strata",
