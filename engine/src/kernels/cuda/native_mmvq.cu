@@ -48,6 +48,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <type_traits>
 #include <string>
@@ -3830,6 +3831,17 @@ bool q8_soa64_on() {
     return false;
 #endif
 }
+bool q8_soa64_out_on() {
+#if defined(STRATA_HIP_GFX906)
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_Q8_SOA64_OUT");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
 bool q8_inplace_on() {
 #if defined(STRATA_HIP_GFX906)
     static const bool on = [] {
@@ -4232,8 +4244,14 @@ __global__ void gfx906_q80_soa64_kernel(
     for (int j = 0; j < NCOLS; ++j) y[std::size_t(j) * std::size_t(n_out) + row] = acc[j];
 }
 
+#include "gfx906_q80_soa64_splitk.cuh"
+
 template<int NCOLS>
 void q8_soa64_gfx906_launch_1(const Q8Packed& w, const Q81Block* x, float* y, cudaStream_t s) {
+    if (w.n_out < 4096) {
+        q8_soa64_splitk_gfx906_launch<NCOLS>(w, x, y, s);
+        return;
+    }
     const auto* base = reinterpret_cast<const uint8_t*>(w.qs);
     const int n_rt = w.n_out >> 6;
     gfx906_q80_soa64_kernel<NCOLS, false><<<unsigned(n_rt), 64, 0, s>>>(
@@ -4595,7 +4613,8 @@ bool native_q8_0_inplace_eligible(int n_in, int n_out) {
 
 bool native_q8_0_soa64_shape(int n_in, int n_out) {
 #if defined(STRATA_HIP_GFX906)
-    return q8_soa64_on() && n_in >= 128 && (n_in % 128) == 0 && n_out >= 4096 && (n_out % 64) == 0;
+    return q8_soa64_on() && n_in >= 128 && (n_in % 128) == 0 && (n_out % 64) == 0 &&
+           (n_out >= 4096 || (q8_soa64_out_on() && n_out >= 2048 && n_in >= 2048));
 #else
     (void) n_in; (void) n_out;
     return false;
@@ -4737,6 +4756,11 @@ void native_q8_0_packed_register(const void* gguf_weights, const void* packed, i
     const auto* qs = static_cast<const int8_t*>(packed);
     q8_packed_registry()[gguf_weights] =
         Q8Packed{qs, reinterpret_cast<const half*>(qs + std::size_t(n_in) * n_out), n_in, n_out};
+#if defined(STRATA_HIP_GFX906)
+    if (native_q8_0_soa64_shape(n_in, n_out) && n_out < 4096) {
+        (void) gfx906_soa64_sk::init_device();
+    }
+#endif
 }
 
 void native_q8_0_packed_unregister(const void* gguf_weights) { q8_packed_registry().erase(gguf_weights); }
