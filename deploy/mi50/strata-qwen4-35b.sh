@@ -25,12 +25,14 @@
 #  常用环境变量覆盖:
 #    PRESET=q5-mtp|q5-256k|q5-512k|q5-1m|q4-mtp|q5-solo|q4-solo|q5-p2|q5-p2-512k|q4-p4|q5-p4|q4-p8
 #    CTX=65536|262144|524288|1048576  KV_TYPE=fp16|int8|k8t4  KV_RESIDENT=0|32768 (0=全显存, >0=流式KV驻显存窗)
-#    DRAFTING=auto|dflash2|mtp|off (auto 在单路与 P=2/4 档优先启用 DFlash2 q4_0-selq4, 缺失时单路回退 MTP / 多路回退 off)
+#    DRAFTING=auto|dflash2|mtp|dual|off (auto 在单路与 P=2/4 档优先启用 DFlash2 q4_0-selq4, 缺失时单路回退 MTP / 多路回退 off;
+#                                        dual/learn 启动引擎原生 --draft auto 双驻 DFlash2+MTP 并在推理中按请求类型 Bandit 自动切换, 仅支持单路 P=1)
+#    DRAFT_RULE=learn|df2|mtp (DRAFTING=dual 下的默认路由规则, 默认 learn; 单请求也可传 draft=mtp|dflash2)  DRAFT_MTP_SPEC=4  DRAFT_LOG=0|1
 #    DF2_PACK_CTR=/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack
 #    DF2_VOCAB_CTR=/work/Strata-data/dflash2/qwen4_vocab_144k.bin (仅 DF2_HEAD=pruned 时生效)
-#    DRAFT_CONF=0.30  DF2_MIN_T=2  DF2_LOOKUP_SKIP=8  DF2_ATTN_MODE=causal|noncausal  DF2_PROB=1  DF2_HEAD=native|pruned (默认 native 全量 248K SoA 零漏词最优)
-#    DF2_BYPASS=1 (无损 EWMA 低命中自动旁路, 高熵散文跳过草稿以 T=1 满速解码并定期探针恢复)  DF2_LOG_MIB=512 (DFlash2 环日志内存预算)
-#    SPEC=8 (DFlash2 默认 8, MTP 默认 3)  SPEC_COST=0|1  HC_Q8_MODE=4|1|2
+#    DRAFT_CONF=0.30  DF2_MIN_T=2  DF2_LOOKUP_SKIP=8  DF2_SHADOW_SKIP=8  DF2_ATTN_MODE=causal|noncausal  DF2_PROB=1  DF2_HEAD=native|pruned (默认 native 全量 248K SoA 零漏词最优)
+#    DF2_BYPASS=1 (推理中无损 EWMA 自动旁路: DFlash2 <-> 纯 T=1 切换, 高熵散文跳过草稿以 T=1 满速解码并定期探针恢复)  DF2_LOG_MIB=512 (DFlash2 环日志内存预算)
+#    SPEC=8 (DFlash2/dual 默认 8, MTP-1207 默认 4)  SPEC_COST=0|1 (MTP/dual 默认 1)  SPEC_PROB=0|1 (MTP/dual 默认 1, 非贪心无损采样)  SPEC_MIN_P=""  MTP_Q4=""  HC_Q8_MODE=4|1|2
 #    VISION=cpu|off (默认 cpu: 0 显存占用, 需存在 mmproj-Qwen4-35B-A3B-BF16.gguf 与 strata-vision)  VISION_THREADS=18  VISION_MAX_TOKENS=1024
 #    PLE_Q8=auto|1|0 (默认 auto: 存在 Qwen4-35B-A3B-GGUF/engram/Qwen4-35B-A3B-PLE-Q8_0.gguf 时自动启用 8-bit Q8_0 Engram 表, 0 额外显存)
 #    POOL_WORKERS=2  AUX_CPUS=3-19,23-39 (35B 专家全在显存, 留核 0 给 host、1-2 给兜底池, 其余 17 核全放给 staging/ROCm/PLE/checkpoint)
@@ -111,6 +113,7 @@ CTX_SET=0; [[ -n "${CTX:-}" ]] && CTX_SET=1
 USE_MTP_SET=0; [[ -n "${USE_MTP:-}" ]] && USE_MTP_SET=1
 SPEC_SET=0; [[ -n "${SPEC:-}" ]] && SPEC_SET=1
 SPEC_COST_SET=0; [[ -n "${SPEC_COST:-}" ]] && SPEC_COST_SET=1
+SPEC_PROB_SET=0; [[ -n "${SPEC_PROB:-}" ]] && SPEC_PROB_SET=1
 
 case "$PRESET" in
   q5-mtp|q5|default)
@@ -270,6 +273,10 @@ DF2_HEAD="${DF2_HEAD:-native}"
 SPEC_MIN_P="${SPEC_MIN_P:-}"
 SPEC_PROB="${SPEC_PROB:-}"
 MTP_Q4="${MTP_Q4:-}"
+DRAFT_RULE="${DRAFT_RULE:-learn}"
+DRAFT_MTP_SPEC="${DRAFT_MTP_SPEC:-4}"
+DRAFT_LOG="${DRAFT_LOG:-0}"
+BATCH_MTP="${BATCH_MTP:-0}"
 DF2_BYPASS="${DF2_BYPASS:-1}"
 DF2_BYPASS_MIN_TPR="${DF2_BYPASS_MIN_TPR:-}"
 DF2_BYPASS_CONSEC="${DF2_BYPASS_CONSEC:-}"
@@ -278,6 +285,7 @@ DF2_BYPASS_LOG="${DF2_BYPASS_LOG:-0}"
 DF2_LOG_MIB="${DF2_LOG_MIB:-512}"
 
 DF2_DEFAULT_SPEC="${DF2_DEFAULT_SPEC:-8}"
+MTP_DEFAULT_SPEC="${MTP_DEFAULT_SPEC:-4}"
 ACTIVE_DRAFTER="off"
 ACTIVE_DF2_HEAD="native"
 ACTIVE_DF2_VOCAB=""
@@ -296,11 +304,24 @@ case "$DRAFTING" in
   dflash2|mtp|off)
     ACTIVE_DRAFTER="$DRAFTING"
     ;;
+  dual|learn|both)
+    ACTIVE_DRAFTER="dual"
+    ;;
   *)
-    echo "Unknown DRAFTING: $DRAFTING (valid: auto, dflash2, mtp, off)" >&2
+    echo "Unknown DRAFTING: $DRAFTING (valid: auto, dflash2, mtp, dual, off)" >&2
     exit 1 ;;
 esac
-if [[ "$ACTIVE_DRAFTER" == "dflash2" ]]; then
+case "$DRAFT_RULE" in
+  learn|df2|mtp) ;;
+  *)
+    echo "Unknown DRAFT_RULE: $DRAFT_RULE (valid: learn, df2, mtp)" >&2
+    exit 1 ;;
+esac
+if [[ "$ACTIVE_DRAFTER" == "dual" && "$PARALLEL" -gt 1 && "$ACTION" == "start" ]]; then
+  echo "Error: DRAFTING=dual (--draft auto, runtime DFlash2<->MTP switching) only supports single-slot PARALLEL=1 (current preset=$PRESET has PARALLEL=$PARALLEL). Use --preset q5-512k / q5-mtp or set PARALLEL=1." >&2
+  exit 1
+fi
+if [[ "$ACTIVE_DRAFTER" == "dflash2" || "$ACTIVE_DRAFTER" == "dual" ]]; then
   if [[ "$SPEC_SET" == "0" ]]; then
     SPEC="$DF2_DEFAULT_SPEC"
   fi
@@ -324,6 +345,28 @@ if [[ "$ACTIVE_DRAFTER" == "dflash2" ]]; then
       echo "Unknown DF2_HEAD: $DF2_HEAD (valid: auto, pruned, native)" >&2
       exit 1 ;;
   esac
+fi
+if [[ "$ACTIVE_DRAFTER" == "mtp" ]]; then
+  if [[ "$SPEC_SET" == "0" ]]; then
+    SPEC="$MTP_DEFAULT_SPEC"
+  fi
+  if [[ "$SPEC_COST_SET" == "0" ]]; then
+    SPEC_COST=1
+  fi
+  if [[ "$SPEC_PROB_SET" == "0" ]]; then
+    SPEC_PROB=1
+  fi
+  if [[ "$PARALLEL" -gt 1 && "$ACTION" == "start" ]]; then
+    echo "Note: DRAFTING=mtp on PARALLEL=$PARALLEL uses MTP-1207 (spec=$SPEC) for solo requests; multi-slot --batch-mtp stays off unless BATCH_MTP=1 (for single-slot MTP-1207 prefer --preset q5-512k)." >&2
+  fi
+fi
+if [[ "$ACTIVE_DRAFTER" == "dual" ]]; then
+  if [[ "$SPEC_COST_SET" == "0" ]]; then
+    SPEC_COST=1
+  fi
+  if [[ "$SPEC_PROB_SET" == "0" ]]; then
+    SPEC_PROB=1
+  fi
 fi
 if [[ "$ACTIVE_DRAFTER" == "off" ]]; then
   USE_MTP=0
@@ -584,12 +627,30 @@ if "$ACTIVE_DRAFTER" == "dflash2":
     ]
     if "$ACTIVE_DF2_VOCAB":
         args += ["--mtp-draft-vocab", "$ACTIVE_DF2_VOCAB"]
+elif "$ACTIVE_DRAFTER" == "dual":
+    args += [
+        "--mtp", "$MTP_CTR", "--mtp-hnorm", "stream",
+        "--draft", "auto",
+        "--draft-rule", "$DRAFT_RULE",
+        "--draft-mtp-spec", "$DRAFT_MTP_SPEC",
+        "--draft-model", "$DF2_PACK_CTR",
+        "--draft-tap", "block-input",
+        "--draft-conf", "$DRAFT_CONF",
+    ]
+    if "$ACTIVE_DF2_VOCAB":
+        args += ["--mtp-draft-vocab", "$ACTIVE_DF2_VOCAB"]
+    if "$SPEC_MIN_P":
+        args += ["--spec-min-p", "$SPEC_MIN_P"]
+    if "$MTP_Q4":
+        args += ["--mtp-q4", "$MTP_Q4"]
 elif "$ACTIVE_DRAFTER" == "mtp":
     args += ["--mtp", "$MTP_CTR", "--mtp-hnorm", "stream"]
     if "$SPEC_MIN_P":
         args += ["--spec-min-p", "$SPEC_MIN_P"]
     if "$MTP_Q4":
         args += ["--mtp-q4", "$MTP_Q4"]
+    if int("$PARALLEL") >= 2 and "$BATCH_MTP" == "1":
+        args += ["--batch-mtp"]
 
 env = {
     "STRATA_HEAD_SOA": "1",
@@ -697,6 +758,8 @@ if "$SPEC_COST" == "1":
     env["STRATA_SPEC_COST"] = "1"
 if "$SPEC_PROB" == "1":
     env["STRATA_SPEC_PROB"] = "1"
+if "$DRAFT_LOG" == "1":
+    env["STRATA_DRAFT_LOG"] = "1"
 
 cfg = {
     "exe": "$BUILD_DIR/strata",
@@ -705,7 +768,7 @@ cfg = {
     "tokenizer": "$PACK_CTR/tokenizer",
     "model_name": "$MODEL_NAME",
     "arch": "qwen4exp",
-    "drafting": "$ACTIVE_DRAFTER",
+    "drafting": "auto" if "$ACTIVE_DRAFTER" == "dual" else "$ACTIVE_DRAFTER",
     "log": "$ENG_LOG_CTR",
     "host": "$HOST",
     "port": int("$PORT"),
@@ -752,7 +815,11 @@ fi
 
 DRAFTER_DESC="$ACTIVE_DRAFTER"
 if [[ "$ACTIVE_DRAFTER" == "dflash2" ]]; then
-  DRAFTER_DESC="dflash2(head=${ACTIVE_DF2_HEAD},conf=${DRAFT_CONF},min_t=${DF2_MIN_T},skip=${DF2_LOOKUP_SKIP},attn=${DF2_ATTN_MODE},prob=${DF2_PROB},bypass=${DF2_BYPASS},log=${DF2_LOG_MIB}MiB)"
+  DRAFTER_DESC="dflash2(head=${ACTIVE_DF2_HEAD},conf=${DRAFT_CONF},min_t=${DF2_MIN_T},skip=${DF2_LOOKUP_SKIP},shadow=${DF2_SHADOW_SKIP},attn=${DF2_ATTN_MODE},prob=${DF2_PROB},bypass=${DF2_BYPASS},log=${DF2_LOG_MIB}MiB)"
+elif [[ "$ACTIVE_DRAFTER" == "dual" ]]; then
+  DRAFTER_DESC="dual[df2<->mtp](rule=${DRAFT_RULE},df2_spec=${SPEC},mtp_spec=${DRAFT_MTP_SPEC},conf=${DRAFT_CONF},cost=${SPEC_COST},prob=${SPEC_PROB},bypass=${DF2_BYPASS},rt=$(basename "$MTP_CTR"))"
+elif [[ "$ACTIVE_DRAFTER" == "mtp" ]]; then
+  DRAFTER_DESC="mtp(rt=$(basename "$MTP_CTR"),cost=${SPEC_COST},prob=${SPEC_PROB}${SPEC_MIN_P:+,min_p=${SPEC_MIN_P}}${MTP_Q4:+,q4=${MTP_Q4}})"
 fi
 echo "Starting Qwen4-35B-A3B [preset=$PRESET quant=$QUANT ple=$ACTIVE_PLE exp_ram=$EXPERT_RAM_MODE P=$PARALLEL ctx=$CTX kv=$KV_TYPE kv_res=$KV_RESIDENT drafter=$DRAFTER_DESC spec=$SPEC vision=$ACTIVE_VISION hc_q8_mode=$HC_Q8_MODE conv_ram=${CONV_CACHE_MIB}MiB/${CONV_CACHE_SLOTS}slots spill=${CONV_SPILL_MIB}MiB(persist=$CONV_SPILL_PERSIST)] on http://${HOST}:${PORT}"
 if [[ "$DAEMON" == "1" ]]; then
