@@ -263,9 +263,13 @@ DF2_VOCAB_CTR="${DF2_VOCAB_CTR:-/work/Strata-data/dflash2/qwen4_vocab_144k.bin}"
 DRAFT_CONF="${DRAFT_CONF:-0.30}"
 DF2_MIN_T="${DF2_MIN_T:-2}"
 DF2_LOOKUP_SKIP="${DF2_LOOKUP_SKIP:-8}"
+DF2_SHADOW_SKIP="${DF2_SHADOW_SKIP:-8}"
 DF2_ATTN_MODE="${DF2_ATTN_MODE:-causal}"
 DF2_PROB="${DF2_PROB:-1}"
 DF2_HEAD="${DF2_HEAD:-native}"
+SPEC_MIN_P="${SPEC_MIN_P:-}"
+SPEC_PROB="${SPEC_PROB:-}"
+MTP_Q4="${MTP_Q4:-}"
 DF2_BYPASS="${DF2_BYPASS:-1}"
 DF2_BYPASS_MIN_TPR="${DF2_BYPASS_MIN_TPR:-}"
 DF2_BYPASS_CONSEC="${DF2_BYPASS_CONSEC:-}"
@@ -582,6 +586,10 @@ if "$ACTIVE_DRAFTER" == "dflash2":
         args += ["--mtp-draft-vocab", "$ACTIVE_DF2_VOCAB"]
 elif "$ACTIVE_DRAFTER" == "mtp":
     args += ["--mtp", "$MTP_CTR", "--mtp-hnorm", "stream"]
+    if "$SPEC_MIN_P":
+        args += ["--spec-min-p", "$SPEC_MIN_P"]
+    if "$MTP_Q4":
+        args += ["--mtp-q4", "$MTP_Q4"]
 
 env = {
     "STRATA_HEAD_SOA": "1",
@@ -644,6 +652,7 @@ env = {
     "STRATA_DF2_PROB": "$DF2_PROB",
     "STRATA_DF2_MIN_T": "$DF2_MIN_T",
     "STRATA_DF2_LOOKUP_SKIP": "$DF2_LOOKUP_SKIP",
+    "STRATA_DF2_SHADOW_SKIP": "$DF2_SHADOW_SKIP",
     "STRATA_DF2_ATTN_MODE": "$DF2_ATTN_MODE",
     "STRATA_DF2_BYPASS": "$DF2_BYPASS",
     "STRATA_DF2_BYPASS_LOG": "$DF2_BYPASS_LOG",
@@ -686,6 +695,8 @@ if int("$PARALLEL") >= 2:
             env[_k] = _v
 if "$SPEC_COST" == "1":
     env["STRATA_SPEC_COST"] = "1"
+if "$SPEC_PROB" == "1":
+    env["STRATA_SPEC_PROB"] = "1"
 
 cfg = {
     "exe": "$BUILD_DIR/strata",
