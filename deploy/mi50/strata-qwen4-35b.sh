@@ -44,9 +44,10 @@
 #    POOL_WORKERS=2  AUX_CPUS=3-19,23-39 (35B 专家全在显存, 留核 0 给 host、1-2 给兜底池, 其余 17 核全放给 staging/ROCm/PLE/checkpoint)
 #    EXPERT_RAM_MODE=resident|mmap|arena (默认 resident: --resident-experts 仅锁 prefill 借槽区 ~9.8 GiB, 长提示词满速且比全量 arena 省 ~12.6 GiB; mmap 不锁专家最省内存; arena 全量锁 22.5 GiB)
 #    NR_HUGEPAGES=auto|keep|<N> (默认 auto: 35B 全显存专家无需静态大页, 自动归零为 0 以释放宿主机内存; 设 keep 跳过调整)
-#    RAM+SSD 两级会话缓存 (默认全档开启, 与 Qwen3.8 独立目录互不覆盖):
+#    RAM+SSD 两级会话缓存 (默认全档接入统一跨模型 200 GiB 全局 LRU 共享池, 模型分桶互不干扰):
 #      CONV_CACHE_MIB=49152  CONV_CACHE_SLOTS=64  CONV_SPILL_MIB=204800  CONV_SPILL_PERSIST=1
-#      CONV_SPILL_DIR=/work/Strata-data/conversation-spill-qwen4/<model-quant>  EXACT_REPLY_CACHE=1 (official=<quant>, huihui=huihui-<quant>, 互不清理)
+#      CONV_SPILL_POOL_ROOT=/work/Strata-data/conversation-spill-pool  CONV_SPILL_SHARED_POOL=1
+#      CONV_SPILL_DIR=<pool_root>/qwen4-<model>-<quant>  EXACT_REPLY_CACHE=1
 #      CONV_CACHE_MIN_FREE_MIB=""  CONV_CACHE_MIN_TOKENS=""
 #    REASONING_CLOSE_RETRY=1 (#1053: 未闭合 </think> 吐 EOS 时自动补 </think> 续写答案)  DEFAULT_TEMP="" (留空沿用 qwen4exp 模型卡默认采样; 可设 0.6 等)
 #    HOST=127.0.0.1  PORT=8082  API_KEY=""  CTR_NAME=strata714
@@ -442,16 +443,14 @@ BATCH_DF2_CONF="${BATCH_DF2_CONF:-}"
 BATCH_DF2_MAXX="${BATCH_DF2_MAXX:-}"
 BATCH_DF2_WIN_CAP="${BATCH_DF2_WIN_CAP:-}"
 
-# RAM + NVMe SSD two-tier conversation cache (isolated per model+quant so --conversation-spill-persist never wipes another model's cache)
+# RAM + NVMe SSD two-tier conversation cache (unified cross-model 200 GiB LRU shared pool; per-model buckets prevent KV/fp collisions)
 CONV_CACHE_MIB="${CONV_CACHE_MIB:-49152}"
 CONV_CACHE_SLOTS="${CONV_CACHE_SLOTS:-64}"
 CONV_SPILL_MIB="${CONV_SPILL_MIB:-204800}"
-if [[ "$MODEL" == "huihui" ]]; then
-  CONV_SPILL_SUBDIR="huihui-${QUANT}"
-else
-  CONV_SPILL_SUBDIR="${QUANT}"
-fi
-CONV_SPILL_DIR="${CONV_SPILL_DIR:-/work/Strata-data/conversation-spill-qwen4/${CONV_SPILL_SUBDIR}}"
+CONV_SPILL_POOL_ROOT="${CONV_SPILL_POOL_ROOT:-/work/Strata-data/conversation-spill-pool}"
+CONV_SPILL_SHARED_POOL="${CONV_SPILL_SHARED_POOL:-1}"
+CONV_SPILL_SUBDIR="qwen4-${MODEL}-${QUANT}"
+CONV_SPILL_DIR="${CONV_SPILL_DIR:-${CONV_SPILL_POOL_ROOT}/${CONV_SPILL_SUBDIR}}"
 CONV_SPILL_PERSIST="${CONV_SPILL_PERSIST:-1}"
 CONV_CACHE_MIN_FREE_MIB="${CONV_CACHE_MIN_FREE_MIB:-}"
 CONV_CACHE_MIN_TOKENS="${CONV_CACHE_MIN_TOKENS:-}"
@@ -824,6 +823,8 @@ if int("$PARALLEL") >= 2:
     ]:
         if _v:
             env[_k] = _v
+if "$CONV_SPILL_SHARED_POOL" == "1" and "$CONV_SPILL_PERSIST" == "1" and "$CONV_SPILL_MIB" not in ("", "0"):
+    env["STRATA_SPILL_POOL_ROOT"] = "$CONV_SPILL_POOL_ROOT"
 if "$SPEC_COST" == "1":
     env["STRATA_SPEC_COST"] = "1"
 if "$SPEC_PROB" == "1":
@@ -906,7 +907,7 @@ elif [[ "$ACTIVE_DRAFTER" == "dual" ]]; then
 elif [[ "$ACTIVE_DRAFTER" == "mtp" ]]; then
   DRAFTER_DESC="mtp(rt=$(basename "$MTP_CTR"),cost=${SPEC_COST},prob=${SPEC_PROB}${SPEC_MIN_P:+,min_p=${SPEC_MIN_P}}${MTP_Q4:+,q4=${MTP_Q4}})"
 fi
-echo "Starting Qwen4-35B-A3B [preset=$PRESET model=$MODEL quant=$QUANT ple=$ACTIVE_PLE exp_ram=$EXPERT_RAM_MODE P=$PARALLEL ctx=$CTX kv=$KV_TYPE kv_res=$KV_RESIDENT drafter=$DRAFTER_DESC spec=$SPEC vision=$ACTIVE_VISION hc_q8_mode=$HC_Q8_MODE conv_ram=${CONV_CACHE_MIB}MiB/${CONV_CACHE_SLOTS}slots spill=${CONV_SPILL_MIB}MiB(persist=$CONV_SPILL_PERSIST,dir=$(basename "$CONV_SPILL_DIR"))] on http://${HOST}:${PORT}"
+echo "Starting Qwen4-35B-A3B [preset=$PRESET model=$MODEL quant=$QUANT ple=$ACTIVE_PLE exp_ram=$EXPERT_RAM_MODE P=$PARALLEL ctx=$CTX kv=$KV_TYPE kv_res=$KV_RESIDENT drafter=$DRAFTER_DESC spec=$SPEC vision=$ACTIVE_VISION hc_q8_mode=$HC_Q8_MODE conv_ram=${CONV_CACHE_MIB}MiB/${CONV_CACHE_SLOTS}slots spill=${CONV_SPILL_MIB}MiB(persist=$CONV_SPILL_PERSIST,pool=$CONV_SPILL_SHARED_POOL,bucket=$(basename "$CONV_SPILL_DIR"))] on http://${HOST}:${PORT}"
 if [[ "$DAEMON" == "1" ]]; then
   nohup "${SRV_CMD[@]}" > "$SRV_LOG_HOST" 2>&1 < /dev/null &
   echo $! > "$PID_HOST"

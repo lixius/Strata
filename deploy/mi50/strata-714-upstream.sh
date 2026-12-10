@@ -209,6 +209,9 @@ VRAM_RESERVE_MIB="${VRAM_RESERVE_MIB:-656}"
 CONV_CACHE_MIB="${CONV_CACHE_MIB:-32768}"
 CONV_CACHE_SLOTS="${CONV_CACHE_SLOTS:-48}"
 CONV_SPILL_MIB="${CONV_SPILL_MIB:-204800}"
+CONV_SPILL_POOL_ROOT="${CONV_SPILL_POOL_ROOT:-/work/Strata-data/conversation-spill-pool}"
+CONV_SPILL_SHARED_POOL="${CONV_SPILL_SHARED_POOL:-1}"
+CONV_SPILL_DIR="${CONV_SPILL_DIR:-${CONV_SPILL_POOL_ROOT}/qwen38-${QUANT}}"
 CONV_SPILL_PERSIST="${CONV_SPILL_PERSIST:-1}"
 REASONING_CLOSE_RETRY="${REASONING_CLOSE_RETRY:-1}"
 EXACT_REPLY_CACHE="${EXACT_REPLY_CACHE:-1}"
@@ -413,6 +416,7 @@ cfg = {
     "--conversation-cache-mib", "${CONV_CACHE_MIB}",
     "--conversation-cache-slots", "${CONV_CACHE_SLOTS}",
     "--conversation-spill-mib", "${CONV_SPILL_MIB}",
+    "--conversation-spill-dir", "${CONV_SPILL_DIR}",
     "--short-read", "${SHORT_READ}",
   ],
   "cwd": "/work/Strata",
@@ -528,6 +532,8 @@ if "${DF2_HEAD}":
   cfg["env"]["STRATA_DF2_HEAD"] = "${DF2_HEAD}"
 if "${CONV_SPILL_PERSIST}" == "1":
   cfg["args"].append("--conversation-spill-persist")
+if "${CONV_SPILL_SHARED_POOL}" == "1" and "${CONV_SPILL_PERSIST}" == "1" and "${CONV_SPILL_MIB}" not in ("", "0"):
+  cfg["env"]["STRATA_SPILL_POOL_ROOT"] = "${CONV_SPILL_POOL_ROOT}"
 if "${REASONING_CLOSE_RETRY}" == "1":
   cfg["reasoning_close_retry"] = True
 if "${DEFAULT_TEMP}" and "${DEFAULT_TEMP}" != "none":

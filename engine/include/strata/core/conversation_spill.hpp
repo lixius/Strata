@@ -27,6 +27,7 @@
 #include <thread>
 #include <utility>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <random>
 #include <string>
@@ -102,6 +103,46 @@ inline bool is_persist_name(const std::string& n) {
         if (!((n[i] >= '0' && n[i] <= '9') || (n[i] >= 'a' && n[i] <= 'f'))) return false;
     return true;
 }
+inline std::filesystem::path strip_trailing_sep(std::filesystem::path p) {
+    p = p.lexically_normal();
+    while (!p.empty() && p.filename().empty() && p != p.root_path()) p = p.parent_path();
+    return p;
+}
+inline bool path_within(const std::filesystem::path& child, const std::filesystem::path& parent) {
+    std::error_code ec1, ec2;
+    std::filesystem::path c = std::filesystem::weakly_canonical(child, ec1);
+    std::filesystem::path p = std::filesystem::weakly_canonical(parent, ec2);
+    if (ec1 || ec2) { c = strip_trailing_sep(child); p = strip_trailing_sep(parent); }
+    else { c = strip_trailing_sep(c); p = strip_trailing_sep(p); }
+    auto ci = c.begin(), pi = p.begin();
+    for (; pi != p.end(); ++pi, ++ci) {
+        if (ci == c.end() || *ci != *pi) return false;
+    }
+    return true;
+}
+/// Opt-in shared SSD pool root (for unified multi-model LRU budgeting across `<pool>/<bucket>/fp-<hex>` or `<pool>/fp-<hex>`):
+/// explicit argument wins; else `STRATA_SPILL_POOL_ROOT`; else `STRATA_SPILL_SHARED_POOL=1` uses `root.parent_path()`.
+inline std::filesystem::path resolve_pool_root(const std::filesystem::path& root,
+                                               const std::filesystem::path& explicit_pool) {
+    std::filesystem::path cand = explicit_pool;
+    if (cand.empty()) {
+        if (const char* env = std::getenv("STRATA_SPILL_POOL_ROOT"); env && env[0] != '\0') {
+            cand = std::filesystem::path(env);
+        } else if (const char* flag = std::getenv("STRATA_SPILL_SHARED_POOL"); flag && flag[0] == '1' && flag[1] == '\0') {
+            cand = strip_trailing_sep(root).parent_path();
+        }
+    }
+    if (cand.empty()) return {};
+    cand = strip_trailing_sep(cand);
+    std::error_code ec;
+    if (std::filesystem::is_symlink(cand, ec)) return {};
+    if (!std::filesystem::is_directory(cand, ec)) {
+        std::filesystem::create_directories(cand, ec);
+        if (ec || !std::filesystem::is_directory(cand, ec) || std::filesystem::is_symlink(cand, ec)) return {};
+    }
+    if (!path_within(root, cand)) return {};
+    return cand;
+}
 #if defined(_WIN32)
 using LockHandle = HANDLE;
 inline LockHandle no_lock() { return INVALID_HANDLE_VALUE; }
@@ -170,10 +211,11 @@ public:
     ~SpillNamespace() { close(); }
 
     /// `persist_fp`: the model fingerprint whose stable folder `<root>/fp-<hex>` is taken instead of a per-process one (it and its
-    /// files outlive the process).  The folders of other fingerprints nobody holds are removed; when the stable folder is held by a
-    /// live engine, this one falls back to its own per-process folder (persistent() false).
+    /// files outlive the process).  The folders of other fingerprints nobody holds are removed unless `keep_other_persist` is set
+    /// (shared multi-model pool mode); when the stable folder is held by a live engine, this one falls back to its own per-process
+    /// folder (persistent() false).
     bool open(const std::filesystem::path& root, std::string& error, size_t* cleaned = nullptr,
-              const uint64_t* persist_fp = nullptr) {
+              const uint64_t* persist_fp = nullptr, bool keep_other_persist = false) {
         close();
         std::error_code ec;
         std::filesystem::create_directories(root, ec);
@@ -182,7 +224,7 @@ public:
             return false;
         }
         const std::string keep = persist_fp ? spill_detail::persist_name(*persist_fp) : std::string();
-        const size_t n = clean_dead(root, persist_fp != nullptr, keep);
+        const size_t n = clean_dead(root, persist_fp != nullptr && !keep_other_persist, keep);
         if (cleaned) *cleaned = n;
         if (persist_fp) {
             const std::filesystem::path pdir = root / keep;
@@ -277,33 +319,48 @@ public:
         uint64_t bytes = 0;
         bool cvec = false;
         uint64_t used = 0;                               // last use (written, matched-and-read): the least recently used goes first
+        std::filesystem::file_time_type mtime{};         // .meta last-used wall timestamp (for cross-model shared pool LRU)
         ConversationCheckpoint live;                     // ids and images only
         std::vector<ConversationCheckpoint> checkpoints;   // ids and images only
     };
 
     /// `persist`: the tier lives in the stable folder of persist->model and keeps its entries across restarts: those of the files
     /// whose identity is `*persist` (model and config) are adopted (`*adopted` counts them, oldest use first), any other file of
-    /// that folder is deleted.  The folders of other fingerprints go.  Reads leave the entries in place; a per-process folder
-    /// (persist null, or the stable one held by another engine) behaves as before.
+    /// that folder is deleted.  Unless shared pool mode is enabled (`pool_root` / `STRATA_SPILL_POOL_ROOT` / `STRATA_SPILL_SHARED_POOL=1`),
+    /// the folders of other fingerprints go.  In shared pool mode, sibling unlocked model caches under `pool_root` are preserved
+    /// untouched for reads/matching and accounted into the same `cap` budget with global LRU eviction by `.meta` mtime.
     bool open(const std::filesystem::path& root, uint64_t cap, std::string& error, size_t* cleaned = nullptr,
-              const SessionFileIdentity* persist = nullptr, size_t* adopted = nullptr) {
+              const SessionFileIdentity* persist = nullptr, size_t* adopted = nullptr,
+              const std::filesystem::path& pool_root = {}) {
         std::lock_guard<std::mutex> lk(mu_);
         entries_.clear();
+        foreign_entries_.clear();
+        pool_root_.clear();
+        own_bytes_ = 0;
+        foreign_bytes_ = 0;
         budget_ = SpillBudget{cap, 0, 0};
         tick_ = 0;
         next_serial_ = 1;
         if (adopted) *adopted = 0;
-        const bool ok = ns_.open(root, error, cleaned, persist ? &persist->model : nullptr);
+        const std::filesystem::path resolved_pool = persist ? spill_detail::resolve_pool_root(root, pool_root) : std::filesystem::path();
+        const bool ok = ns_.open(root, error, cleaned, persist ? &persist->model : nullptr, !resolved_pool.empty());
         if (ok && ns_.persistent()) {
-            const size_t n = adopt_locked(*persist);
-            if (adopted) *adopted = n;
+            pool_root_ = resolved_pool;
+            adopt_locked(*persist);
+            if (!pool_root_.empty()) scan_foreign_locked();
+            trim_to_cap_locked();
+            if (adopted) *adopted = entries_.size();
         }
         return ok;
     }
     bool persistent() const { std::lock_guard<std::mutex> lk(mu_); return ns_.persistent(); }
     bool enabled() const { std::lock_guard<std::mutex> lk(mu_); return enabled_locked(); }
     size_t size() const { std::lock_guard<std::mutex> lk(mu_); return entries_.size(); }
-    uint64_t bytes() const { std::lock_guard<std::mutex> lk(mu_); return budget_.used; }
+    uint64_t bytes() const { std::lock_guard<std::mutex> lk(mu_); return own_bytes_; }
+    uint64_t pool_bytes() const { std::lock_guard<std::mutex> lk(mu_); return budget_.used; }
+    uint64_t foreign_bytes() const { std::lock_guard<std::mutex> lk(mu_); return foreign_bytes_; }
+    size_t foreign_count() const { std::lock_guard<std::mutex> lk(mu_); return foreign_entries_.size(); }
+    std::filesystem::path pool_root() const { std::lock_guard<std::mutex> lk(mu_); return pool_root_; }
     SpillBudget budget() const { std::lock_guard<std::mutex> lk(mu_); return budget_; }
     Entry entry(size_t i) const { std::lock_guard<std::mutex> lk(mu_); return entries_.at(i); }
     /// the entry `serial` (a copy), if it is still listed
@@ -326,11 +383,12 @@ public:
             if (!enabled_locked()) { error = "the SSD tier is off"; return false; }
             if (need > budget_.cap) { error = "larger than the whole SSD tier"; return false; }
             while (!budget_.reserve(need)) {
-                if (entries_.empty()) { error = "no room in the SSD tier"; return false; }
-                size_t victim = SIZE_MAX;   // an entry this one extends goes first (it would go anyway), then the least recently used
+                if (entries_.empty() && foreign_entries_.empty()) { error = "no room in the SSD tier"; return false; }
+                size_t victim = SIZE_MAX;   // an entry this one extends goes first (it would go anyway), then the globally least recently used
                 for (size_t i = 0; i < entries_.size() && victim == SIZE_MAX; ++i)
                     if (superseded_by(entries_[i], image)) victim = i;
-                drop_locked(victim != SIZE_MAX ? victim : lru_locked());
+                if (victim != SIZE_MAX) drop_locked(victim);
+                else if (!evict_lru_locked(/*allow_own=*/true)) { error = "no room in the SSD tier"; return false; }
             }
             serial = next_serial_++;
             f = ns_.file_for(serial);
@@ -353,21 +411,29 @@ public:
         }
         std::lock_guard<std::mutex> lk(mu_);
         budget_.finish(need, ok ? written : 0);
+        if (ok) own_bytes_ += written;
         if (ok && ns_.persistent() && !meta_write(f, e, id)) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
             std::filesystem::remove(df2ring_path(f), ec);
+            own_bytes_ -= written < own_bytes_ ? written : own_bytes_;
             budget_.drop(written);
             error = "the entry's index file could not be written";
             return false;
         }
         if (!ok) return false;
         e.used = ++tick_;
+        {
+            std::error_code ec;
+            const auto mt = ns_.persistent() ? std::filesystem::last_write_time(meta_path(f), ec)
+                                             : std::filesystem::file_time_type::clock::now();
+            e.mtime = (!ec) ? mt : std::filesystem::file_time_type::clock::now();
+        }
         // the same conversation grown: an entry whose tokens are a prefix of this one's is served by this one in full
         for (size_t i = entries_.size(); i-- > 0;)
             if (superseded_by(entries_[i], image)) drop_locked(i);
         entries_.push_back(std::move(e));
-        while (budget_.over() && entries_.size() > 1) drop_locked(lru_locked());   // (a file larger than its estimate)
+        trim_to_cap_locked();   // (a file larger than its estimate)
         if (serial_out) *serial_out = serial;
         return true;
     }
@@ -403,10 +469,14 @@ public:
             f = entries_[i].file;
             if (ns_.persistent()) {   // kept: a restart finds it again; the next spill that extends it replaces it
                 entries_[i].used = ++tick_;
+                const auto now = std::filesystem::file_time_type::clock::now();
+                entries_[i].mtime = now;
                 std::error_code ec;
-                std::filesystem::last_write_time(meta_path(f), std::filesystem::file_time_type::clock::now(), ec);
+                std::filesystem::last_write_time(meta_path(f), now, ec);
             } else {
-                budget_.drop(entries_[i].bytes);
+                const uint64_t b = entries_[i].bytes;
+                own_bytes_ -= b < own_bytes_ ? b : own_bytes_;
+                budget_.drop(b);
                 entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
             }
         }
@@ -469,6 +539,10 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         if (!ns_.persistent()) while (!entries_.empty()) drop_locked(entries_.size() - 1);   // (a stable folder keeps its entries)
         entries_.clear();
+        foreign_entries_.clear();
+        pool_root_.clear();
+        own_bytes_ = 0;
+        foreign_bytes_ = 0;
         ns_.close();
     }
 
@@ -512,11 +586,127 @@ private:
         std::fclose(fp);
         if (n == buf.size()) out = std::move(buf);
     }
+    struct ForeignEntry {
+        std::filesystem::path dir;
+        std::filesystem::path file;
+        uint64_t bytes = 0;
+        std::filesystem::file_time_type mtime{};
+    };
+    static bool parse_conv_serial(const std::filesystem::path& p, uint64_t& out) {
+        const std::string n = p.stem().string();   // conv-<serial>
+        if (n.size() < 6 || n.compare(0, 5, "conv-") != 0) return false;
+        out = 0;
+        for (size_t i = 5; i < n.size(); ++i) {
+            if (n[i] < '0' || n[i] > '9') return false;
+            out = out * 10 + (uint64_t) (n[i] - '0');
+        }
+        return true;
+    }
     size_t lru_locked() const {
         size_t b = 0;
         for (size_t i = 1; i < entries_.size(); ++i)
             if (entries_[i].used < entries_[b].used) b = i;
         return b;
+    }
+    size_t lru_foreign_locked() const {
+        size_t b = 0;
+        for (size_t i = 1; i < foreign_entries_.size(); ++i) {
+            if (foreign_entries_[i].mtime != foreign_entries_[b].mtime
+                    ? foreign_entries_[i].mtime < foreign_entries_[b].mtime
+                    : foreign_entries_[i].file < foreign_entries_[b].file) b = i;
+        }
+        return b;
+    }
+    bool evict_foreign_locked(size_t fi) {
+        const ForeignEntry fe = foreign_entries_.at(fi);
+        const spill_detail::LockHandle h = spill_detail::try_lock(fe.dir / ".lock");
+        if (h == spill_detail::no_lock()) {
+            // Another live engine took ownership of this folder since open(): stop tracking its files as evictable.
+            for (size_t i = foreign_entries_.size(); i-- > 0;) {
+                if (foreign_entries_[i].dir == fe.dir) {
+                    const uint64_t b = foreign_entries_[i].bytes;
+                    foreign_bytes_ -= b < foreign_bytes_ ? b : foreign_bytes_;
+                    budget_.drop(b);
+                    foreign_entries_.erase(foreign_entries_.begin() + (std::ptrdiff_t) i);
+                }
+            }
+            return true;
+        }
+        std::error_code ec;
+        std::filesystem::remove(meta_path(fe.file), ec);
+        std::filesystem::remove(df2ring_path(fe.file), ec);
+        std::filesystem::remove(fe.file, ec);
+        spill_detail::unlock(h);
+        foreign_bytes_ -= fe.bytes < foreign_bytes_ ? fe.bytes : foreign_bytes_;
+        budget_.drop(fe.bytes);
+        foreign_entries_.erase(foreign_entries_.begin() + (std::ptrdiff_t) fi);
+        return true;
+    }
+    bool evict_lru_locked(bool allow_own) {
+        const bool has_own = allow_own && !entries_.empty();
+        const bool has_foreign = !foreign_entries_.empty();
+        if (!has_own && !has_foreign) return false;
+        if (!has_foreign) { drop_locked(lru_locked()); return true; }
+        const size_t fi = lru_foreign_locked();
+        if (!has_own) return evict_foreign_locked(fi);
+        const size_t oi = lru_locked();
+        if (foreign_entries_[fi].mtime <= entries_[oi].mtime) return evict_foreign_locked(fi);
+        drop_locked(oi);
+        return true;
+    }
+    void trim_to_cap_locked() {
+        while (budget_.over() && (!foreign_entries_.empty() || entries_.size() > 1)) {
+            if (!evict_lru_locked(/*allow_own=*/entries_.size() > 1)) break;
+        }
+    }
+    /// Scans sibling unlocked model caches under `pool_root_` (depth <= 2: `<pool>/fp-<hex>` or `<pool>/<bucket>/fp-<hex>`,
+    /// never following symlinks, skipping our own `ns_.dir()` and any folder currently locked by another live engine).
+    void scan_foreign_locked() {
+        namespace fs = std::filesystem;
+        std::vector<fs::path> fp_dirs;
+        std::error_code ec;
+        for (fs::directory_iterator it(pool_root_, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code e1;
+            if (it->is_symlink(e1) || !it->is_directory(e1)) continue;
+            const fs::path p = it->path();
+            const std::string name = p.filename().string();
+            if (spill_detail::is_persist_name(name)) {
+                fp_dirs.push_back(p);
+            } else if (!spill_detail::is_namespace_name(name)) {
+                std::error_code ec2;
+                for (fs::directory_iterator it2(p, ec2), end2; !ec2 && it2 != end2; it2.increment(ec2)) {
+                    std::error_code e2;
+                    if (it2->is_symlink(e2) || !it2->is_directory(e2)) continue;
+                    const fs::path q = it2->path();
+                    if (spill_detail::is_persist_name(q.filename().string())) fp_dirs.push_back(q);
+                }
+            }
+        }
+        for (const auto& fdir : fp_dirs) {
+            std::error_code eq_ec;
+            if (fs::equivalent(fdir, ns_.dir(), eq_ec) && !eq_ec) continue;
+            const spill_detail::LockHandle h = spill_detail::try_lock(fdir / ".lock");
+            if (h == spill_detail::no_lock()) continue;   // another live engine holds this folder
+            std::error_code dec;
+            for (fs::directory_iterator it(fdir, dec), end; !dec && it != end; it.increment(dec)) {
+                std::error_code fec;
+                if (it->is_symlink(fec) || !it->is_regular_file(fec)) continue;
+                const fs::path mp = it->path();
+                if (mp.extension() != ".meta") continue;
+                uint64_t serial = 0;
+                if (!parse_conv_serial(mp, serial)) continue;
+                const fs::path sp = fs::path(mp).replace_extension(".session");
+                if (fs::is_symlink(sp, fec) || !fs::is_regular_file(sp, fec) || fec) continue;
+                const uint64_t sz = fs::file_size(sp, fec);
+                if (fec || sz == 0) continue;
+                const auto mt = fs::last_write_time(mp, fec);
+                if (fec) continue;
+                foreign_entries_.push_back(ForeignEntry{fdir, sp, sz, mt});
+                foreign_bytes_ += sz;
+                budget_.used += sz;
+            }
+            spill_detail::unlock(h);
+        }
     }
     /// `e` is a prefix (equal or shorter) of `image`'s live tokens, same steering and pictures: `image` serves every resume `e` could
     static bool superseded_by(const Entry& e, const SavedConversation& image) {
@@ -638,11 +828,12 @@ private:
         std::sort(found.begin(), found.end(), [](const Found& a, const Found& b) { return a.t != b.t ? a.t < b.t : a.e.serial < b.e.serial; });
         for (auto& f : found) {
             f.e.used = ++tick_;
+            f.e.mtime = f.t;
             if (f.e.serial >= next_serial_) next_serial_ = f.e.serial + 1;
+            own_bytes_ += f.e.bytes;
             budget_.used += f.e.bytes;
             entries_.push_back(std::move(f.e));
         }
-        while (budget_.over() && entries_.size() > 1) drop_locked(lru_locked());   // (the cap is now smaller than what was kept)
         return entries_.size();
     }
     void drop_locked(size_t i) {
@@ -650,7 +841,9 @@ private:
         std::filesystem::remove(meta_path(entries_.at(i).file), ec);
         std::filesystem::remove(df2ring_path(entries_.at(i).file), ec);
         std::filesystem::remove(entries_.at(i).file, ec);
-        budget_.drop(entries_[i].bytes);
+        const uint64_t b = entries_[i].bytes;
+        own_bytes_ -= b < own_bytes_ ? b : own_bytes_;
+        budget_.drop(b);
         entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
     }
     static ConversationCheckpoint stub(const ConversationCheckpoint& c) {
@@ -662,7 +855,10 @@ private:
     mutable std::mutex mu_;
     SpillNamespace ns_;
     SpillBudget budget_;
+    std::filesystem::path pool_root_;
+    uint64_t own_bytes_ = 0, foreign_bytes_ = 0;
     std::vector<Entry> entries_;
+    std::vector<ForeignEntry> foreign_entries_;
     uint64_t next_serial_ = 1, tick_ = 0;
 };
 

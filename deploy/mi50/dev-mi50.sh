@@ -113,7 +113,7 @@ restore_prod_remote() {
     '$REMOTE_REPO/deploy/mi50/strata-qwen4-35b.sh' stop -p 8089 >/dev/null 2>&1 || true
     ${model_env}'$REMOTE_REPO/deploy/mi50/strata-qwen4-35b.sh' --preset q5-prod -d
     curl -fsS http://127.0.0.1:8082/health; echo ''
-    tail -n 60 '$REMOTE_ROOT/run/qwen4-35b-prod-engine.log' | grep -E 'engine started:|64-row SoA|Split-Nibble|adopted|VRAM free' | tail -n 8 || true
+    tail -n 60 '$REMOTE_ROOT/run/qwen4-35b-prod-engine.log' | grep -E 'engine started:|64-row SoA|Split-Nibble|conversation cache: SSD tier|adopted|VRAM free' | tail -n 8 || true
   "
   ok "Production :8082 restored and healthy."
 }
@@ -128,7 +128,7 @@ cmd_status() {
     test -f '$REMOTE_BUILD/strata.last_good.rev' && echo -n 'last_good rev: ' && cat '$REMOTE_BUILD/strata.last_good.rev' || true
     echo ''
     echo '=== 3. Latest Startup & SSD Cache Adoption ==='
-    grep -E 'engine started:|64-row SoA|Split-Nibble|conversations adopted|VRAM free with everything loaded' '$REMOTE_ROOT/run/qwen4-35b-prod-engine.log' | tail -n 6 || true
+    grep -E 'engine started:|64-row SoA|Split-Nibble|conversation cache: SSD tier|conversations adopted|VRAM free with everything loaded' '$REMOTE_ROOT/run/qwen4-35b-prod-engine.log' | tail -n 6 || true
     echo ''
     echo '=== 4. MI50 GPU Status ==='
     rocm-smi 2>/dev/null || true
@@ -197,6 +197,8 @@ while i < len(args):
     elif args[i] == '--conversation-cache-min-free-mib': i += 2
     else: out.append(args[i]); i += 1
 cfg['args'] = out
+cfg.get('env', {}).pop('STRATA_SPILL_POOL_ROOT', None)
+cfg.get('env', {}).pop('STRATA_SPILL_SHARED_POOL', None)
 json.dump(cfg, open('$REMOTE_ROOT/run/tmp_auto_bench.cfg.json', 'w'), indent=2)
 PY
       rm -f \"\$OUT_DIR/\${tag}.engine.log\"

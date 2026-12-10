@@ -14229,13 +14229,20 @@ int main(int argc, char** argv) {
             }
             if (cap > 0 && !spill.open(root, cap, why, &cleaned, persist_id ? &*persist_id : nullptr, &adopted)) cap = 0;
             if (cap > 0) {
-                std::fprintf(stderr, "strata serve: conversation cache: SSD tier in %s, up to %llu MiB%s%s\n", spill.dir().string().c_str(),
+                const std::string pool_info = !spill.pool_root().empty()
+                    ? (", shared pool " + spill.pool_root().string() + ": " +
+                       std::to_string(spill.pool_bytes() >> 20) + " MiB total (" +
+                       std::to_string(spill.foreign_count()) + " other-model entries, " +
+                       std::to_string(spill.foreign_bytes() >> 20) + " MiB)")
+                    : std::string();
+                std::fprintf(stderr, "strata serve: conversation cache: SSD tier in %s, up to %llu MiB%s%s%s\n", spill.dir().string().c_str(),
                              (unsigned long long) (cap >> 20),
                              cleaned ? (", " + std::to_string(cleaned) + " folder" + (cleaned == 1 ? "" : "s") +
                                         (persist_id ? " of other models or ended engines removed" : " of ended engines removed")).c_str() : "",
                              spill.persistent() ? (", kept across restarts: " + std::to_string(adopted) + " conversation" +
                                                    (adopted == 1 ? "" : "s") + " adopted from the last run, " +
-                                                   std::to_string(spill.bytes() >> 20) + " MiB").c_str() : "");
+                                                   std::to_string(spill.bytes() >> 20) + " MiB").c_str() : "",
+                             pool_info.c_str());
             } else {
                 std::fprintf(stderr, "strata serve: conversation cache: no SSD tier: %s\n", why.c_str());
             }

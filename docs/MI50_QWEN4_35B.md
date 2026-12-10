@@ -324,11 +324,16 @@ Qwen4-35B-A3B GGUF 原生声明 `qwen4exp.context_length = 1,048,576`（1M 原�
 
 > 即使在 **245K** 深度上下文中，仅靠 `32K` 显存驻留窗就取得了 **`88.72%`** 的显存块命中率，流式解码仍稳居 **`107.4 tok/s`**，且 245K 多轮追问首字延迟直降至 **`0.328 秒`**！
 
-### 5.3 RAM + NVMe SSD 两级会话缓存实测（独立隔离，不覆盖 Qwen3.8 缓存）
+### 5.3 RAM + NVMe SSD 两级会话缓存实测（跨模型统一 200 GiB 全局 LRU 共享池）
 
 全预设默认开启两级会话缓存（均可通过环境变量覆盖）：
-- **一级 RAM 缓存**：`CONV_CACHE_MIB=32768`（32 GiB 按需分配）、`CONV_CACHE_SLOTS=48`、`EXACT_REPLY_CACHE=1`
-- **二级 NVMe SSD 持久化缓存**：`CONV_SPILL_MIB=204800`（200 GiB）、`CONV_SPILL_PERSIST=1`、目录按量化独立隔离至 `CONV_SPILL_DIR=/work/Strata-data/conversation-spill-qwen4/<quant>`（避免 `--conversation-spill-persist` 清理 Qwen3.8 的 `/work/Strata-data/conversation-spill/fp-*` 目录）
+- **一级 RAM 缓存**：`CONV_CACHE_MIB=36864`（生产档 `q5-prod` 36 GiB / 64 槽，其余档 48 GiB 按需分配）、`EXACT_REPLY_CACHE=1`
+- **二级 NVMe SSD 跨模型共享池**（`engine/include/strata/core/conversation_spill.hpp`，`STRATA_SPILL_POOL_ROOT=/work/Strata-data/conversation-spill-pool`）：
+  - 所有模型（Qwen4 原版 Q5/Q4、Huihui abliterated Q5、Qwen3.8 IQ3_S 以及后续任意新增模型）共享同一个 **`CONV_SPILL_MIB=204800`（200 GiB）总上限**，同时按 `<pool_root>/<model-bucket>/fp-<hex>` 分桶隔离：
+    - `qwen4-huihui-q5_k_xl`、`qwen4-official-q5_k_xl`、`qwen4-official-q4_k_xl`、`qwen38-iq3_s`（新模型只需指向 `<pool_root>/<新模型名>` 并传 `STRATA_SPILL_POOL_ROOT` 即可无缝纳入）。
+  - **互不干扰 + 规避同指纹碰撞**：每个模型仅匹配/加载自己分桶内的会话（例如原版 Qwen4 与仅修改 3–31 层的 Huihui 均哈希为 `fp-981bf2bdafb1a6a4`，分桶彻底杜绝跨模型 KV 污染），启动不再删除兄弟模型目录。
+  - **全局以新替旧（LRU）**：启动时扫描池内其它未加锁模型目录的 `conv-*.meta/.session` 并计入同一 `200 GiB` 配额；触发配额淘汰时优先删当前模型被覆盖的旧前缀快照，随后按 `.meta` 文件 `mtime` 在**当前模型与所有闲置模型之间全局淘汰最旧条目**（连同 `.meta`/`.df2ring` 一并清理，删前校验 `.lock` 保护存活进程）。
+  - **验证结果**：`conversation_spill_test` **189/189 PASS**；MI50 真机验证原版 Q5 接管全部 **`248` 条历史对话（`46,835 MiB`）**，切回 Huihui Q5 线上 `:8082` 启动自动将原版 `248` 条（`46,835 MiB`）计入共享池总额且 0 误读。
 
 | 两级缓存场景（`q5-256k` 实测） | 会话长度 / 快照大小 | 写/换出耗时 | 恢复耗时 | 端到端 TTFT（对比冷读） | 精度验证 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -354,7 +359,7 @@ Qwen4-35B-A3B GGUF 原生声明 `qwen4exp.context_length = 1,048,576`（1M 原�
 ```bash
 # 0. 线上生产固定档（默认 MODEL=huihui: Huihui-Qwen4-35B-A3B-abliterated UD-Q5_K_XL；可选切回原版）
 #    注：Huihui 仅修改 3–31 层，分片 2 / 21 GiB Q8_0 Engram / blk.40 MTP / DFlash2 / Vision mmproj 与原版逐字节一致并全部直接复用；
-#    独立使用 packs/huihui_qwen4_q5kxl 与 conversation-spill-qwen4/huihui-q5_k_xl（原模型与既有 SSD 缓存完整保留且互不清理）
+#    独立使用 packs/huihui_qwen4_q5kxl，所有模型（含 Qwen3.8 与后续模型）统一纳入 /work/Strata-data/conversation-spill-pool 200 GiB 共享池（分桶隔离、全局 LRU 以新替旧）
 ./deploy/mi50/strata-qwen4-35b.sh --preset q5-prod -d                   # 线上默认：Huihui abliterated (P=2, 512K FP16 流式, 0.0.0.0:8082)
 ./deploy/mi50/strata-qwen4-35b.sh --preset q5-prod --model official -d  # 一键切回原版 unsloth/Qwen4-35B-A3B-GGUF (沿用原模型 SSD 缓存)
 ./deploy/mi50/strata-qwen4-35b.sh --preset q5-512k --model huihui -d    # 任意 q5-* 档均支持 --model huihui|abliterated|official 或 MODEL=...

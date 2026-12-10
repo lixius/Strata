@@ -457,6 +457,162 @@ int main() {
             sp2.close();
         }
     }
+    {   // Shared multi-model SSD pool: bucketed isolation (including same model fingerprint!), global cap & cross-model LRU by .meta mtime
+        using namespace std::chrono_literals;
+        auto img = [](std::vector<int32_t> ids, uint8_t fill) {
+            SavedConversation s;
+            s.live.ids = ids;
+            s.live.gdn.assign(1 << 20, fill);   // ~1 MiB per entry
+            s.cvec = true;
+            return s;
+        };
+        const fs::path pool = root / "shared-pool";
+        const fs::path b_off = pool / "qwen4-official-q5";
+        const fs::path b_hui = pool / "qwen4-huihui-q5";
+        const fs::path b_q38 = pool / "qwen38-iq3_s";
+        const SessionFileIdentity id_q4{0x981bf2bdafb1a6a4ull, 7};   // deliberately identical fp for official & huihui!
+        const SessionFileIdentity id_q38{0x62a7c369675cd664ull, 9};
+        // ~1 MiB per entry + 1 MiB reserve margin => cap=5 MiB allows 3 entries across the ENTIRE pool (3 MiB + 2 MiB reserve <= 5 MiB)
+        const uint64_t cap = uint64_t(5) << 20;
+        const auto base_t = fs::file_time_type::clock::now();
+        std::string e;
+        size_t cleaned = 99, adopted = 99;
+
+        fs::path f_off1, f_off2, f_q38_1, f_hui1;
+        {   // 1. Official Q4 writes 2 entries (t-100s and t-40s)
+            ConversationSpill s;
+            check(s.open(b_off, cap, e, &cleaned, &id_q4, &adopted, pool) && s.persistent() && s.pool_root() == pool && adopted == 0,
+                  "pool: official opens bucket in shared pool");
+            uint64_t s1 = 0, s2 = 0;
+            check(s.put(img({1, 2, 3}, 11), id_q4, e, &s1) && s.put(img({4, 5, 6}, 12), id_q4, e, &s2) && s.size() == 2,
+                  "pool: official writes 2 entries");
+            f_off1 = s.find(s1)->file;
+            f_off2 = s.find(s2)->file;
+            s.close();
+            fs::last_write_time(fs::path(f_off1).replace_extension(".meta"), base_t - 100s, ec);
+            fs::last_write_time(fs::path(f_off2).replace_extension(".meta"), base_t - 40s, ec);
+        }
+        {   // 2. Qwen3.8 writes 1 entry (t-70s); sees official's 2 foreign entries, does NOT delete them
+            ConversationSpill s;
+            check(s.open(b_q38, cap, e, &cleaned, &id_q38, &adopted, pool) && s.persistent() && adopted == 0 && cleaned == 0,
+                  "pool: qwen38 opens cleanly without deleting official");
+            check(s.foreign_count() == 2 && s.foreign_bytes() > 0 && s.pool_bytes() == s.foreign_bytes(),
+                  "pool: qwen38 accounts official's 2 foreign entries");
+            uint64_t s1 = 0;
+            check(s.put(img({100, 101}, 21), id_q38, e, &s1) && s.size() == 1 && s.foreign_count() == 2,
+                  "pool: qwen38 writes 1 entry within 3-entry global cap");
+            f_q38_1 = s.find(s1)->file;
+            s.close();
+            fs::last_write_time(fs::path(f_q38_1).replace_extension(".meta"), base_t - 70s, ec);
+        }
+        check(fs::exists(f_off1) && fs::exists(f_off2) && fs::exists(f_q38_1), "pool: all 3 entries exist across 2 buckets");
+        {   // 3. Huihui Q4 (SAME fp as official!) starts with 0 own entries, sees 3 foreign entries (full 3-entry cap).
+            //    Does NOT adopt official's entries (bucket isolation), and writing 1 entry evicts ONLY the globally oldest (f_off1 @ t-100s)!
+            ConversationSpill s;
+            check(s.open(b_hui, cap, e, &cleaned, &id_q4, &adopted, pool) && s.persistent() && adopted == 0 && s.size() == 0 &&
+                  s.foreign_count() == 3 && s.bytes() == 0 && s.pool_bytes() == s.foreign_bytes(),
+                  "pool: huihui isolates same fp from official and sees 3 foreign entries");
+            check(s.best(std::vector<int32_t>{1, 2, 3, 9}, {}, true).tokens == 0, "pool: huihui never matches official's conversations");
+            uint64_t sh1 = 0;
+            check(s.put(img({200, 201}, 31), id_q4, e, &sh1) && s.size() == 1 && s.foreign_count() == 2,
+                  "pool: huihui writes 1 entry by evicting 1 oldest foreign entry");
+            f_hui1 = s.find(sh1)->file;
+            check(!fs::exists(f_off1) && fs::exists(f_q38_1) && fs::exists(f_off2) && fs::exists(f_hui1),
+                  "pool: globally oldest entry (f_off1 @ t-100s) evicted first, newer foreign entries kept");
+            // clear() on NaN drops ONLY own entries, never foreign models' caches
+            check(s.clear() == 1 && s.size() == 0 && s.bytes() == 0 && !fs::exists(f_hui1) &&
+                  s.foreign_count() == 2 && fs::exists(f_q38_1) && fs::exists(f_off2),
+                  "pool: clear() never deletes foreign models' entries");
+            // Re-write huihui entry at t-20s
+            check(s.put(img({200, 201}, 32), id_q4, e, &sh1) && s.size() == 1, "pool: huihui re-writes entry");
+            f_hui1 = s.find(sh1)->file;
+            s.close();
+            fs::last_write_time(fs::path(f_hui1).replace_extension(".meta"), base_t - 20s, ec);
+        }
+        {   // 4. Switch back to Official Q4: adopts f_off2 (t-40s), sees foreign f_q38_1 (t-70s) & f_hui1 (t-20s).
+            //    Writing a new official entry evicts f_q38_1 (t-70s). Next write evicts f_off2 (t-40s, OWN oldest) BEFORE f_hui1 (t-20s)!
+            ConversationSpill s;
+            check(s.open(b_off, cap, e, &cleaned, &id_q4, &adopted, pool) && adopted == 1 && s.size() == 1 && s.foreign_count() == 2,
+                  "pool: switch back to official adopts surviving f_off2 and tracks 2 foreign entries");
+            uint64_t sn1 = 0, sn2 = 0;
+            check(s.put(img({7, 8, 9}, 13), id_q4, e, &sn1) && !fs::exists(f_q38_1) && fs::exists(f_off2) && fs::exists(f_hui1),
+                  "pool: first write evicts older foreign f_q38_1 (t-70s)");
+            check(s.put(img({10, 11, 12}, 14), id_q4, e, &sn2) && !fs::exists(f_off2) && fs::exists(f_hui1),
+                  "pool: second write evicts older OWN f_off2 (t-40s) before newer foreign f_hui1 (t-20s)");
+            s.close();
+        }
+        {   // 5. Hit-refresh (take_serial) saves an older own entry over a newer foreign entry
+            //    Currently on disk: official has 2 entries (now), huihui has f_hui1 (t-20s).
+            //    Age official's 2 entries to t-90s and t-80s, then hit the t-90s one so it refreshes to now; next put evicts t-80s, then f_hui1 (t-20s).
+            ConversationSpill s;
+            check(s.open(b_off, cap, e, &cleaned, &id_q4, &adopted, pool) && adopted == 2, "pool: open for hit-refresh check");
+            const fs::path o0 = s.entry(0).file, o1 = s.entry(1).file;
+            s.close();
+            fs::last_write_time(fs::path(o0).replace_extension(".meta"), base_t - 90s, ec);
+            fs::last_write_time(fs::path(o1).replace_extension(".meta"), base_t - 80s, ec);
+            ConversationSpill s2;
+            check(s2.open(b_off, cap, e, &cleaned, &id_q4, &adopted, pool) && adopted == 2 && s2.foreign_count() == 1,
+                  "pool: re-open aged official entries");
+            const uint64_t hit_serial = s2.entry(0).serial;   // o0 @ t-90s
+            SavedConversation back;
+            check(s2.take_serial(hit_serial, id_q4, {}, back, e), "pool: hit-refresh o0");
+            check(s2.put(img({13, 14, 15}, 15), id_q4, e), "pool: put evicts un-hit o1 @ t-80s");
+            check(fs::exists(o0) && !fs::exists(o1) && fs::exists(f_hui1), "pool: refreshed o0 and newer foreign f_hui1 survive, o1 evicted");
+            check(s2.put(img({16, 17, 18}, 16), id_q4, e), "pool: next put evicts foreign f_hui1 @ t-20s while keeping refreshed o0");
+            check(fs::exists(o0) && !fs::exists(f_hui1), "pool: refreshed o0 survives over older foreign f_hui1");
+            s2.close();
+        }
+        {   // 6. Startup cap trim across foreign entries + live-locked sibling folder protection
+            ConversationSpill live_off;
+            check(live_off.open(b_off, cap, e, nullptr, &id_q4, &adopted, pool) && live_off.size() == 3,
+                  "pool: live official holds lock on 3 entries");
+            ConversationSpill hui_locked;
+            check(hui_locked.open(b_hui, cap, e, nullptr, &id_q4, &adopted, pool) && hui_locked.foreign_count() == 0,
+                  "pool: live-locked official folder is never touched by another running engine");
+            hui_locked.close();
+            live_off.close();
+            // Now unlocked: open huihui with smaller cap (2 MiB) -> startup trims official's 3 entries down to <= 2 MiB
+            ConversationSpill hui_trim;
+            check(hui_trim.open(b_hui, uint64_t(2) << 20, e, nullptr, &id_q4, &adopted, pool) &&
+                  hui_trim.pool_bytes() <= (uint64_t(2) << 20) && hui_trim.foreign_count() == 1,
+                  "pool: startup cap trim evicts oldest foreign entries down to cap");
+            hui_trim.close();
+        }
+        {   // 7. Flat layout (root == pool_root) with two different model fingerprints keeps both folders under shared pool mode
+            const fs::path flat = root / "shared-flat";
+            ConversationSpill s1;
+            check(s1.open(flat, cap, e, &cleaned, &id_q4, &adopted, flat) && s1.put(img({1, 2}, 1), id_q4, e), "pool-flat: model 1");
+            s1.close();
+            ConversationSpill s2;
+            check(s2.open(flat, cap, e, &cleaned, &id_q38, &adopted, flat) && cleaned == 0 && s2.foreign_count() == 1 &&
+                  fs::exists(flat / spill_detail::persist_name(id_q4.model)),
+                  "pool-flat: model 2 preserves model 1 fp folder and tracks it in pool");
+            s2.close();
+        }
+        {   // 8. Non-persistent run with pool env set never touches persistent foreign entries
+            const fs::path ephem = pool / "ephem-bucket";
+            ConversationSpill s_eph;
+            check(s_eph.open(ephem, cap, e, nullptr, nullptr, nullptr, pool) && !s_eph.persistent() && s_eph.foreign_count() == 0,
+                  "pool: non-persistent run stays isolated from persistent pool");
+            s_eph.close();
+        }
+#if !defined(_WIN32)
+        {   // 9. Environment variable activation (STRATA_SPILL_POOL_ROOT & STRATA_SPILL_SHARED_POOL=1)
+            ::setenv("STRATA_SPILL_POOL_ROOT", pool.string().c_str(), 1);
+            ConversationSpill se1;
+            check(se1.open(b_hui, cap, e, nullptr, &id_q4, &adopted) && se1.pool_root() == pool && se1.foreign_count() == 1,
+                  "pool-env: STRATA_SPILL_POOL_ROOT activates shared pool");
+            se1.close();
+            ::unsetenv("STRATA_SPILL_POOL_ROOT");
+            ::setenv("STRATA_SPILL_SHARED_POOL", "1", 1);
+            ConversationSpill se2;
+            check(se2.open(b_hui, cap, e, nullptr, &id_q4, &adopted) && se2.pool_root() == pool && se2.foreign_count() == 1,
+                  "pool-env: STRATA_SPILL_SHARED_POOL=1 uses parent folder as pool root");
+            se2.close();
+            ::unsetenv("STRATA_SPILL_SHARED_POOL");
+        }
+#endif
+    }
     fs::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
