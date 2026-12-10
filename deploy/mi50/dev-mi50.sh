@@ -103,13 +103,17 @@ cmd_build() {
 }
 
 restore_prod_remote() {
-  info "Restoring production :8082 (--preset q5-prod -d) ..."
+  local model_env=""
+  if [[ -n "${MODEL:-}" ]]; then
+    model_env="MODEL=$(printf '%q' "$MODEL") "
+  fi
+  info "Restoring production :8082 (--preset q5-prod -d${MODEL:+, MODEL=$MODEL}) ..."
   rssh "
     set -e
     '$REMOTE_REPO/deploy/mi50/strata-qwen4-35b.sh' stop -p 8089 >/dev/null 2>&1 || true
-    '$REMOTE_REPO/deploy/mi50/strata-qwen4-35b.sh' --preset q5-prod -d
+    ${model_env}'$REMOTE_REPO/deploy/mi50/strata-qwen4-35b.sh' --preset q5-prod -d
     curl -fsS http://127.0.0.1:8082/health; echo ''
-    tail -n 60 '$REMOTE_ROOT/run/qwen4-35b-prod-engine.log' | grep -E '64-row SoA|Split-Nibble|adopted|VRAM free' | tail -n 8 || true
+    tail -n 60 '$REMOTE_ROOT/run/qwen4-35b-prod-engine.log' | grep -E 'engine started:|64-row SoA|Split-Nibble|adopted|VRAM free' | tail -n 8 || true
   "
   ok "Production :8082 restored and healthy."
 }

@@ -352,7 +352,14 @@ Qwen4-35B-A3B GGUF 原生声明 `qwen4exp.context_length = 1,048,576`（1M 原�
 已提供生产级一键启停与构建脚本 [`deploy/mi50/strata-qwen4-35b.sh`](../deploy/mi50/strata-qwen4-35b.sh)（单路档默认 `DRAFTING=auto`：当容器内存在 `/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack` 时自动启用 **DFlash2** `spec=8, conf=0.30, causal, STRATA_DF2_HEAD=native, STRATA_DF2_PROB=1`，缺失时平滑回退内置 `blk.40` MTP；全档默认启用 RAM 32 GiB + NVMe SSD 200 GiB 持久化两级会话缓存与 `EXACT_REPLY_CACHE=1`）：
 
 ```bash
-# 1. 推荐默认档（UD-Q5_K_XL + DFlash2 spec=8 conf=0.30，64K FP16 KV，161–181+ tok/s 解码 / ~1,920 tok/s 预填充，余 ~4.6 GiB 显存）
+# 0. 线上生产固定档（默认 MODEL=huihui: Huihui-Qwen4-35B-A3B-abliterated UD-Q5_K_XL；可选切回原版）
+#    注：Huihui 仅修改 3–31 层，分片 2 / 21 GiB Q8_0 Engram / blk.40 MTP / DFlash2 / Vision mmproj 与原版逐字节一致并全部直接复用；
+#    独立使用 packs/huihui_qwen4_q5kxl 与 conversation-spill-qwen4/huihui-q5_k_xl（原模型与既有 SSD 缓存完整保留且互不清理）
+./deploy/mi50/strata-qwen4-35b.sh --preset q5-prod -d                   # 线上默认：Huihui abliterated (P=2, 512K FP16 流式, 0.0.0.0:8082)
+./deploy/mi50/strata-qwen4-35b.sh --preset q5-prod --model official -d  # 一键切回原版 unsloth/Qwen4-35B-A3B-GGUF (沿用原模型 SSD 缓存)
+./deploy/mi50/strata-qwen4-35b.sh --preset q5-512k --model huihui -d    # 任意 q5-* 档均支持 --model huihui|abliterated|official 或 MODEL=...
+
+# 1. 推荐单路默认档（UD-Q5_K_XL + DFlash2 spec=8 conf=0.30，64K FP16 KV，161–181+ tok/s 解码 / ~1,920 tok/s 预填充，余 ~4.6 GiB 显存）
 ./deploy/mi50/strata-qwen4-35b.sh -d
 
 # 2. UD-Q5_K_XL 超长上下文三档（零损 FP16 流式 KV --kv-resident 32768 + DFlash2，100% 全专家常驻显存）

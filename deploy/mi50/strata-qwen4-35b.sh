@@ -8,7 +8,9 @@
 #  0-spill Wave64 DPP QSA Scorer、原位 Split-Nibble Q8_0 词表头 + DFlash2 Q4_0 SoA64 + FP16 Ring 64-key Attn）
 #
 #  用法:
-#    ./strata-qwen4-35b.sh --preset q5-prod -d      # 线上生产固定档 (= q5-p2-512k + 0.0.0.0:8082 + 36G/8G/1024 会话缓存，推荐一键启动)
+#    ./strata-qwen4-35b.sh --preset q5-prod -d                   # 线上生产固定档 (默认 MODEL=huihui: Huihui-Qwen4-35B-A3B-abliterated UD-Q5_K_XL + q5-p2-512k + 0.0.0.0:8082 + 36G/8G/1024 会话缓存)
+#    ./strata-qwen4-35b.sh --preset q5-prod --model official -d  # 线上切回原版 unsloth/Qwen4-35B-A3B-GGUF UD-Q5_K_XL (自动沿用原模型独立 SSD 会话缓存)
+#    ./strata-qwen4-35b.sh --preset q5-512k --model huihui -d    # 任意 q5-* 档均可通过 --model huihui|abliterated|official 切换模型
 #    ./strata-qwen4-35b.sh                          # 前台启动默认档 (q5-mtp: UD-Q5_K_XL + DFlash2/MTP, 64K FP16 KV)
 #    ./strata-qwen4-35b.sh -d                       # 后台启动并等待 /health 就绪
 #    ./strata-qwen4-35b.sh --preset q5-256k -d      # UD-Q5_K_XL + DFlash2 256K 零损 FP16 KV 流式档 (32K 驻显存 + 5 GiB 锁页内存)
@@ -26,6 +28,8 @@
 #
 #  常用环境变量覆盖:
 #    PRESET=q5-prod|q5-mtp|q5-256k|q5-512k|q5-1m|q4-mtp|q5-solo|q4-solo|q5-p2|q5-p2-512k|q4-p4|q5-p4|q4-p8
+#    MODEL=huihui|official (也可传 --model huihui|abliterated|official; q5-prod 默认 huihui, 其余预设默认 official;
+#                           huihui 复用现有逐字节一致的 Q8_0 Engram/分片2/MTP/DFlash2/Vision, 仅切换分片1与独立 pack/SSD缓存目录)
 #    CTX=65536|262144|524288|1048576  KV_TYPE=fp16|int8|k8t4  KV_RESIDENT=0|32768 (0=全显存, >0=流式KV驻显存窗)
 #    DRAFTING=auto|dflash2|mtp|dual|off (auto 在单路与 P=2/4 档优先启用 DFlash2 q4_0-selq4, 缺失时单路回退 MTP / 多路回退 off;
 #                                        dual/learn 启动引擎原生 --draft auto 双驻 DFlash2+MTP 并在推理中按请求类型 Bandit 自动切换, 仅支持单路 P=1)
@@ -42,7 +46,7 @@
 #    NR_HUGEPAGES=auto|keep|<N> (默认 auto: 35B 全显存专家无需静态大页, 自动归零为 0 以释放宿主机内存; 设 keep 跳过调整)
 #    RAM+SSD 两级会话缓存 (默认全档开启, 与 Qwen3.8 独立目录互不覆盖):
 #      CONV_CACHE_MIB=49152  CONV_CACHE_SLOTS=64  CONV_SPILL_MIB=204800  CONV_SPILL_PERSIST=1
-#      CONV_SPILL_DIR=/work/Strata-data/conversation-spill-qwen4/<quant>  EXACT_REPLY_CACHE=1
+#      CONV_SPILL_DIR=/work/Strata-data/conversation-spill-qwen4/<model-quant>  EXACT_REPLY_CACHE=1 (official=<quant>, huihui=huihui-<quant>, 互不清理)
 #      CONV_CACHE_MIN_FREE_MIB=""  CONV_CACHE_MIN_TOKENS=""
 #    REASONING_CLOSE_RETRY=1 (#1053: 未闭合 </think> 吐 EOS 时自动补 </think> 续写答案)  DEFAULT_TEMP="" (留空沿用 qwen4exp 模型卡默认采样; 可设 0.6 等)
 #    HOST=127.0.0.1  PORT=8082  API_KEY=""  CTR_NAME=strata714
@@ -57,6 +61,8 @@ BUILD_DIR="${BUILD_DIR:-$REPO_CTR/build-q4lite-mi50}"
 VENV_PY="${VENV_PY:-/work/Strata/.venv-714/bin/python}"
 
 PRESET="${PRESET:-q5-mtp}"
+MODEL_SET=0; [[ -n "${MODEL:-}" ]] && MODEL_SET=1
+MODEL="${MODEL:-}"
 HOST_SET=0; [[ -n "${HOST:-}" ]] && HOST_SET=1
 PORT_SET=0; [[ -n "${PORT:-}" ]] && PORT_SET=1
 HOST="${HOST:-127.0.0.1}"
@@ -74,6 +80,8 @@ while [[ $# -gt 0 ]]; do
     logs) ACTION="logs"; shift; if [[ $# -gt 0 && "$1" != -* ]]; then LOG_KIND="$1"; shift; fi ;;
     --preset) PRESET="$2"; shift 2 ;;
     --preset=*) PRESET="${1#*=}"; shift ;;
+    -m|--model) MODEL="$2"; MODEL_SET=1; shift 2 ;;
+    --model=*) MODEL="${1#*=}"; MODEL_SET=1; shift ;;
     -H|--host) HOST="$2"; HOST_SET=1; shift 2 ;;
     -p|--port) PORT="$2"; PORT_SET=1; shift 2 ;;
     --nr-hugepages) NR_HUGEPAGES="$2"; shift 2 ;;
@@ -217,6 +225,7 @@ case "$PRESET" in
     DF2_DEFAULT_SPEC=8
     ;;
   q5-prod|prod)
+    [[ "$MODEL_SET" == "0" ]] && MODEL="huihui"
     [[ "$QUANT_SET" == "0" ]] && QUANT="q5_k_xl"
     [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=2
     [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="fp16"
@@ -268,6 +277,22 @@ case "$PRESET" in
     echo "Unknown PRESET: $PRESET (valid: q5-prod, q5-mtp, q5-256k, q5-512k, q5-1m, q4-mtp, q5-solo, q4-solo, q5-p2, q5-p2-512k, q4-p4, q5-p4, q4-p8)" >&2
     exit 1 ;;
 esac
+
+# Normalize optional model variant (official = unsloth/Qwen4-35B-A3B-GGUF; huihui = huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF)
+MODEL="${MODEL:-official}"
+case "$MODEL" in
+  official|base|orig|original|unsloth|qwen4)
+    MODEL="official" ;;
+  huihui|abliterated|huihui-abliterated|huihui-qwen4)
+    MODEL="huihui" ;;
+  *)
+    echo "Unknown MODEL: '$MODEL' (valid: huihui|abliterated, official|base)" >&2
+    exit 1 ;;
+esac
+if [[ "$MODEL" == "huihui" && "$QUANT" != "q5_k_xl" ]]; then
+  echo "Error: MODEL=huihui only has UD-Q5_K_XL installed (preset=$PRESET uses QUANT=$QUANT; use a q5-* preset or pass --model official)." >&2
+  exit 1
+fi
 
 HC_Q8_MODE="${HC_Q8_MODE:-4}"
 POOL_WORKERS="${POOL_WORKERS:-2}"
@@ -417,11 +442,16 @@ BATCH_DF2_CONF="${BATCH_DF2_CONF:-}"
 BATCH_DF2_MAXX="${BATCH_DF2_MAXX:-}"
 BATCH_DF2_WIN_CAP="${BATCH_DF2_WIN_CAP:-}"
 
-# RAM + NVMe SSD two-tier conversation cache (isolated per quant from Qwen3.8 spill root)
+# RAM + NVMe SSD two-tier conversation cache (isolated per model+quant so --conversation-spill-persist never wipes another model's cache)
 CONV_CACHE_MIB="${CONV_CACHE_MIB:-49152}"
 CONV_CACHE_SLOTS="${CONV_CACHE_SLOTS:-64}"
 CONV_SPILL_MIB="${CONV_SPILL_MIB:-204800}"
-CONV_SPILL_DIR="${CONV_SPILL_DIR:-/work/Strata-data/conversation-spill-qwen4/${QUANT}}"
+if [[ "$MODEL" == "huihui" ]]; then
+  CONV_SPILL_SUBDIR="huihui-${QUANT}"
+else
+  CONV_SPILL_SUBDIR="${QUANT}"
+fi
+CONV_SPILL_DIR="${CONV_SPILL_DIR:-/work/Strata-data/conversation-spill-qwen4/${CONV_SPILL_SUBDIR}}"
 CONV_SPILL_PERSIST="${CONV_SPILL_PERSIST:-1}"
 CONV_CACHE_MIN_FREE_MIB="${CONV_CACHE_MIN_FREE_MIB:-}"
 CONV_CACHE_MIN_TOKENS="${CONV_CACHE_MIN_TOKENS:-}"
@@ -449,10 +479,18 @@ G2_SET=0; [[ -n "${G2_CTR:-}" ]] && G2_SET=1
 ACTIVE_PLE="default"
 
 if [[ "$QUANT" == "q5_k_xl" ]]; then
-  PACK_CTR="${PACK_CTR:-/work/Strata-data/packs/qwen4_q5kxl}"
-  G1_CTR="${G1_CTR:-/models/Qwen4-35B-A3B-GGUF/UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf}"
-  G2_CTR="${G2_CTR:-/models/Qwen4-35B-A3B-GGUF/UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf}"
-  MTP_CTR="${MTP_CTR:-/work/Strata-data/mtp/qwen4_q5kxl_rt}"
+  if [[ "$MODEL" == "huihui" ]]; then
+    PACK_CTR="${PACK_CTR:-/work/Strata-data/packs/huihui_qwen4_q5kxl}"
+    G1_CTR="${G1_CTR:-/models/Huihui-Qwen4-35B-A3B-abliterated-GGUF/UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf}"
+    G2_CTR="${G2_CTR:-/models/Huihui-Qwen4-35B-A3B-abliterated-GGUF/UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf}"
+    # blk.40 (30/30 MTP tensors) and shard 2 / Q8_0 Engram are bit-identical to official UD-Q5_K_XL
+    MTP_CTR="${MTP_CTR:-/work/Strata-data/mtp/qwen4_q5kxl_rt}"
+  else
+    PACK_CTR="${PACK_CTR:-/work/Strata-data/packs/qwen4_q5kxl}"
+    G1_CTR="${G1_CTR:-/models/Qwen4-35B-A3B-GGUF/UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf}"
+    G2_CTR="${G2_CTR:-/models/Qwen4-35B-A3B-GGUF/UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf}"
+    MTP_CTR="${MTP_CTR:-/work/Strata-data/mtp/qwen4_q5kxl_rt}"
+  fi
   MODEL_NAME="${MODEL_NAME:-qwen4-35b-a3b-q5}"
   ACTIVE_PLE="q5_1"
 else
@@ -598,6 +636,14 @@ case "$ACTION" in
     echo "Built $BUILD_DIR/strata (q4_lite, gfx906)."
     exit 0 ;;
 esac
+
+# Pre-flight verify model/pack/PLE exist before overwriting config or stopping any running service
+for _req in "$G1_CTR" "$G2_CTR" "$PACK_CTR/native_experts.txt"; do
+  if ! docker exec "$CTR_NAME" test -r "$_req" 2>/dev/null; then
+    echo "Error: required model artifact missing/unreadable in $CTR_NAME: $_req (model=$MODEL quant=$QUANT)" >&2
+    exit 1
+  fi
+done
 
 mkdir -p "$RUN_HOST"
 
@@ -860,7 +906,7 @@ elif [[ "$ACTIVE_DRAFTER" == "dual" ]]; then
 elif [[ "$ACTIVE_DRAFTER" == "mtp" ]]; then
   DRAFTER_DESC="mtp(rt=$(basename "$MTP_CTR"),cost=${SPEC_COST},prob=${SPEC_PROB}${SPEC_MIN_P:+,min_p=${SPEC_MIN_P}}${MTP_Q4:+,q4=${MTP_Q4}})"
 fi
-echo "Starting Qwen4-35B-A3B [preset=$PRESET quant=$QUANT ple=$ACTIVE_PLE exp_ram=$EXPERT_RAM_MODE P=$PARALLEL ctx=$CTX kv=$KV_TYPE kv_res=$KV_RESIDENT drafter=$DRAFTER_DESC spec=$SPEC vision=$ACTIVE_VISION hc_q8_mode=$HC_Q8_MODE conv_ram=${CONV_CACHE_MIB}MiB/${CONV_CACHE_SLOTS}slots spill=${CONV_SPILL_MIB}MiB(persist=$CONV_SPILL_PERSIST)] on http://${HOST}:${PORT}"
+echo "Starting Qwen4-35B-A3B [preset=$PRESET model=$MODEL quant=$QUANT ple=$ACTIVE_PLE exp_ram=$EXPERT_RAM_MODE P=$PARALLEL ctx=$CTX kv=$KV_TYPE kv_res=$KV_RESIDENT drafter=$DRAFTER_DESC spec=$SPEC vision=$ACTIVE_VISION hc_q8_mode=$HC_Q8_MODE conv_ram=${CONV_CACHE_MIB}MiB/${CONV_CACHE_SLOTS}slots spill=${CONV_SPILL_MIB}MiB(persist=$CONV_SPILL_PERSIST,dir=$(basename "$CONV_SPILL_DIR"))] on http://${HOST}:${PORT}"
 if [[ "$DAEMON" == "1" ]]; then
   nohup "${SRV_CMD[@]}" > "$SRV_LOG_HOST" 2>&1 < /dev/null &
   echo $! > "$PID_HOST"
