@@ -43,6 +43,8 @@ AUDIT_RULES: list[tuple[str, str, str, int]] = [
     ("kernels.cu.o", "Q4-9 GDN Chunk Scan", r"gdn_chunk_scan_gfx906_kernel", 0),
     ("iq_kernels.cu.o", "Q4-10 MoE Q5K/Q6K SoA64", r"gfx906_moe_(gu|down)_soa64_kernel", 0),
     ("iq_kernels.cu.o", "Q4-10 MoE SoA64 Repack", r"gfx906_repack_q[56]k_soa64_kernel", 0),
+    ("native_mmvq.cu.o", "Q4-10 Q8_0 SoA64 NW=2", r"gfx906_q80_soa64_nw2_kernel", 0),
+    ("native_mmvq.cu.o", "Q4-10 Q8_0 SoA64 Hier-SK", r"gfx906_q80_soa64_hier_splitk_kernel", 0),
 ]
 
 

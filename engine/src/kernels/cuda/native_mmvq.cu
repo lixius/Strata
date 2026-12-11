@@ -4254,6 +4254,11 @@ void q8_soa64_gfx906_launch_1(const Q8Packed& w, const Q81Block* x, float* y, cu
     }
     const auto* base = reinterpret_cast<const uint8_t*>(w.qs);
     const int n_rt = w.n_out >> 6;
+    if (gfx906_soa64_sk::wide_nw2_enabled() && n_rt <= 512 && (w.n_in >> 5) >= 8) {
+        gfx906_q80_soa64_nw2_kernel<NCOLS, false><<<unsigned(n_rt), 128, 0, s>>>(
+            base, y, w.n_out, nullptr, nullptr, 0, n_rt, x, w.n_in);
+        return;
+    }
     gfx906_q80_soa64_kernel<NCOLS, false><<<unsigned(n_rt), 64, 0, s>>>(
         base, y, w.n_out, nullptr, nullptr, 0, n_rt, x, w.n_in);
 }
@@ -4264,6 +4269,11 @@ void q8_soa64_gfx906_launch_pair(const Q8Packed& w1, float* y1, const Q8Packed& 
     const auto* b1p = reinterpret_cast<const uint8_t*>(w1.qs);
     const auto* b2p = reinterpret_cast<const uint8_t*>(w2.qs);
     const int rt1 = w1.n_out >> 6, rt2 = w2.n_out >> 6;
+    if (gfx906_soa64_sk::wide_nw2_enabled() && (rt1 + rt2) <= 512 && (w1.n_in >> 5) >= 8) {
+        gfx906_q80_soa64_nw2_kernel<NCOLS, true><<<unsigned(rt1 + rt2), 128, 0, s>>>(
+            b1p, y1, w1.n_out, b2p, y2, w2.n_out, rt1, x, w1.n_in);
+        return;
+    }
     gfx906_q80_soa64_kernel<NCOLS, true><<<unsigned(rt1 + rt2), 64, 0, s>>>(
         b1p, y1, w1.n_out, b2p, y2, w2.n_out, rt1, x, w1.n_in);
 }
