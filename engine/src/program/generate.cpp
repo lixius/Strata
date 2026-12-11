@@ -9951,6 +9951,54 @@ int main(int argc, char** argv) {
                              "slot 0 verified\n",
                      (long long) prefilled, (long long) (per_layer ? xcache.slots() : want), fill_s,
                      fill_s > 0 ? (double) fill_bytes / 1e6 / fill_s : 0.0);
+#if defined(STRATA_HIP_GFX906) && defined(STRATA_NATIVE_EXPERTS)
+        if (strata::kernels::native_expert_soa64_enabled() && !remote_caches && o.peer_device < 1 &&
+            !o.kv_grow && !o.vram_elastic && !nib_x.active() &&
+            strata::kernels::cpu::expert_layout().native &&
+            prefilled == g.n_layers * g.n_expert && xcache.valid() && xcache.device_slot(0) != nullptr) {
+            const auto& lay_s = strata::kernels::cpu::expert_layout();
+            bool all_ok = true;
+            for (int64_t l = 0; l < g.n_layers && all_ok; ++l) {
+                const auto& f = lay_s.fmt[(size_t) l];
+                if (f.had_gu || f.had_d || f.tail_off != 0 ||
+                    !strata::kernels::native_expert_soa64_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff))
+                    all_ok = false;
+            }
+            if (all_ok) {
+                std::vector<uint8_t*> ptrs;
+                std::vector<int> gut, dt;
+                std::vector<int64_t> ne, nf;
+                std::vector<size_t> uo, doff, bb;
+                ptrs.reserve((size_t) prefilled); gut.reserve((size_t) prefilled); dt.reserve((size_t) prefilled);
+                ne.reserve((size_t) prefilled); nf.reserve((size_t) prefilled);
+                uo.reserve((size_t) prefilled); doff.reserve((size_t) prefilled); bb.reserve((size_t) prefilled);
+                for (int64_t l = 0; l < g.n_layers; ++l) {
+                    const auto& f = lay_s.fmt[(size_t) l];
+                    for (int64_t e = 0; e < g.n_expert; ++e) {
+                        const int32_t s = xcache.slot_of(l, e);
+                        if (s >= 0) {
+                            ptrs.push_back(xcache.device_slot(s));
+                            gut.push_back(f.gu_type); dt.push_back(f.d_type);
+                            ne.push_back(f.n_embd); nf.push_back(f.n_ff);
+                            uo.push_back(f.up_off); doff.push_back(f.down_off); bb.push_back(f.bytes);
+                        }
+                    }
+                }
+                const auto tr0 = std::chrono::steady_clock::now();
+                std::string rerr;
+                if (strata::kernels::native_expert_soa64_repack_slots(
+                        xcache.device_slot(0), (size_t) xcache.full_bytes(),
+                        ptrs.data(), gut.data(), dt.data(), ne.data(), nf.data(),
+                        uo.data(), doff.data(), bb.data(), ptrs.size(), rerr)) {
+                    const double rs = std::chrono::duration<double>(std::chrono::steady_clock::now() - tr0).count();
+                    std::fprintf(stderr, "strata generate: STRATA_MOE_KQUANT_SOA64=1 (gfx906): repacked %zu resident Q5_K/Q6_K expert slots in-place (%.2f GiB, +0 B VRAM) in %.2f s\n",
+                                 ptrs.size(), (double) xcache.full_bytes() / 1073741824.0, rs);
+                } else {
+                    std::fprintf(stderr, "strata generate: STRATA_MOE_KQUANT_SOA64 skipped (%s)\n", rerr.c_str());
+                }
+            }
+        }
+#endif
         if (std::getenv("STRATA_VERIFY_COMPLEMENT") != nullptr) {
             // tests: the filled slots' checksum (each slot's blob read back and hashed, then the hashes in slot order)
             std::vector<std::pair<int32_t, int64_t>> sl;   // (slot, blob bytes)
@@ -21049,6 +21097,32 @@ int main(int argc, char** argv) {
             auto refill_wait = [&](PfPart& p, std::string& e) -> bool {
                 const strata::core::OnDevice on(p.dev);
                 if (!p.cache->sync_queued(e)) return false;
+#if defined(STRATA_HIP_GFX906) && defined(STRATA_NATIVE_EXPERTS)
+                if (strata::kernels::native_expert_soa64_enabled() && strata::kernels::cpu::expert_layout().native &&
+                    p.cache != nullptr && !p.lent.empty()) {
+                    const auto& lay_s = strata::kernels::cpu::expert_layout();
+                    std::vector<uint8_t*> rptrs;
+                    std::vector<int> rgut, rdt;
+                    std::vector<int64_t> rne, rnf;
+                    std::vector<size_t> ruo, rdoff, rbb;
+                    const size_t nl = p.lent.size();
+                    rptrs.reserve(nl); rgut.reserve(nl); rdt.reserve(nl);
+                    rne.reserve(nl); rnf.reserve(nl); ruo.reserve(nl); rdoff.reserve(nl); rbb.reserve(nl);
+                    for (const auto& [i, slot] : p.lent) {
+                        const auto& f = lay_s.fmt[(size_t) (i / g.n_expert)];
+                        rptrs.push_back(p.cache->device_slot(slot));
+                        rgut.push_back(f.gu_type); rdt.push_back(f.d_type);
+                        rne.push_back(f.n_embd); rnf.push_back(f.n_ff);
+                        ruo.push_back(f.up_off); rdoff.push_back(f.down_off); rbb.push_back(f.bytes);
+                    }
+                    if (!strata::kernels::native_expert_soa64_repack_batch(
+                            rptrs.data(), rgut.data(), rdt.data(), rne.data(), rnf.data(),
+                            ruo.data(), rdoff.data(), rbb.data(), rptrs.size(), e))
+                        return false;
+                    strata::kernels::native_expert_soa64_set_active_end(
+                        p.cache->device_slot(0) + (size_t) p.cache->full_bytes(), false);
+                }
+#endif
 #if defined(_WIN32)
                 // The copies have landed: the file pages touched by the loan need not stay in the working set.
                 for (const auto& [i, slot] : p.lent)
@@ -21250,6 +21324,10 @@ int main(int argc, char** argv) {
                             }
                         }
                     p.lent_chunk = want_p;
+#if defined(STRATA_HIP_GFX906) && defined(STRATA_NATIVE_EXPERTS)
+                    if (p.cache != nullptr && !p.lent.empty())
+                        strata::kernels::native_expert_soa64_set_active_end(p.cache->device_slot(first), true);
+#endif
                 }
                 for (const PfPart& p : pf_parts)
                     if (p.first >= 0) seg_lend = std::max(seg_lend, p.lent_chunk);
@@ -24753,6 +24831,9 @@ int main(int argc, char** argv) {
                     }
                 res_put(d_res);
                 borrow = xcache.device_slot(first);
+#if defined(STRATA_HIP_GFX906) && defined(STRATA_NATIVE_EXPERTS)
+                strata::kernels::native_expert_soa64_set_active_end(borrow, true);
+#endif
                 borrow_bytes = xcache.slot_offsets() ? (uint64_t) (xcache.bytes() - (int64_t) xcache.slot_offsets()[first])
                                                      : (uint64_t) k * (uint64_t) blob;
                 std::fprintf(stderr, "strata generate: prompt path borrows %lld cache slots (%.2f GiB)\n", (long long) k,
@@ -24846,6 +24927,34 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: refilling the lent slots failed: %s\n", err.c_str());
                 return 1;
             }
+#if defined(STRATA_HIP_GFX906) && defined(STRATA_NATIVE_EXPERTS)
+            if (strata::kernels::native_expert_soa64_enabled() && strata::kernels::cpu::expert_layout().native && !lent.empty()) {
+                const auto& lay_s = strata::kernels::cpu::expert_layout();
+                std::vector<uint8_t*> rptrs;
+                std::vector<int> rgut, rdt;
+                std::vector<int64_t> rne, rnf;
+                std::vector<size_t> ruo, rdoff, rbb;
+                const size_t nl = lent.size();
+                rptrs.reserve(nl); rgut.reserve(nl); rdt.reserve(nl);
+                rne.reserve(nl); rnf.reserve(nl); ruo.reserve(nl); rdoff.reserve(nl); rbb.reserve(nl);
+                for (const auto& [i, slot] : lent) {
+                    const auto& f = lay_s.fmt[(size_t) (i / g.n_expert)];
+                    rptrs.push_back(xcache.device_slot(slot));
+                    rgut.push_back(f.gu_type); rdt.push_back(f.d_type);
+                    rne.push_back(f.n_embd); rnf.push_back(f.n_ff);
+                    ruo.push_back(f.up_off); rdoff.push_back(f.down_off); rbb.push_back(f.bytes);
+                }
+                std::string rerr;
+                if (!strata::kernels::native_expert_soa64_repack_batch(
+                        rptrs.data(), rgut.data(), rdt.data(), rne.data(), rnf.data(),
+                        ruo.data(), rdoff.data(), rbb.data(), rptrs.size(), rerr)) {
+                    std::fprintf(stderr, "strata generate: SoA64 repack of refilled lent slots failed: %s\n", rerr.c_str());
+                    return 1;
+                }
+                strata::kernels::native_expert_soa64_set_active_end(
+                    xcache.device_slot(0) + (size_t) xcache.full_bytes(), false);
+            }
+#endif
 #if defined(_WIN32)
             for (const auto& [i, slot] : lent)
                 srcp->release(i / g.n_expert, i % g.n_expert);

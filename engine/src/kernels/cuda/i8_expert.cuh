@@ -648,6 +648,11 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
     if constexpr (GU) row_off = (uint32_t) ((wr >= 32 ? L.up_off : (size_t) 0) + (size_t) (blockIdx.y * 32 + (wr & 31)) * wrb);
     else row_off = (uint32_t) (L.down_off + (size_t) (blockIdx.y * 64 + wr) * wrb);
     const I8Off woff = i8_offs<T>(row_off, wp);
+#if defined(STRATA_HIP_GFX906)
+    const bool soa64_w = (T == 13 || T == 14) && moe_soa64::dev_contains((uint64_t) (uintptr_t) blob);
+    const int soa64_row = GU ? ((int) blockIdx.y * 32 + (wr & 31)) : ((int) blockIdx.y * 64 + wr);
+    I8P const soa64_base = blob + (GU ? (wr >= 32 ? L.up_off : (size_t) 0) : L.down_off);
+#endif
     // the activation blocks of this thread (the first 4 BM threads, a whole number of waves): q8_1 block (tid & 3) of row (tid >> 2) of the tile, 9 dwords
     I8P const abase = I8_GPTR(A);
     const bool a_thr = tid < 4 * BM;
@@ -657,7 +662,17 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
         a_vo = (uint32_t) ((size_t) (src >= 0 ? src : 0) * (size_t) ((K / 32) * 36) + (size_t) (tid & 3) * 36);
     }
 
-    auto load_w = [&](int st, uint32_t (&r)[I8NR<T>]) { i8_load<T>(blob, woff, st, r); };
+    auto load_w = [&](int st, uint32_t (&r)[I8NR<T>]) {
+#if defined(STRATA_HIP_GFX906)
+        if constexpr (T == 13 || T == 14) {
+            if (soa64_w) {
+                moe_soa64::i8_load_soa64<T>(soa64_base, soa64_row, K >> 8, st >> 1, 4 * (st & 1) + wp, r);
+                return;
+            }
+        }
+#endif
+        i8_load<T>(blob, woff, st, r);
+    };
     auto store_w = [&](int b, int st, const uint32_t (&r)[I8NR<T>]) {
         uint32_t q[8], w[I8NW<T>];
         int m0, m1;
@@ -1009,6 +1024,11 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
     if constexpr (GU) row_off = (wr >= 64 ? L.up_off : (size_t) 0) + (size_t) (blockIdx.y * 64 + (wr & 63)) * wrb;
     else row_off = L.down_off + (size_t) (blockIdx.y * 128 + wr) * wrb;
     I8P const wrowb = blob + row_off;
+#if defined(STRATA_HIP_GFX906)
+    const bool soa64_w = (T == 13 || T == 14) && moe_soa64::dev_contains((uint64_t) (uintptr_t) blob);
+    const int soa64_row = GU ? ((int) blockIdx.y * 64 + (wr & 63)) : ((int) blockIdx.y * 128 + wr);
+    I8P const soa64_base = blob + (GU ? (wr >= 64 ? L.up_off : (size_t) 0) : L.down_off);
+#endif
     // activations: thread = (entry ea, q8_1 block ba of the stage's two)
     const int ea = tid >> 1, ba = tid & 1;
     I8P const abase = I8_GPTR(A);
@@ -1024,6 +1044,14 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
         if constexpr (i8_block_vals(T) == 256) { bi = sb >> 3; ib = sb & 7; }
         else if constexpr (i8_block_vals(T) == 64) { bi = sb >> 1; ib = sb & 1; }
         else { bi = sb; ib = 0; }
+#if defined(STRATA_HIP_GFX906)
+        if constexpr (T == 13 || T == 14) {
+            if (soa64_w) {
+                moe_soa64::i8_load_soa64<T>(soa64_base, soa64_row, K >> 8, bi, ib, r);
+                return;
+            }
+        }
+#endif
         i8_load_bp<T>(wrowb + (size_t) bi * i8_block_bytes(T), ib, r);
     };
     auto store_w = [&](int b, int st, const uint32_t (&r)[I8NR<T>]) {
@@ -1251,6 +1279,11 @@ i8b64_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __re
     if constexpr (GU) row_off = (wr >= 64 ? L.up_off : (size_t) 0) + (size_t) (blockIdx.y * 64 + (wr & 63)) * wrb;
     else row_off = L.down_off + (size_t) (blockIdx.y * 128 + wr) * wrb;
     I8P const wrowb = blob + row_off;
+#if defined(STRATA_HIP_GFX906)
+    const bool soa64_w = (T == 13 || T == 14) && moe_soa64::dev_contains((uint64_t) (uintptr_t) blob);
+    const int soa64_row = GU ? ((int) blockIdx.y * 64 + (wr & 63)) : ((int) blockIdx.y * 128 + wr);
+    I8P const soa64_base = blob + (GU ? (wr >= 64 ? L.up_off : (size_t) 0) : L.down_off);
+#endif
 
     const bool a_thr = tid < 2 * I8B64_BM;
     const int ea = tid & (I8B64_BM - 1), ba = tid >> 6;
@@ -1267,6 +1300,14 @@ i8b64_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __re
         if constexpr (i8_block_vals(T) == 256) { bi = sb >> 3; ib = sb & 7; }
         else if constexpr (i8_block_vals(T) == 64) { bi = sb >> 1; ib = sb & 1; }
         else { bi = sb; ib = 0; }
+#if defined(STRATA_HIP_GFX906)
+        if constexpr (T == 13 || T == 14) {
+            if (soa64_w) {
+                moe_soa64::i8_load_soa64<T>(soa64_base, soa64_row, K >> 8, bi, ib, r);
+                return;
+            }
+        }
+#endif
         i8_load_bp<T>(wrowb + (size_t) bi * i8_block_bytes(T), ib, r);
     };
     auto store_w = [&](int b, int st, const uint32_t (&r)[I8NR<T>]) {
@@ -1584,6 +1625,11 @@ i8bn_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __res
     if constexpr (GU) row_off = (wr >= 64 ? L.up_off : (size_t) 0) + (size_t) (blockIdx.y * 64 + (wr & 63)) * wrb;
     else row_off = L.down_off + (size_t) (blockIdx.y * 128 + wr) * wrb;
     I8P const wrowb = blob + row_off;
+#if defined(STRATA_HIP_GFX906)
+    const bool soa64_w = (T == 13 || T == 14) && moe_soa64::dev_contains((uint64_t) (uintptr_t) blob);
+    const int soa64_row = GU ? ((int) blockIdx.y * 64 + (wr & 63)) : ((int) blockIdx.y * 128 + wr);
+    I8P const soa64_base = blob + (GU ? (wr >= 64 ? L.up_off : (size_t) 0) : L.down_off);
+#endif
 
     const bool a_thr = tid < 2 * BM;
     const int ea = tid & (BM - 1), ba = tid / BM;
@@ -1600,6 +1646,14 @@ i8bn_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __res
         if constexpr (i8_block_vals(T) == 256) { bi = sb >> 3; ib = sb & 7; }
         else if constexpr (i8_block_vals(T) == 64) { bi = sb >> 1; ib = sb & 1; }
         else { bi = sb; ib = 0; }
+#if defined(STRATA_HIP_GFX906)
+        if constexpr (T == 13 || T == 14) {
+            if (soa64_w) {
+                moe_soa64::i8_load_soa64<T>(soa64_base, soa64_row, K >> 8, bi, ib, r);
+                return;
+            }
+        }
+#endif
         i8_load_bp<T>(wrowb + (size_t) bi * i8_block_bytes(T), ib, r);
     };
     auto store_w = [&](int b, int st, const uint32_t (&r)[I8NR<T>]) {

@@ -6506,9 +6506,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             // The few-rows route (i8_expert_rule.hpp): with it, the size floor of the int8 kernel (256 entries a group) gives way to the crossing; a layer
                             // under it (average rows per expert, over the experts that have rows) runs on the grouped kernels in the same groups, from it up on the int8
                             // kernel.  A pair the grouped kernels do not have, or a group whose scratch would not fit the layer's GU rows, keeps the floor.
+                            const bool soa64_loan = strata::kernels::native_expert_soa64_has_loan();
                             const int i8_fr = i8_same ? strata::kernels::native_expert_i8_few_rows_limit() : 0;
-                            i8_l = i8_same && strata::kernels::native_expert_i8_prompt(i8_L, i8_fr > 0 ? strata::kernels::kI8MinGroupEntries : i8_rows / i8_groups);
-                            if (i8_l && i8_fr > 0 && strata::kernels::i8_fewrows_takes(i8_fr, i8_rows, i8_experts)) {
+                            i8_l = i8_same && strata::kernels::native_expert_i8_prompt(i8_L, (i8_fr > 0 || soa64_loan) ? strata::kernels::kI8MinGroupEntries : i8_rows / i8_groups);
+                            if (i8_l && i8_fr > 0 && !soa64_loan && strata::kernels::i8_fewrows_takes(i8_fr, i8_rows, i8_experts)) {
                                 int64_t max_rows = 0;   // the most rows one group of the walk launches with
                                 for (size_t j = 0; j < order.size(); j += (size_t) MMQ_GROUP) {
                                     const size_t je = std::min(order.size(), j + (size_t) MMQ_GROUP) - 1;
@@ -7549,7 +7550,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 return true;
                             }
                             // few rows: the quantized grouped kernels on the GGUF blob, no dequantize (fewrows.hpp)
-                            if (fr_env) {
+                            if (fr_env && !strata::kernels::native_expert_soa64_has_loan()) {
                                 const int64_t fo0 = m.off[(size_t) e], fne = m.cnt[(size_t) e];
                                 if (fewrows_takes(fr_env, !use_mmq, lay.native, had_gu || had_d, fne)) {
                                     const auto& f = lay.fmt[(size_t) l];

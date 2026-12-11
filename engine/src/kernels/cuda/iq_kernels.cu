@@ -6054,6 +6054,10 @@ constexpr bool nib_layout(const NativeExpertLayout& L) {
 #endif
 }
 
+#if defined(STRATA_HIP_GFX906)
+#include "gfx906_moe_kquant_soa64.cuh"
+#endif
+
 }  // namespace
 
 void iq_set_old_kernels(bool old) { g_old_kernels = old; }
@@ -6119,6 +6123,19 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
 
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream, const float* scale) {
     if (n % 256 != 0 || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_f16: bad arguments\n"); std::exit(1); }
+#if defined(STRATA_HIP_GFX906)
+    if ((t == 13 || t == 14) && scale == nullptr && moe_soa64::host_contains(src)) {
+        const int64_t nb = moe_soa64::g_host_d_nb.load(std::memory_order_relaxed);
+        if (nb > 0 && (n % (nb * 256)) == 0) {
+            const int n_rows = (int) (n / (nb * 256));
+            const int n_blk = n_rows * (int) nb;
+            moe_soa64::gfx906_dequant_soa64_f16_kernel<<<(unsigned) ((n_blk + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+                t, (const uint8_t*) src, n_rows, (int) nb, (__half*) dst);
+            check("iq_dequant_f16 (soa64)");
+            return;
+        }
+    }
+#endif
     dequant_flat_kernel<__half><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, (__half*) dst, scale);
     check("iq_dequant_f16");
 }
@@ -6153,6 +6170,16 @@ void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, in
     // checked like the other entry points: an unknown type used to leave `dst` unwritten, a wrong prompt and no error
     if (n_embd % 256 != 0 || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_gu_f16: type %d / %lld\n", t, (long long) n_embd); std::exit(1); }
     const int64_t per_row = n_embd / 256;
+#if defined(STRATA_HIP_GFX906)
+    if ((t == 13 || t == 14) && tail == nullptr && (n_ff % 64) == 0 &&
+        moe_soa64::host_contains(gate) && moe_soa64::host_contains(up)) {
+        const int n_blk = (int) (n_ff * per_row);
+        moe_soa64::gfx906_dequant_gu_soa64_f16_kernel<<<dim3((unsigned) ((n_blk + 255) / 256), 2), 256, 0, (cudaStream_t) stream>>>(
+            t, (const uint8_t*) gate, (const uint8_t*) up, (int) n_ff, (int) per_row, (__half*) dst);
+        check("iq_dequant_gu_f16 (soa64)");
+        return;
+    }
+#endif
     dequant_gu_kernel<<<dim3((unsigned) (n_ff * per_row), 2), 32, 0, (cudaStream_t) stream>>>(t, gate, up, per_row,
                                                                                            (__half*) dst, tail);
     check("iq_dequant_gu_f16");
@@ -8081,6 +8108,20 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     float* h = (float*) ((uint8_t*) scratch + 2 * fa);
     block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
     const auto* X = (const block_q8_1*) x_q8_1;
+#if defined(STRATA_HIP_GFX906)
+    if (moe_soa64::host_active() && !nib_layout(L) && L.had_block == 0 && L.tail_off == 0 &&
+        !g_grouped_v1 && !g_old_kernels &&
+        moe_soa64::layout_supported(L.gu_type, L.d_type, L.n_embd, L.n_ff)) {
+        if (g_exp_phase != 2) {
+            moe_soa64::launch_gu(L, grp_ptr, grp_start, n_groups, ent_tok, X, hq, cap_groups, s);
+            check("native_expert_grouped/gu soa64");
+        }
+        if (g_exp_phase == 1) return;
+        moe_soa64::launch_down(L, grp_ptr, grp_start, n_groups, ent_dst, hq, out, cap_groups, s);
+        check("native_expert_grouped/down soa64");
+        return;
+    }
+#endif
 #if !STRATA_EXPERT_NIBBLE_BUILT
     if (L.gu_nib) {   // STRATA_EXPERT_NIBBLE's slots: the switch is refused at start in a build without the kernels
         std::fprintf(stderr, "native_expert_grouped: 4-bit gate/up slots are not built into this engine\n");
@@ -8495,6 +8536,15 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
     const auto* su = (const uint8_t*) sh_up;
     const auto* sd = (const uint8_t*) sh_down;
     auto* shq = (block_q8_1*) sh_hq;
+    if (moe_soa64::host_active() && moe_soa64::layout_supported(L.gu_type, L.d_type, L.n_embd, L.n_ff)) {
+        if (moe_soa64::launch_gu(L, grp_ptr, grp_start, n_groups, ent_tok, X, hq, cap_groups, s, sg, su, shq, sh_ntok)) {
+            check("native_expert_grouped_sh9/gu soa64");
+            if (moe_soa64::launch_down(L, grp_ptr, grp_start, n_groups, ent_dst, hq, out, cap_groups, s, sd, shq, sh_out, sh_ntok)) {
+                check("native_expert_grouped_sh9/down soa64");
+                return true;
+            }
+        }
+    }
     static const bool exp_nt8 = [] { const char* v = std::getenv("STRATA_EXP_NT8"); return v == nullptr || v[0] != '0'; }();
     const bool use_nt8 = exp_nt8 && (cap_entries > 40);
     const dim3 gl_gu((unsigned) (L.n_ff / 32), (unsigned) (cap_groups + 1));
@@ -8549,6 +8599,204 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
     (void) cap_groups; (void) cap_entries; (void) x_q8_1; (void) scratch; (void) out;
     (void) sh_gate; (void) sh_up; (void) sh_down; (void) sh_hq; (void) sh_out; (void) sh_ntok; (void) stream;
     return false;
+#endif
+}
+
+bool native_expert_soa64_enabled() {
+#if defined(STRATA_HIP_GFX906)
+    static const bool on = [] {
+        if (const char* b = std::getenv("STRATA_BIT_EXACT"); b && b[0] == '1') return false;
+        if (std::getenv("STRATA_VERIFY_COMPLEMENT") != nullptr) return false;
+        const char* v = std::getenv("STRATA_MOE_KQUANT_SOA64");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
+bool native_expert_soa64_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) {
+#if defined(STRATA_HIP_GFX906)
+    return moe_soa64::layout_supported(gu_type, d_type, n_embd, n_ff);
+#else
+    (void) gu_type; (void) d_type; (void) n_embd; (void) n_ff;
+    return false;
+#endif
+}
+
+bool native_expert_soa64_repack_slots(void* cache_base, size_t cache_bytes,
+                                      uint8_t* const* slot_ptrs, const int* gu_types, const int* d_types,
+                                      const int64_t* n_embds, const int64_t* n_ffs,
+                                      const size_t* up_offs, const size_t* down_offs, const size_t* blob_bytes_arr,
+                                      size_t n_slots, std::string& err) {
+#if defined(STRATA_HIP_GFX906)
+    if (!cache_base || cache_bytes == 0 || !slot_ptrs || n_slots == 0) {
+        err = "native_expert_soa64_repack_slots: invalid arguments";
+        return false;
+    }
+    size_t max_blob = 0;
+    int64_t d_nb = 0;
+    for (size_t i = 0; i < n_slots; ++i) {
+        if (!moe_soa64::layout_supported(gu_types[i], d_types[i], n_embds[i], n_ffs[i])) {
+            err = "native_expert_soa64_repack_slots: unsupported slot layout";
+            return false;
+        }
+        if (blob_bytes_arr[i] > max_blob) max_blob = blob_bytes_arr[i];
+        d_nb = n_ffs[i] / 256;
+    }
+    size_t batch = 16;
+    uint8_t* tmp = nullptr;
+    while (batch >= 1) {
+        if (cudaMalloc((void**) &tmp, batch * max_blob) == cudaSuccess) break;
+        (void) cudaGetLastError();
+        tmp = nullptr;
+        batch >>= 1;
+    }
+    if (!tmp) {
+        err = "native_expert_soa64_repack_slots: temporary scratch allocation failed";
+        return false;
+    }
+    cudaStream_t st = nullptr;
+    const bool own_stream = (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess);
+    if (!own_stream) st = (cudaStream_t) 0;
+    bool ok = true;
+    for (size_t i = 0; i < n_slots && ok; ++i) {
+        uint8_t* dst_tmp = tmp + (i % batch) * max_blob;
+        ok = moe_soa64::repack_one_slot_with_tmp(slot_ptrs[i], dst_tmp, gu_types[i], d_types[i],
+                                                 n_embds[i], n_ffs[i], up_offs[i], down_offs[i],
+                                                 blob_bytes_arr[i], st);
+    }
+    const cudaError_t se = cudaStreamSynchronize(st);
+    if (own_stream) (void) cudaStreamDestroy(st);
+    (void) cudaFree(tmp);
+    if (!ok || se != cudaSuccess) {
+        err = std::string("native_expert_soa64_repack_slots: ") +
+              (se != cudaSuccess ? cudaGetErrorString(se) : "repack failed");
+        return false;
+    }
+    const uint64_t rng[2] = {(uint64_t) (uintptr_t) cache_base, (uint64_t) (uintptr_t) cache_base + (uint64_t) cache_bytes};
+    const cudaError_t ce = cudaMemcpyToSymbol(moe_soa64::g_dev_range, rng, sizeof(rng));
+    if (ce != cudaSuccess) {
+        err = std::string("native_expert_soa64_repack_slots: cudaMemcpyToSymbol failed: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    moe_soa64::g_host_lo.store(rng[0], std::memory_order_relaxed);
+    moe_soa64::g_host_hi.store(rng[1], std::memory_order_relaxed);
+    moe_soa64::g_host_d_nb.store(d_nb, std::memory_order_relaxed);
+    moe_soa64::g_host_has_loan.store(false, std::memory_order_relaxed);
+    return true;
+#else
+    (void) cache_base; (void) cache_bytes; (void) slot_ptrs; (void) gu_types; (void) d_types;
+    (void) n_embds; (void) n_ffs; (void) up_offs; (void) down_offs; (void) blob_bytes_arr;
+    (void) n_slots; (void) err;
+    return false;
+#endif
+}
+
+bool native_expert_soa64_repack_batch(uint8_t* const* slot_ptrs, const int* gu_types, const int* d_types,
+                                      const int64_t* n_embds, const int64_t* n_ffs,
+                                      const size_t* up_offs, const size_t* down_offs, const size_t* blob_bytes_arr,
+                                      size_t n_slots, std::string& err) {
+#if defined(STRATA_HIP_GFX906)
+    if (moe_soa64::g_host_lo.load(std::memory_order_relaxed) == 0ull || !slot_ptrs || n_slots == 0) return true;
+    size_t max_blob = 0;
+    for (size_t i = 0; i < n_slots; ++i) {
+        if (!moe_soa64::layout_supported(gu_types[i], d_types[i], n_embds[i], n_ffs[i])) {
+            err = "native_expert_soa64_repack_batch: unsupported slot layout";
+            return false;
+        }
+        if (blob_bytes_arr[i] > max_blob) max_blob = blob_bytes_arr[i];
+    }
+    size_t batch = 16;
+    uint8_t* tmp = nullptr;
+    while (batch >= 1) {
+        if (cudaMalloc((void**) &tmp, batch * max_blob) == cudaSuccess) break;
+        (void) cudaGetLastError();
+        tmp = nullptr;
+        batch >>= 1;
+    }
+    if (!tmp) {
+        err = "native_expert_soa64_repack_batch: temporary scratch allocation failed";
+        return false;
+    }
+    cudaStream_t st = nullptr;
+    const bool own_stream = (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess);
+    if (!own_stream) st = (cudaStream_t) 0;
+    bool ok = true;
+    for (size_t i = 0; i < n_slots && ok; ++i) {
+        uint8_t* dst_tmp = tmp + (i % batch) * max_blob;
+        ok = moe_soa64::repack_one_slot_with_tmp(slot_ptrs[i], dst_tmp, gu_types[i], d_types[i],
+                                                 n_embds[i], n_ffs[i], up_offs[i], down_offs[i],
+                                                 blob_bytes_arr[i], st);
+    }
+    const cudaError_t se = cudaStreamSynchronize(st);
+    if (own_stream) (void) cudaStreamDestroy(st);
+    (void) cudaFree(tmp);
+    if (!ok || se != cudaSuccess) {
+        err = std::string("native_expert_soa64_repack_batch: ") +
+              (se != cudaSuccess ? cudaGetErrorString(se) : "repack failed");
+        return false;
+    }
+    return true;
+#else
+    (void) slot_ptrs; (void) gu_types; (void) d_types; (void) n_embds; (void) n_ffs;
+    (void) up_offs; (void) down_offs; (void) blob_bytes_arr; (void) n_slots; (void) err;
+    return true;
+#endif
+}
+
+void native_expert_soa64_set_active_end(const void* active_end, bool has_loan) {
+#if defined(STRATA_HIP_GFX906)
+    const uint64_t lo = moe_soa64::g_host_lo.load(std::memory_order_relaxed);
+    if (lo == 0ull) return;
+    const uint64_t hi = (uint64_t) (uintptr_t) active_end;
+    const uint64_t rng[2] = {lo, hi >= lo ? hi : lo};
+    (void) cudaMemcpyToSymbol(moe_soa64::g_dev_range, rng, sizeof(rng));
+    moe_soa64::g_host_hi.store(rng[1], std::memory_order_relaxed);
+    moe_soa64::g_host_has_loan.store(has_loan, std::memory_order_relaxed);
+#else
+    (void) active_end; (void) has_loan;
+#endif
+}
+
+bool native_expert_soa64_has_loan() noexcept {
+#if defined(STRATA_HIP_GFX906)
+    return moe_soa64::g_host_has_loan.load(std::memory_order_relaxed);
+#else
+    return false;
+#endif
+}
+
+bool native_expert_soa64_repack_slot(uint8_t* slot_ptr, int gu_type, int d_type, int64_t n_embd, int64_t n_ff,
+                                     size_t up_off, size_t down_off, size_t blob_bytes, void* stream) {
+#if defined(STRATA_HIP_GFX906)
+    if (!moe_soa64::host_active() || !slot_ptr ||
+        !moe_soa64::layout_supported(gu_type, d_type, n_embd, n_ff))
+        return true;
+    uint8_t* tmp = nullptr;
+    if (cudaMalloc((void**) &tmp, blob_bytes) != cudaSuccess) return false;
+    cudaStream_t s = (cudaStream_t) stream;
+    const bool ok = moe_soa64::repack_one_slot_with_tmp(slot_ptr, tmp, gu_type, d_type, n_embd, n_ff,
+                                                        up_off, down_off, blob_bytes, s);
+    const cudaError_t se = cudaStreamSynchronize(s);
+    (void) cudaFree(tmp);
+    return ok && se == cudaSuccess;
+#else
+    (void) slot_ptr; (void) gu_type; (void) d_type; (void) n_embd; (void) n_ff;
+    (void) up_off; (void) down_off; (void) blob_bytes; (void) stream;
+    return true;
+#endif
+}
+
+void native_expert_soa64_unregister() {
+#if defined(STRATA_HIP_GFX906)
+    moe_soa64::g_host_lo.store(0ull, std::memory_order_relaxed);
+    moe_soa64::g_host_hi.store(0ull, std::memory_order_relaxed);
+    moe_soa64::g_host_d_nb.store(0ll, std::memory_order_relaxed);
+    moe_soa64::g_host_has_loan.store(false, std::memory_order_relaxed);
+    const uint64_t z[2] = {0ull, 0ull};
+    (void) cudaMemcpyToSymbol(moe_soa64::g_dev_range, z, sizeof(z));
 #endif
 }
 

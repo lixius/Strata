@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace strata::kernels {
 
@@ -203,5 +204,24 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
                                int64_t cap_groups, int64_t cap_entries, const void* x_q8_1, void* scratch, float* out,
                                const void* sh_gate, const void* sh_up, const void* sh_down, void* sh_hq, float* sh_out,
                                int sh_ntok, void* stream);
+
+/// STRATA_MOE_KQUANT_SOA64 (gfx906 Wave64): in-place zero-loss 64-row SoA repacking for resident Q5_K/Q6_K VRAM expert
+/// slots (+0 B VRAM). Default ON on gfx906; set STRATA_MOE_KQUANT_SOA64=0 to opt out.
+bool native_expert_soa64_enabled();
+bool native_expert_soa64_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff);
+bool native_expert_soa64_repack_slots(void* cache_base, size_t cache_bytes,
+                                      uint8_t* const* slot_ptrs, const int* gu_types, const int* d_types,
+                                      const int64_t* n_embds, const int64_t* n_ffs,
+                                      const size_t* up_offs, const size_t* down_offs, const size_t* blob_bytes_arr,
+                                      size_t n_slots, std::string& err);
+bool native_expert_soa64_repack_slot(uint8_t* slot_ptr, int gu_type, int d_type, int64_t n_embd, int64_t n_ff,
+                                     size_t up_off, size_t down_off, size_t blob_bytes, void* stream);
+bool native_expert_soa64_repack_batch(uint8_t* const* slot_ptrs, const int* gu_types, const int* d_types,
+                                      const int64_t* n_embds, const int64_t* n_ffs,
+                                      const size_t* up_offs, const size_t* down_offs, const size_t* blob_bytes_arr,
+                                      size_t n_slots, std::string& err);
+void native_expert_soa64_set_active_end(const void* active_end, bool has_loan);
+bool native_expert_soa64_has_loan() noexcept;
+void native_expert_soa64_unregister();
 
 }  // namespace strata::kernels
