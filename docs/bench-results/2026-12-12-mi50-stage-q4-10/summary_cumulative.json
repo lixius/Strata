@@ -1,0 +1,97 @@
+{
+  "short24": {
+    "q4_9": {
+      "n": 24,
+      "tok": 6144,
+      "ms": 36997,
+      "acc": 3581,
+      "att": 6486,
+      "rnd": 2563,
+      "tps": 166.06751898802605,
+      "ms_rnd": 14.435037065938353,
+      "acc_pct": 55.21122417514647,
+      "t_rnd": 2.3971907920405773,
+      "kv": "strata serve: KV streaming: 99.77% of 326300 block reads hit VRAM, 3.1 MiB read from RAM"
+    },
+    "q4_10": {
+      "n": 24,
+      "tok": 6144,
+      "ms": 32499,
+      "acc": 3618,
+      "att": 6581,
+      "rnd": 2526,
+      "tps": 189.05197082987166,
+      "ms_rnd": 12.865795724465558,
+      "acc_pct": 54.97644734842729,
+      "t_rnd": 2.4323040380047507,
+      "kv": "strata serve: KV streaming: 100.00% of 358100 block reads hit VRAM, 0.0 MiB read from RAM"
+    }
+  },
+  "long8": {
+    "q4_9": {
+      "n": 8,
+      "tok": 2048,
+      "ms": 10962,
+      "acc": 1399,
+      "att": 2058,
+      "rnd": 649,
+      "tps": 186.82722130997993,
+      "ms_rnd": 16.89060092449923,
+      "acc_pct": 67.97862001943635,
+      "t_rnd": 3.1556240369799693,
+      "kv": "strata serve: KV streaming: 97.65% of 1648340 block reads hit VRAM, 155.9 MiB read from RAM"
+    },
+    "q4_10": {
+      "n": 8,
+      "tok": 2048,
+      "ms": 10445,
+      "acc": 1313,
+      "att": 2091,
+      "rnd": 735,
+      "tps": 196.07467687888942,
+      "ms_rnd": 14.210884353741497,
+      "acc_pct": 62.792922046867524,
+      "t_rnd": 2.786394557823129,
+      "kv": "strata serve: KV streaming: 100.00% of 1677510 block reads hit VRAM, 0.0 MiB read from RAM"
+    }
+  },
+  "p2_q4_9_radix": {
+    "n": 1,
+    "tok": 35,
+    "ms": 339,
+    "acc": 9,
+    "att": 33,
+    "rnd": 26,
+    "tps": 103.24483775811208,
+    "ms_rnd": 13.038461538461538,
+    "acc_pct": 27.272727272727273,
+    "t_rnd": 1.3461538461538463,
+    "kv": "strata serve: KV streaming: 99.57% of 44300 block reads hit VRAM, 0.8 MiB read from RAM"
+  },
+  "p2_q4_10_radix": {
+    "n": 2,
+    "tok": 121,
+    "ms": 622,
+    "acc": 75,
+    "att": 123,
+    "rnd": 46,
+    "tps": 194.53376205787782,
+    "ms_rnd": 13.521739130434783,
+    "acc_pct": 60.97560975609756,
+    "t_rnd": 2.630434782608696,
+    "kv": "strata serve: KV streaming: 100.00% of 80730 block reads hit VRAM, 0.0 MiB read from RAM"
+  },
+  "p2_q4_10_oceanz": {
+    "n": 1,
+    "tok": 83,
+    "ms": 466,
+    "acc": 47,
+    "att": 75,
+    "rnd": 36,
+    "tps": 178.11158798283262,
+    "ms_rnd": 12.944444444444445,
+    "acc_pct": 62.666666666666664,
+    "t_rnd": 2.3055555555555554,
+    "kv": "strata serve: KV streaming: 100.00% of 75160 block reads hit VRAM, 0.0 MiB read from RAM"
+  }
+}
