@@ -34,7 +34,8 @@
 #    DRAFTING=auto|dflash2|mtp|dual|off (auto 在单路与 P=2/4 档优先启用 DFlash2 q4_0-selq4, 缺失时单路回退 MTP / 多路回退 off;
 #                                        dual/learn 启动引擎原生 --draft auto 双驻 DFlash2+MTP 并在推理中按请求类型 Bandit 自动切换, 仅支持单路 P=1)
 #    DRAFT_RULE=learn|df2|mtp (DRAFTING=dual 下的默认路由规则, 默认 learn; 单请求也可传 draft=mtp|dflash2)  DRAFT_MTP_SPEC=4  DRAFT_LOG=0|1
-#    DF2_PACK_CTR=/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack
+#    DF2_MODEL=auto|oceanz|radixark|dari|incoai (auto 优先 OceanZ WiSE-FT 524K DFlash2，缺失时回退 RadixArk 原版)
+#    DF2_PACK_CTR=/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-oceanz.q4_0-selq4.pack (显式指定时优先覆盖 DF2_MODEL)
 #    DF2_VOCAB_CTR=/work/Strata-data/dflash2/qwen4_vocab_144k.bin (仅 DF2_HEAD=pruned 时生效)
 #    DRAFT_CONF=0.30  DF2_MIN_T=2  DF2_LOOKUP_SKIP=8  DF2_SHADOW_SKIP=8  DF2_ATTN_MODE=causal|noncausal  DF2_PROB=1  DF2_HEAD=native|pruned (默认 native 全量 248K SoA 零漏词最优)
 #    DF2_BYPASS=1 (推理中无损 EWMA 自动旁路: DFlash2 <-> 纯 T=1 切换, 高熵散文跳过草稿以 T=1 满速解码并定期探针恢复)  DF2_LOG_MIB=512 (DFlash2 环日志内存预算)
@@ -309,9 +310,27 @@ case "$EXPERT_RAM_MODE" in
 esac
 NR_HUGEPAGES="${NR_HUGEPAGES:-auto}"
 
-# Speculative drafting: auto prefers RadixArk DFlash2 (q4_0-selq4) when present, falling back to embedded blk.40 MTP (695 MiB)
+# Speculative drafting: auto prefers OceanZ WiSE-FT DFlash2 (q4_0-selq4) when present, falling back to RadixArk DFlash2, then embedded blk.40 MTP (695 MiB)
 DRAFTING="${DRAFTING:-auto}"
-DF2_PACK_CTR="${DF2_PACK_CTR:-/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack}"
+DF2_MODEL="${DF2_MODEL:-auto}"
+if [[ -z "${DF2_PACK_CTR:-}" ]]; then
+  case "$DF2_MODEL" in
+    auto)
+      if [[ "$ACTION" == "start" ]] && docker exec "$CTR_NAME" test -f /work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-oceanz.q4_0-selq4.pack 2>/dev/null; then
+        DF2_PACK_CTR="/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-oceanz.q4_0-selq4.pack"
+      else
+        DF2_PACK_CTR="/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack"
+      fi
+      ;;
+    oceanz)    DF2_PACK_CTR="/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-oceanz.q4_0-selq4.pack" ;;
+    radixark)  DF2_PACK_CTR="/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack" ;;
+    dari|dari_agent) DF2_PACK_CTR="/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-dari_agent.q4_0-selq4.pack" ;;
+    incoai)    DF2_PACK_CTR="/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-incoai.q4_0-selq4.pack" ;;
+    *)
+      echo "Unknown DF2_MODEL: '$DF2_MODEL' (valid: auto, oceanz, radixark, dari, incoai)" >&2
+      exit 1 ;;
+  esac
+fi
 DF2_VOCAB_CTR="${DF2_VOCAB_CTR:-/work/Strata-data/dflash2/qwen4_vocab_144k.bin}"
 DRAFT_CONF="${DRAFT_CONF:-0.30}"
 DF2_MIN_T="${DF2_MIN_T:-2}"
