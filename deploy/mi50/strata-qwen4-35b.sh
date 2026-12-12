@@ -790,6 +790,7 @@ env = {
     "STRATA_CKPT_POOL": "$CKPT_POOL",
     "STRATA_CKPT_POOL_READY": "$CKPT_POOL_READY",
     "STRATA_PARK_HOST_MEMCPY": "$PARK_HOST_MEMCPY",
+    "STRATA_KV_RESTORE_PREWARM": "${KV_RESTORE_PREWARM:-1}",
 }
 if "$EXPERT_RAM_MODE" in ("resident", "mmap"):
     # All 10,240 Qwen4-35B-A3B experts live in VRAM; disable file-tier IO prefetch threads so aux-cpus stay quiet

@@ -128,7 +128,7 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     //    a referenced one loses its bit as the hand passes it and is taken on the next pass.
     const int need = s_nmiss, n = (int) m.n_slots;
     const int rec = need < n ? need : n;
-    int hand = m.ctl[1], got = 0;
+    int hand = m.ctl[1] < 0 ? 0 : m.ctl[1], got = 0;
     const int step = n < RT ? n : RT;
     for (int scanned = 0; got < rec && scanned < 3 * n; scanned += step) {
         const bool in = threadIdx.x < step;
@@ -270,6 +270,7 @@ __global__ void __launch_bounds__(128) copy_groups_kernel(KvCopyGroups cg) {
 // One block per missed block (grid-stride): copy its runs from the host copy into its slot, 16 B per thread.
 __global__ void copy_kernel(KvStreamMap m, Runs r) {
     const int need = m.ctl[2];
+    if (need <= 0) return;
     for (int k = blockIdx.x; k < need; k += gridDim.x) {
         const long long b = m.miss_block[k], sl = m.miss_slot[k];
         if (r.n == 2 && r.len[0] == r.len[1]) {
@@ -304,6 +305,32 @@ __global__ void reset_kernel(KvStreamMap m) {
     if (i0 < kKvCtlInts) m.ctl[i0] = 0;
 }
 
+__global__ void reset_identity_kernel(KvStreamMap m) {
+    const long long i0 = (long long) blockIdx.x * blockDim.x + threadIdx.x, st = (long long) gridDim.x * blockDim.x;
+    const long long pre = m.n_slots < m.n_blocks ? m.n_slots : m.n_blocks;
+    for (long long i = i0; i < m.n_blocks; i += st) m.page_table[i] = (i < pre) ? (int32_t) i : -1;
+    for (long long i = i0; i < m.n_slots; i += st) {
+        m.slot_block[i] = (i < pre) ? (int32_t) i : -1;
+        m.slot_stamp[i] = -1;
+        m.slot_ref[i] = 0;
+    }
+    if (i0 < kKvCtlInts) m.ctl[i0] = (i0 == 1) ? -1 : 0;
+}
+
+#if defined(STRATA_HIP_GFX906)
+#include "gfx906_kv_stream.cuh"
+
+__global__ void __launch_bounds__(1024, 1) gfx906_kv_resolve_groups_kernel(
+    KvResolveMapGroups mg, const int32_t* __restrict__ ids, const int32_t* __restrict__ steps, int cap) {
+    const unsigned g = blockIdx.x;
+    if ((int) g >= mg.ng) return;
+    const KvStreamMap m = mg.map[g];
+    const int first = mg.first[g];
+    const int n_q = mg.ntok[g];
+    gfx906_kv_stream::resolve_body_p4_w64(m, ids + (long long) first * cap, steps + (long long) first * kStepCount, n_q, cap);
+}
+#endif
+
 __global__ void ring_kernel(int32_t* table, long long n_blocks, long long n_slots) {
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < n_blocks;
          i += (long long) gridDim.x * blockDim.x)
@@ -329,6 +356,19 @@ void kv_stream_reset(const KvStreamMap& m, void* stream) {
     check("reset");
 }
 
+void kv_stream_reset_identity(const KvStreamMap& m, void* stream) {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_KV_IDENTITY_PREMAP");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    if (!on) {
+        kv_stream_reset(m, stream);
+        return;
+    }
+    reset_identity_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(m);
+    check("reset identity");
+}
+
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
                        void* stream) {
@@ -344,6 +384,16 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
         std::fprintf(stderr, "kv_stream: %lld slots must be >= 1\n", (long long) m.n_slots);
         std::exit(1);
     }
+#if defined(STRATA_HIP_GFX906)
+    const bool fast = gfx906_kv_stream::resolve_fast_enabled() && s.page_size == 4 && n_q <= 16;
+    if (fast) {
+        gfx906_kv_resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap);
+        check("resolve");
+        copy_kernel<<<60, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
+        check("copy");
+        return;
+    }
+#endif
     resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
     check("resolve");
 #if defined(STRATA_HIP_GFX906)
@@ -401,9 +451,26 @@ void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
         }
     }
     const cudaStream_t cs = (cudaStream_t) stream;
+#if defined(STRATA_HIP_GFX906)
+    bool fast_g = gfx906_kv_stream::resolve_fast_enabled() && s.page_size == 4;
+    for (int i = 0; i < g.ng && fast_g; ++i)
+        if (g.ntok[i] > 16) fast_g = false;
+    if (fast_g) {
+        gfx906_kv_resolve_groups_kernel<<<(unsigned) g.ng, RT, 0, cs>>>(mg, ids, steps, (int) cap);
+        check("resolve groups");
+    } else {
+        resolve_groups_kernel<<<(unsigned) g.ng, RT, 0, cs>>>(mg, ids, steps, (int) cap, (int) s.page_size);
+        check("resolve groups");
+    }
+#else
     resolve_groups_kernel<<<(unsigned) g.ng, RT, 0, cs>>>(mg, ids, steps, (int) cap, (int) s.page_size);
     check("resolve groups");
+#endif
+#if defined(STRATA_HIP_GFX906)
+    const unsigned copy_x = g.ng <= 1 ? 60u : (g.ng == 2 ? 32u : 24u);
+#else
     const unsigned copy_x = g.ng <= 1 ? 96u : (g.ng == 2 ? 48u : 32u);
+#endif
     copy_groups_kernel<<<dim3(copy_x, (unsigned) g.ng), 128, 0, cs>>>(cg);
     check("copy groups");
 }

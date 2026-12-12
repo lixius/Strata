@@ -568,8 +568,28 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, c
 namespace {
 // After the authoritative pools were rewritten: the VRAM slots of a streamed state still hold the outgoing
 // conversation, so resolve must refill them before any attention reads (shared by restore and direct copy).
+// Opt-in STRATA_KV_RESTORE_PREWARM=1 (with STRATA_KV_IDENTITY_PREMAP!=0): when the entire restored prefix
+// fits inside the resident VRAM window (end <= n_slots), bulk-DMA [0, end) from pinned st.host into VRAM
+// slots and re-arm the identity map so decode runs at 100% VRAM hit rate (0 cold PCIe faults, O(1) resolve).
 bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
-    if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, nullptr);
+    if (st.kv_mode == 1) {
+        static const bool prewarm = [] {
+            const char* e = std::getenv("STRATA_KV_RESTORE_PREWARM");
+            const char* p = std::getenv("STRATA_KV_IDENTITY_PREMAP");
+            return (e != nullptr && e[0] != '\0' && e[0] != '0') &&
+                   (p == nullptr || p[0] == '\0' || p[0] != '0');
+        }();
+        auto shapes = strata::kernels::qsa_real_shapes();
+        shapes.n_head_kv = g.n_head_kv; shapes.head_dim = g.head_dim;
+        const int64_t end = upto > 0 ? (upto + shapes.page_size - 1) / shapes.page_size : 0;
+        if (prewarm && st.kv_elastic < 0 && end <= st.n_slots) {
+            if (end > 0)
+                strata::kernels::kv_stage_from_host(qsa_attn_pools(st), st.host, qsa_kv_format(st), end, shapes, nullptr);
+            strata::kernels::kv_stream_reset_identity(st.map, nullptr);
+        } else {
+            strata::kernels::kv_stream_reset(st.map, nullptr);
+        }
+    }
     if (st.kv_mode == 2 && upto > 0) {
         auto shapes = strata::kernels::qsa_real_shapes();
         shapes.n_head_kv = g.n_head_kv; shapes.head_dim = g.head_dim;

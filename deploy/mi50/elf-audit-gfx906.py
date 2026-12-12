@@ -46,6 +46,7 @@ AUDIT_RULES: list[tuple[str, str, str, int]] = [
     ("native_mmvq.cu.o", "Q4-10 Q8_0 SoA64 NW=2", r"gfx906_q80_soa64_nw2_kernel", 0),
     ("native_mmvq.cu.o", "Q4-10 Q8_0 SoA64 Hier-SK", r"gfx906_q80_soa64_hier_splitk_kernel", 0),
     ("verify_kernels.cu.o", "Q4-10 GDN AB W64 1-Read", r"gfx906_gdn_ab_w64_kernel", 0),
+    ("kv_stream.cu.o", "Q4-10 KV Stream Resolve W64", r"gfx906_kv_resolve(_groups)?_kernel", 0),
 ]
 
 

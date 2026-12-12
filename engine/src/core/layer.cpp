@@ -993,7 +993,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         for (int64_t i = 0; i < pages; ++i) tab[(size_t) i] = (int32_t) i;
         cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
     } else if (p.mode == 1) {
-        strata::kernels::kv_stream_reset(st.map, nullptr);
+        if (st.kv_elastic < 0) strata::kernels::kv_stream_reset_identity(st.map, nullptr);
+        else strata::kernels::kv_stream_reset(st.map, nullptr);
     } else {
         strata::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
     }
@@ -1027,10 +1028,13 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
         cudaMemsetAsync(st.k_pool, 0, rows * s.head_dim * 2, cs);
         cudaMemsetAsync(st.v_pool, 0, rows * s.head_dim * 2, cs);
     }
-    // A streamed state starts over with nothing resident. Its host copy is not cleared (GBs over PCIe per new
-    // conversation): no reader names a cell before this sequence has written it, and a block copied in whole
-    // carries the unwritten cells past the end, which nothing reads.
-    if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, stream);
+    // A freshly zeroed streamed state pre-maps blocks [0, n_slots) 1:1 to its zeroed VRAM slots
+    // (STRATA_KV_IDENTITY_PREMAP=1, opt-out =0) so contexts <= --kv-resident suffer 0 cold PCIe faults.
+    // Snapshot restores (`refresh_residency`) keep `kv_stream_reset` (all -1) since they only write st.host.
+    if (st.kv_mode == 1) {
+        if (st.kv_elastic < 0) strata::kernels::kv_stream_reset_identity(st.map, stream);
+        else strata::kernels::kv_stream_reset(st.map, stream);
+    }
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);

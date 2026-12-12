@@ -83,6 +83,11 @@ inline uint64_t kv_stream_map_bytes(int64_t n_slots) { return (uint64_t) n_slots
 /// Every block evicted: page table all -1, slots free, counters zero.
 void kv_stream_reset(const KvStreamMap& m, void* stream);
 
+/// Identity pre-map for a freshly zeroed streamed state: blocks [0, min(n_slots, n_blocks)) mapped 1:1
+/// to VRAM slots [0, pre) with slot_stamp = -1, slot_ref = 0 (opt-out via STRATA_KV_IDENTITY_PREMAP=0).
+/// Do NOT call after a host-only snapshot restore (`refresh_residency` must keep `kv_stream_reset`).
+void kv_stream_reset_identity(const KvStreamMap& m, void* stream);
+
 /// Make every block named by the selections of `n_q` queries resident (ids [n_q][cap], width from
 /// steps[q * kStepCount + kStepWidth]). Capturable. `n_slots` must hold the distinct blocks of one call
 /// (n_q x (cap / page_size + 2)); a call that cannot sets ctl[3] (see `kv_stream_counters`).
