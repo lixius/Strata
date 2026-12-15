@@ -8,9 +8,10 @@
 #  0-spill Wave64 DPP QSA Scorer、原位 Split-Nibble Q8_0 词表头 + DFlash2 Q4_0 SoA64 + FP16 Ring 64-key Attn）
 #
 #  用法:
-#    ./strata-qwen4-35b.sh --preset q5-prod -d                   # 线上生产固定档 (默认 MODEL=huihui: Huihui-Qwen4-35B-A3B-abliterated UD-Q5_K_XL + q5-p2-512k + 0.0.0.0:8082 + 36G/8G/1024 会话缓存)
+#    ./strata-qwen4-35b.sh --preset q5-prod -d                   # 线上生产固定档 (默认 MODEL=sc117: SC117/Qwen4-35B-A3B-abliterated UD-Q5_K_XL + q5-p2-512k + 0.0.0.0:8082 + 36G/8G/1024 会话缓存)
+#    ./strata-qwen4-35b.sh --preset q5-prod --model huihui -d    # 线上切回 Huihui abliterated UD-Q5_K_XL (沿用独立 SSD 会话缓存)
 #    ./strata-qwen4-35b.sh --preset q5-prod --model official -d  # 线上切回原版 unsloth/Qwen4-35B-A3B-GGUF UD-Q5_K_XL (自动沿用原模型独立 SSD 会话缓存)
-#    ./strata-qwen4-35b.sh --preset q5-512k --model huihui -d    # 任意 q5-* 档均可通过 --model huihui|abliterated|official 切换模型
+#    ./strata-qwen4-35b.sh --preset q5-512k --model sc117 -d     # 任意 q5-* 档均默认 sc117，支持 --model sc117|abliterated|huihui|official 或 MODEL=...
 #    ./strata-qwen4-35b.sh                          # 前台启动默认档 (q5-mtp: UD-Q5_K_XL + DFlash2/MTP, 64K FP16 KV)
 #    ./strata-qwen4-35b.sh -d                       # 后台启动并等待 /health 就绪
 #    ./strata-qwen4-35b.sh --preset q5-256k -d      # UD-Q5_K_XL + DFlash2 256K 零损 FP16 KV 流式档 (32K 驻显存 + 5 GiB 锁页内存)
@@ -28,8 +29,8 @@
 #
 #  常用环境变量覆盖:
 #    PRESET=q5-prod|q5-mtp|q5-256k|q5-512k|q5-1m|q4-mtp|q5-solo|q4-solo|q5-p2|q5-p2-512k|q4-p4|q5-p4|q4-p8
-#    MODEL=huihui|official (也可传 --model huihui|abliterated|official; q5-prod 默认 huihui, 其余预设默认 official;
-#                           huihui 复用现有逐字节一致的 Q8_0 Engram/分片2/MTP/DFlash2/Vision, 仅切换分片1与独立 pack/SSD缓存目录)
+#    MODEL=sc117|huihui|official (也可传 --model sc117|abliterated|huihui|official; 所有 q5-* 预设默认 sc117, q4-* 默认 official;
+#                                 sc117/huihui 均复用现有逐字节一致的 Q8_0 Engram/分片2/MTP/DFlash2/Vision, 仅切换分片1与独立 pack/SSD缓存目录)
 #    CTX=65536|262144|524288|1048576  KV_TYPE=fp16|int8|k8t4  KV_RESIDENT=0|32768 (0=全显存, >0=流式KV驻显存窗)
 #    DRAFTING=auto|dflash2|mtp|dual|off (auto 在单路与 P=2/4 档优先启用 DFlash2 q4_0-selq4, 缺失时单路回退 MTP / 多路回退 off;
 #                                        dual/learn 启动引擎原生 --draft auto 双驻 DFlash2+MTP 并在推理中按请求类型 Bandit 自动切换, 仅支持单路 P=1)
@@ -227,7 +228,7 @@ case "$PRESET" in
     DF2_DEFAULT_SPEC=8
     ;;
   q5-prod|prod)
-    [[ "$MODEL_SET" == "0" ]] && MODEL="huihui"
+    [[ "$MODEL_SET" == "0" ]] && MODEL="sc117"
     [[ "$QUANT_SET" == "0" ]] && QUANT="q5_k_xl"
     [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=2
     [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="fp16"
@@ -280,19 +281,30 @@ case "$PRESET" in
     exit 1 ;;
 esac
 
-# Normalize optional model variant (official = unsloth/Qwen4-35B-A3B-GGUF; huihui = huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF)
-MODEL="${MODEL:-official}"
+# Normalize optional model variant:
+#   sc117    = SC117/Qwen4-35B-A3B-abliterated-UD-GGUF (UD-Q5_K_XL, default for q5-*)
+#   huihui   = huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF (UD-Q5_K_XL)
+#   official = unsloth/Qwen4-35B-A3B-GGUF (UD-Q5_K_XL / UD-Q4_K_XL, default for q4-*)
+if [[ -z "$MODEL" ]]; then
+  if [[ "$QUANT" == "q5_k_xl" ]]; then
+    MODEL="sc117"
+  else
+    MODEL="official"
+  fi
+fi
 case "$MODEL" in
+  sc117|abliterated|sc117-abliterated|sc117-qwen4)
+    MODEL="sc117" ;;
+  huihui|huihui-abliterated|huihui-qwen4)
+    MODEL="huihui" ;;
   official|base|orig|original|unsloth|qwen4)
     MODEL="official" ;;
-  huihui|abliterated|huihui-abliterated|huihui-qwen4)
-    MODEL="huihui" ;;
   *)
-    echo "Unknown MODEL: '$MODEL' (valid: huihui|abliterated, official|base)" >&2
+    echo "Unknown MODEL: '$MODEL' (valid: sc117|abliterated, huihui, official|base)" >&2
     exit 1 ;;
 esac
-if [[ "$MODEL" == "huihui" && "$QUANT" != "q5_k_xl" ]]; then
-  echo "Error: MODEL=huihui only has UD-Q5_K_XL installed (preset=$PRESET uses QUANT=$QUANT; use a q5-* preset or pass --model official)." >&2
+if [[ ("$MODEL" == "sc117" || "$MODEL" == "huihui") && "$QUANT" != "q5_k_xl" ]]; then
+  echo "Error: MODEL=$MODEL only has UD-Q5_K_XL installed (preset=$PRESET uses QUANT=$QUANT; use a q5-* preset or pass --model official)." >&2
   exit 1
 fi
 
@@ -497,7 +509,13 @@ G2_SET=0; [[ -n "${G2_CTR:-}" ]] && G2_SET=1
 ACTIVE_PLE="default"
 
 if [[ "$QUANT" == "q5_k_xl" ]]; then
-  if [[ "$MODEL" == "huihui" ]]; then
+  if [[ "$MODEL" == "sc117" ]]; then
+    PACK_CTR="${PACK_CTR:-/work/Strata-data/packs/sc117_qwen4_q5kxl}"
+    G1_CTR="${G1_CTR:-/models/SC117-Qwen4-35B-A3B-abliterated-GGUF/UD-Q5_K_XL/Qwen4-35B-A3B-abliterated-UD-Q5_K_XL-00001-of-00002.gguf}"
+    G2_CTR="${G2_CTR:-/models/SC117-Qwen4-35B-A3B-abliterated-GGUF/UD-Q5_K_XL/Qwen4-35B-A3B-abliterated-UD-Q5_K_XL-00002-of-00002.gguf}"
+    # blk.40 (30/30 MTP tensors synced to e45bb952) and shard 2 / Q8_0 Engram are bit-identical to official UD-Q5_K_XL
+    MTP_CTR="${MTP_CTR:-/work/Strata-data/mtp/qwen4_q5kxl_rt}"
+  elif [[ "$MODEL" == "huihui" ]]; then
     PACK_CTR="${PACK_CTR:-/work/Strata-data/packs/huihui_qwen4_q5kxl}"
     G1_CTR="${G1_CTR:-/models/Huihui-Qwen4-35B-A3B-abliterated-GGUF/UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf}"
     G2_CTR="${G2_CTR:-/models/Huihui-Qwen4-35B-A3B-abliterated-GGUF/UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf}"
