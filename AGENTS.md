@@ -100,7 +100,7 @@ follow it whether a person or an agent writes the text. The short version:
 
 ## MI50 (`gfx906`) Local Fork Rules (`mi50` branch)
 
-This personal fork maintains deep AMD Instinct MI50 (`gfx906`, 32 GiB HBM2) optimizations for `Qwen4-35B-A3B` (`q4_lite`, `UD-Q5_K_XL` + DFlash2) on branch `mi50`. See **[docs/MI50_QWEN4_35B.md](docs/MI50_QWEN4_35B.md)** for full history, ELF audits, and pitfalls.
+This personal fork maintains deep AMD Instinct MI50 (`gfx906`, 32 GiB HBM2) optimizations for `Qwen4-35B-A3B` (`q4_lite`, `UD-Q5_K_XL` default `MODEL=sc117` + OceanZ DFlash2) on branch `mi50`. See **[docs/MI50_QWEN4_35B.md](docs/MI50_QWEN4_35B.md)** for full history, ELF audits, and pitfalls.
 
 - **Environment & tooling**: Remote MI50 host is `ubuntu@192.168.98.111` (passwordless SSH alias `mi50`), container `strata714`, repo `/home/ubuntu/mi50-rocm/Strata-mi50-q4`, build dir `build-q4lite-mi50`. Use **`./deploy/mi50/dev-mi50.sh`** (`status`, `sync`, `snapshot`, `build`, `audit`, `parity`, `bench`, `deploy`, `rollback`) instead of ad-hoc commands. Never store plaintext credentials in repo files.
 - **Git, modularity & branch hygiene**:
@@ -121,8 +121,8 @@ This personal fork maintains deep AMD Instinct MI50 (`gfx906`, 32 GiB HBM2) opti
   - At the end of every optimization round, update **[docs/MI50_QWEN4_35B.md](docs/MI50_QWEN4_35B.md)** with the stage summary, ELF audit, paired benchmark results, and any new pitfalls/dead-ends.
   - Archive the benchmark scripts and raw JSON results under `docs/bench-results/<YYYY-MM-DD>-mi50-<stage>/` (do not commit raw multi-MB `.log` files).
   - After deploying a verified round, run `./deploy/mi50/dev-mi50.sh snapshot` to update `strata.last_good` and tag the milestone locally (e.g. `mi50-stage-q4-9`).
-- **Production `:8082` & SSD conversation cache protection (critical)**:
-  - Production runs `--preset q5-prod` (`q5-p2-512k`, `0.0.0.0:8082`, `CONV_CACHE_MIB=36864`, `CONV_CACHE_MIN_FREE_MIB=8192`, `CONV_CACHE_MIN_TOKENS=1024`) with a persistent **~22.8 GiB SSD conversation cache** (`123+` conversations).
+- **Production `:8082` & shared SSD conversation cache protection (critical)**:
+  - Production runs `--preset q5-prod` (default `MODEL=sc117`: `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF UD-Q5_K_XL`, switchable via `--model sc117|huihui|official`; `q5-p2-512k`, `0.0.0.0:8082`, `CONV_CACHE_MIB=36864`, `CONV_CACHE_MIN_FREE_MIB=8192`, `CONV_CACHE_MIN_TOKENS=1024`) backed by the persistent cross-model 200 GiB LRU SSD pool (`/work/Strata-data/conversation-spill-pool`, isolated per-model buckets `qwen4-<model>-<quant>`).
   - **Never touch or write to the SSD spill cache during benchmarks**: isolated `:8089` runs must always set `CONV_SPILL_MIB=0 CONV_SPILL_PERSIST=0`.
-  - Always restore production `:8082` (`./deploy/mi50/dev-mi50.sh deploy` or `--preset q5-prod -d`) after any test and confirm `/health` OK + `conversations adopted` in the engine log.
+  - Always restore production `:8082` (`./deploy/mi50/dev-mi50.sh deploy` or `--preset q5-prod -d`) after any test and confirm `/health` OK + SSD bucket / `conversations adopted` & shared-pool status in the engine log.
 
