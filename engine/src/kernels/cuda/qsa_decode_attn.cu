@@ -1075,6 +1075,8 @@ int gfx906_dot2_attn_mode() {
     }();
     return mode;
 }
+
+#include "gfx906_qsa_attn_f16.cuh"
 #endif  // STRATA_HIP_GFX906
 
 // attn_chunk_kernel's batched form (qsa_decode_attn_slots).
@@ -1753,7 +1755,11 @@ int attn_merge_v2() {
         const char* v = std::getenv("STRATA_ATTN_MERGE_V2");
         return v != nullptr && *v != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
+#if defined(STRATA_HIP_GFX906)
+    return env >= 0 ? env : 1;
+#else
     return env >= 0 ? env : (daily_attn() ? 1 : 0);
+#endif
 }
 
 // the merge of `n_q` queries' partials: v2 = 0 attn_merge_kernel, 1 attn_merge_v2_kernel (bitwise the same output)
@@ -1825,6 +1831,9 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
                 (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
     } else if (kernel < 0 && kv_mode == 5 && gfx906_dot2_attn_mode() > 0 && query_swizzle_gfx906_device()) {
         attn_chunk_kernel_gfx906_opt<false, true><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
+            (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+    } else if (kernel < 0 && kv_mode == 0 && gfx906_f16_dot2_attn_on() && query_swizzle_gfx906_device()) {
+        gfx906_attn_f16_dot2_kernel<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
             (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
     } else if (kernel < 0 && kv_mode == 0 && gfx906_f16_attn_on() && query_swizzle_gfx906_device()) {
         attn_chunk_f16_gfx906_kernel<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
@@ -1969,7 +1978,11 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
     cudaStream_t st = (cudaStream_t) stream;
 #if defined(STRATA_HIP_GFX906)
-    if (use_gfx906_f16) {
+    if (use_gfx906_f16 && gfx906_f16_dot2_attn_on()) {
+        gfx906_attn_f16_dot2_slots_kernel<<<grid, THREADS, 0, st>>>(
+            q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+            part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+    } else if (use_gfx906_f16) {
         attn_chunk_f16_gfx906_slots_kernel<<<grid, THREADS, 0, st>>>(
             q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
             part_acc, part_m, part_l, n_chunks, (int) cap, stride);
@@ -2178,6 +2191,10 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
         STRATA_ATTN_CHUNK(1)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks, 0, 0);
 #if defined(STRATA_HIP_GFX906)
+    else if (kv_mode == 0 && gfx906_f16_dot2_attn_on() && query_swizzle_gfx906_device())
+        gfx906_attn_f16_dot2_kernel<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv,
+                                                             (int) s.page_size, scale, part_acc, part_m, part_l,
+                                                             n_chunks, 0, 0);
     else if (kv_mode == 0 && gfx906_f16_attn_on() && query_swizzle_gfx906_device())
         attn_chunk_f16_gfx906_kernel<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv,
                                                                (int) s.page_size, scale, part_acc, part_m, part_l,

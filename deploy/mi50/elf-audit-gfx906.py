@@ -41,6 +41,7 @@ AUDIT_RULES: list[tuple[str, str, str, int]] = [
     ("dflash2.cu.o", "Q4-9 DFlash2 FP16 Attn", r"gfx906_df2_(attn_part|attn_merge|kv_ring_f16)", 0),
     ("qsa_select.cu.o", "Q4-11 QSA Wave64 Scores", r"gfx906_qsa_block_scores_(multi|slots|slot_groups|rows)_kernel", 0),
     ("qsa_select.cu.o", "Q4-11 QSA Wave64 Top-K", r"gfx906_qsa_topk_kernel", 0),
+    ("qsa_decode_attn.cu.o", "Q4-11 QSA FP16 Dot2 Attn", r"gfx906_attn_f16_dot2(_slots)?_kernel", 0),
     ("kernels.cu.o", "Q4-9 GDN Chunk Scan", r"gdn_chunk_scan_gfx906_kernel", 0),
     ("iq_kernels.cu.o", "Q4-10 MoE Q5K/Q6K SoA64", r"gfx906_moe_(gu|down)_soa64_kernel", 0),
     ("iq_kernels.cu.o", "Q4-10 MoE SoA64 Repack", r"gfx906_repack_q[56]k_soa64_kernel", 0),
