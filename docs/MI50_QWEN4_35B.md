@@ -533,6 +533,11 @@ API_KEY="your-secret" ./deploy/mi50/strata-qwen4-35b.sh -H 0.0.0.0 -p 8082 -d
    - **❌ `BlackwellBoy/Qwen4-35B-A3B-BE-DFlash2` 未全面胜出**：虽在中文散文 `zh_prose_t07`（`235.0`）与 `30K agent_t3_greedy`（`286.1`）占优，但在 `short24`（`-0.61%`）、`code_py`（`287.8 vs 311.1`）与 `json_edit`（`320.3 vs 375.5`）落后于 `quantmind_unc`；仍保留为可选 `DF2_MODEL=blackwellboy`，默认生产切为 `DF2_MODEL=quantmind`（`sc117`/`huihui`）。
    - **归档目录**：[`docs/bench-results/2026-12-16-mi50-stage-q4-12/`](bench-results/2026-12-16-mi50-stage-q4-12/README.md)。
 
+10. **无损 `BF16` Engram (`40.96 GB`) 与 Linux `mlock` 缺页空洞修复**：
+    - **根因**：`engine/src/kernels/ngram.cpp` 原先在未设 `VM_LOCKED` 时先用 16 线程遍历预热 38.2 GiB 文件再调 `mlock()`，在宿主机页缓存较满时会触发 `kswapd` 提前回收前 90% 区域的 64K/128K folio，而 `mlock()` 内部 `__mm_populate(..., ignore_errors=1)` 未能全部补回，导致线上推理每次请求持续产生数百 MB NVMe major page faults（累计 `2.2 GB` / `27,293` faults）。
+    - **修复**：调整为先提升 `RLIMIT_MEMLOCK` 软上限 -> `mlock2(..., MLOCK_ONFAULT)`（可由 `STRATA_PLE_MLOCK_ONFAULT=0` 回退）抢先对整个 VMA 上锁 -> 16 线程并行摸页（每页直进 unevictable LRU）-> 升级 `mlock()` 并执行 `mincore()` 全量 100% 校验与缺失页自动补洞；同时在 `deploy/mi50/strata-qwen4-35b.sh` 增加 `PLE_MODE=auto|q8|bf16|shard2`（`PLE_MODE=bf16` 自动选中 `Qwen4-35B-A3B-engram-BF16.gguf`、使用独立 SSD 缓存分桶 `qwen4-<model>-<quant>-engram-bf16` 并默认收紧 `CONV_CACHE_MIB=24576`）。
+    - **实测验证**：重启后 `PLE table locked in RAM in 1.7 s`，`mincore` 实测 `10,000,225 / 10,000,225` 页 **100.0000% 常驻（`0.00 MiB` 缺失）**，连续实测请求全部 **`0.0 MB from storage (0 major faults)`**，剩余显存维持 `1,519 MiB`，原 `Q8_0` 285 条 SSD 会话缓存池（`59,350 MiB`）完整保留。
+
 ### 8.2 后续优化空间与外部参考评估（`jwyjohn/qwen4-35b-a3b-mi50` 拆解）
 
 - **Stage Q4-11 落地后的物理天花板评估（保持 `UD-Q5_K_XL` + 零损 FP16 KV + 100% 无损 DFlash2）**：

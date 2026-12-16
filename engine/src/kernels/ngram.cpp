@@ -493,10 +493,36 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         const uint64_t page = 4096;
         const uintptr_t a0 = (uintptr_t) impl_->data & ~(uintptr_t) (page - 1);
         const uintptr_t a1 = (uintptr_t) impl_->data + (uintptr_t) need;
-        madvise((void*) a0, a1 - a0, MADV_WILLNEED);
-        // Fault the table in with several threads first: mlock (and a single toucher) brings it in one page at a time
-        // from one thread, ~0.5 GB/s from a cold file - 106 s for a 54 GB Q8_0 table.  The pages are then resident
-        // and mlock only pins them.
+        const size_t lock_len = (size_t) (a1 - a0);
+        // #4671: a systemd service without LimitMEMLOCK may lock 8 MiB (soft and hard), a login shell far more.  Raise the soft limit
+        // to what the hard limit allows first (no privilege needed, and BEFORE mlock2/mlock so lock-on-fault succeeds upfront).
+        struct rlimit rl {};
+        if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && (uint64_t) rl.rlim_cur < lock_len &&
+            rl.rlim_max > rl.rlim_cur) {
+            const rlim_t room = (rlim_t) lock_len + ((rlim_t) 1 << 30);
+            const rlim_t want = rl.rlim_max == RLIM_INFINITY ? room : std::min<rlim_t>(rl.rlim_max, room);
+            struct rlimit up = rl;
+            up.rlim_cur = want;
+            if (setrlimit(RLIMIT_MEMLOCK, &up) == 0)
+                std::fprintf(stderr, "strata: the memory this program may lock was %llu MiB; raised to %llu MiB for the PLE table\n",
+                             (unsigned long long) (rl.rlim_cur >> 20), (unsigned long long) (want >> 20));
+        }
+        // Lock the VMA BEFORE the multi-threaded fault pass (MLOCK_ONFAULT on Linux; opt-out STRATA_PLE_MLOCK_ONFAULT=0):
+        // faulting a 38+ GiB BF16 table while unlocked lets kswapd reclaim early 64K/128K folios before mlock runs, and
+        // mlock's __mm_populate(ignore_errors=1) can silently leave holes that later trigger major NVMe faults during decode.
+        bool locked_early = false;
+#if defined(__linux__) && defined(MLOCK_ONFAULT)
+        const char* const onfault_env = std::getenv("STRATA_PLE_MLOCK_ONFAULT");
+        const bool use_onfault = (onfault_env == nullptr || onfault_env[0] != '0');
+        if (use_onfault && mlock2((const void*) a0, lock_len, MLOCK_ONFAULT) == 0) {
+            locked_early = true;
+            impl_->locked = true;
+        }
+#endif
+        madvise((void*) a0, lock_len, MADV_WILLNEED);
+        // Fault the table in with several threads: mlock (and a single toucher) brings it in one page at a time
+        // from one thread, ~0.5 GB/s from a cold file - 106 s for a 54 GB table.  With VM_LOCKED already set via
+        // MLOCK_ONFAULT, every faulted folio enters the unevictable LRU immediately at full multi-threaded NVMe speed.
         {
             constexpr uintptr_t kPiece = 64ull << 20;
             const uintptr_t pieces = (a1 - a0 + kPiece - 1) / kPiece;
@@ -513,33 +539,67 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
             for (unsigned t = 0; t < threads; ++t) pool.emplace_back(touch);
             for (auto& t : pool) t.join();
         }
-        // #4671: a systemd service without LimitMEMLOCK may lock 8 MiB (soft and hard), a login shell far more.  Raise the soft limit
-        // to what the hard limit allows first (no privilege needed); if the table still does not fit, say what to set.
-        struct rlimit rl {};
-        if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && (uint64_t) rl.rlim_cur < a1 - a0 &&
-            rl.rlim_max > rl.rlim_cur) {
-            const rlim_t room = (rlim_t) (a1 - a0) + ((rlim_t) 1 << 30);
-            const rlim_t want = rl.rlim_max == RLIM_INFINITY ? room : std::min<rlim_t>(rl.rlim_max, room);
-            struct rlimit up = rl;
-            up.rlim_cur = want;
-            if (setrlimit(RLIMIT_MEMLOCK, &up) == 0)
-                std::fprintf(stderr, "strata: the memory this program may lock was %llu MiB; raised to %llu MiB for the PLE table\n",
-                             (unsigned long long) (rl.rlim_cur >> 20), (unsigned long long) (want >> 20));
+        if (!locked_early) {
+            if (mlock((const void*) a0, lock_len) == 0) {
+                impl_->locked = true;
+            } else {
+                const int why = errno;
+                struct rlimit now {};
+                if (getrlimit(RLIMIT_MEMLOCK, &now) == 0 && now.rlim_cur != RLIM_INFINITY && (uint64_t) now.rlim_cur < lock_len)
+                    std::fprintf(stderr, "strata: the PLE table (%.1f GiB) was not locked in RAM: this program may lock only %.1f GiB "
+                                         "(RLIMIT_MEMLOCK). It still works, with the table's pages faulted in but reclaimable; the lock was measured "
+                                         "up to 6%% faster in decode (#4671). In a systemd service set LimitMEMLOCK=infinity, elsewhere run `ulimit -l unlimited`\n",
+                                 (double) lock_len / (1ull << 30), (double) now.rlim_cur / (1ull << 30));
+                else
+                    std::fprintf(stderr, "strata: PLE table mlock failed (%s; raise `ulimit -l`): its pages stay faulted in "
+                                         "but may be reclaimed\n", std::strerror(why));
+            }
         }
-        if (mlock((const void*) a0, a1 - a0) == 0) {
-            impl_->locked = true;
-        } else {
-            const int why = errno;
-            struct rlimit now {};
-            if (getrlimit(RLIMIT_MEMLOCK, &now) == 0 && now.rlim_cur != RLIM_INFINITY && (uint64_t) now.rlim_cur < a1 - a0)
-                std::fprintf(stderr, "strata: the PLE table (%.1f GiB) was not locked in RAM: this program may lock only %.1f GiB "
-                                     "(RLIMIT_MEMLOCK). It still works, with the table's pages faulted in but reclaimable; the lock was measured "
-                                     "up to 6%% faster in decode (#4671). In a systemd service set LimitMEMLOCK=infinity, elsewhere run `ulimit -l unlimited`\n",
-                             (double) (a1 - a0) / (1ull << 30), (double) now.rlim_cur / (1ull << 30));
-            else
-                std::fprintf(stderr, "strata: PLE table mlock failed (%s; raise `ulimit -l`): its pages stay faulted in "
-                                     "but may be reclaimed\n", std::strerror(why));
+#if defined(__linux__)
+        if (impl_->locked) {
+            // Upgrade VM_LOCKONFAULT -> strict VM_LOCKED and verify 100% page residency with mincore().
+            if (locked_early) (void) mlock((const void*) a0, lock_len);
+            const size_t n_pages = (lock_len + (size_t) page - 1u) / (size_t) page;
+            std::vector<unsigned char> vec(n_pages, 0);
+            for (int pass = 0; pass < 3; ++pass) {
+                if (mincore((void*) a0, lock_len, vec.data()) != 0) break;
+                size_t missing = 0;
+                for (size_t i = 0; i < n_pages; ++i)
+                    if ((vec[i] & 1u) == 0) ++missing;
+                if (missing == 0) {
+                    if (pass > 0)
+                        std::fprintf(stderr, "strata: PLE table lock verified 100%% resident (%zu pages) after %d repair pass%s\n",
+                                     n_pages, pass, pass == 1 ? "" : "es");
+                    break;
+                }
+                std::fprintf(stderr, "strata: PLE table post-mlock check pass %d: %zu/%zu missing pages (%.1f MiB); repairing...\n",
+                             pass + 1, missing, n_pages, (double) missing * 4096.0 / (1024.0 * 1024.0));
+                std::vector<size_t> holes;
+                holes.reserve(missing);
+                for (size_t i = 0; i < n_pages; ++i)
+                    if ((vec[i] & 1u) == 0) holes.push_back(i);
+                const unsigned threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+                std::atomic<size_t> cursor{0};
+                auto repair = [&] {
+                    volatile uint8_t sink = 0;
+                    for (;;) {
+                        const size_t lo = cursor.fetch_add(1024);
+                        if (lo >= holes.size()) break;
+                        const size_t hi = std::min(holes.size(), lo + 1024);
+                        for (size_t j = lo; j < hi; ++j) {
+                            const uintptr_t p = a0 + holes[j] * (uintptr_t) page;
+                            if (p < a1) sink = sink + *(const volatile uint8_t*) p;
+                        }
+                    }
+                    (void) sink;
+                };
+                std::vector<std::thread> rpool;
+                for (unsigned t = 0; t < threads; ++t) rpool.emplace_back(repair);
+                for (auto& t : rpool) t.join();
+                (void) mlock((const void*) a0, lock_len);
+            }
         }
+#endif
 #endif
         impl_->faulted = true;
     }

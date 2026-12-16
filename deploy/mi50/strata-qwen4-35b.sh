@@ -42,7 +42,8 @@
 #    DF2_BYPASS=1 (推理中无损 EWMA 自动旁路: DFlash2 <-> 纯 T=1 切换, 高熵散文跳过草稿以 T=1 满速解码并定期探针恢复)  DF2_LOG_MIB=512 (DFlash2 环日志内存预算)
 #    SPEC=8 (DFlash2/dual 默认 8, MTP-1207 默认 4)  SPEC_COST=0|1 (MTP/dual 默认 1)  SPEC_PROB=0|1 (MTP/dual 默认 1, 非贪心无损采样)  SPEC_MIN_P=""  MTP_Q4=""  HC_Q8_MODE=4|1|2
 #    VISION=cpu|off (默认 cpu: 0 显存占用, 需存在 mmproj-Qwen4-35B-A3B-BF16.gguf 与 strata-vision)  VISION_THREADS=18  VISION_MAX_TOKENS=1024
-#    PLE_Q8=auto|1|0 (默认 auto: 存在 Qwen4-35B-A3B-GGUF/engram/Qwen4-35B-A3B-PLE-Q8_0.gguf 时自动启用 8-bit Q8_0 Engram 表, 0 额外显存)
+#    PLE_MODE=auto|q8|bf16|shard2 (默认 auto 走 PLE_Q8 逻辑; 设为 bf16 自动选用 40.96 GB 无损 BF16 Engram、独立 SSD 分桶并默认 CONV_CACHE_MIB=24576)
+#    PLE_Q8=auto|1|0 (PLE_MODE=auto 时生效: 存在 Qwen4-35B-A3B-GGUF/engram/Qwen4-35B-A3B-PLE-Q8_0.gguf 时自动启用 8-bit Q8_0 Engram 表, 0 额外显存)
 #    POOL_WORKERS=2  AUX_CPUS=3-19,23-39 (35B 专家全在显存, 留核 0 给 host、1-2 给兜底池, 其余 17 核全放给 staging/ROCm/PLE/checkpoint)
 #    EXPERT_RAM_MODE=resident|mmap|arena (默认 resident: --resident-experts 仅锁 prefill 借槽区 ~9.8 GiB, 长提示词满速且比全量 arena 省 ~12.6 GiB; mmap 不锁专家最省内存; arena 全量锁 22.5 GiB)
 #    NR_HUGEPAGES=auto|keep|<N> (默认 auto: 35B 全显存专家无需静态大页, 自动归零为 0 以释放宿主机内存; 设 keep 跳过调整)
@@ -486,6 +487,7 @@ CONV_CACHE_SLOTS="${CONV_CACHE_SLOTS:-64}"
 CONV_SPILL_MIB="${CONV_SPILL_MIB:-204800}"
 CONV_SPILL_POOL_ROOT="${CONV_SPILL_POOL_ROOT:-/work/Strata-data/conversation-spill-pool}"
 CONV_SPILL_SHARED_POOL="${CONV_SPILL_SHARED_POOL:-1}"
+CONV_SPILL_DIR_SET=0; [[ -n "${CONV_SPILL_DIR:-}" ]] && CONV_SPILL_DIR_SET=1
 CONV_SPILL_SUBDIR="qwen4-${MODEL}-${QUANT}"
 CONV_SPILL_DIR="${CONV_SPILL_DIR:-${CONV_SPILL_POOL_ROOT}/${CONV_SPILL_SUBDIR}}"
 CONV_SPILL_PERSIST="${CONV_SPILL_PERSIST:-1}"
@@ -508,9 +510,12 @@ if [[ "$VISION" == "cpu" ]] && [[ -f "$VISION_MMPROJ_HOST" ]] && [[ "$ACTION" ==
   ACTIVE_VISION="cpu"
 fi
 
+PLE_MODE="${PLE_MODE:-auto}"
 PLE_Q8="${PLE_Q8:-auto}"
 PLE_Q8_HOST="${PLE_Q8_HOST:-$WORK_ROOT/models/Qwen4-35B-A3B-GGUF/engram/Qwen4-35B-A3B-PLE-Q8_0.gguf}"
 PLE_Q8_CTR="${PLE_Q8_CTR:-/models/Qwen4-35B-A3B-GGUF/engram/Qwen4-35B-A3B-PLE-Q8_0.gguf}"
+PLE_BF16_HOST="${PLE_BF16_HOST:-$WORK_ROOT/models/Qwen4-35B-A3B-GGUF/engram/Qwen4-35B-A3B-engram-BF16.gguf}"
+PLE_BF16_CTR="${PLE_BF16_CTR:-/models/Qwen4-35B-A3B-GGUF/engram/Qwen4-35B-A3B-engram-BF16.gguf}"
 G2_SET=0; [[ -n "${G2_CTR:-}" ]] && G2_SET=1
 ACTIVE_PLE="default"
 
@@ -544,10 +549,40 @@ else
   ACTIVE_PLE="iq4_nl"
 fi
 if [[ "$G2_SET" == "0" ]]; then
-  if [[ "$PLE_Q8" == "1" ]] || { [[ "$PLE_Q8" == "auto" ]] && [[ -f "$PLE_Q8_HOST" ]]; }; then
-    G2_CTR="$PLE_Q8_CTR"
-    ACTIVE_PLE="q8_0"
-  fi
+  case "$PLE_MODE" in
+    bf16|BF16)
+      G2_CTR="$PLE_BF16_CTR"
+      ACTIVE_PLE="bf16"
+      if [[ "$CONV_SPILL_DIR_SET" == "0" ]]; then
+        CONV_SPILL_SUBDIR="qwen4-${MODEL}-${QUANT}-engram-bf16"
+        CONV_SPILL_DIR="${CONV_SPILL_POOL_ROOT}/${CONV_SPILL_SUBDIR}"
+      fi
+      if [[ "$CONV_CACHE_MIB_SET" == "0" ]] && [[ "$CONV_CACHE_MIB" -gt 24576 ]]; then
+        CONV_CACHE_MIB=24576
+      fi
+      ;;
+    q8|Q8|q8_0|Q8_0)
+      G2_CTR="$PLE_Q8_CTR"
+      ACTIVE_PLE="q8_0"
+      ;;
+    shard2|default)
+      ;;
+    auto)
+      if [[ "$PLE_Q8" == "1" ]] || { [[ "$PLE_Q8" == "auto" ]] && [[ -f "$PLE_Q8_HOST" ]]; }; then
+        G2_CTR="$PLE_Q8_CTR"
+        ACTIVE_PLE="q8_0"
+      fi
+      ;;
+    *)
+      echo "Unknown PLE_MODE: '$PLE_MODE' (valid: auto, q8, bf16, shard2)" >&2
+      exit 1 ;;
+  esac
+else
+  case "$G2_CTR" in
+    *BF16*|*bf16*) ACTIVE_PLE="bf16" ;;
+    *Q8_0*|*q8_0*) ACTIVE_PLE="q8_0" ;;
+    *) ACTIVE_PLE="custom" ;;
+  esac
 fi
 
 RUN_HOST="$WORK_ROOT/run"
