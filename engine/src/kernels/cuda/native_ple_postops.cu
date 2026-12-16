@@ -27,6 +27,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -272,6 +273,9 @@ void launch_check() {
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(std::string("native PLE postops launch: ") + cudaGetErrorString(error));
 }
+#if defined(STRATA_HIP_GFX906)
+#include "gfx906_ple_postops.cuh"
+#endif
 } // namespace
 
 void native_ple_postops(const float* projected_key, const float* hidden,
@@ -310,6 +314,16 @@ void native_ple_postops_batch(float* key, float* hidden, const float* value, flo
         throw std::invalid_argument("native PLE postops batch: null input or empty batch");
     auto st = static_cast<cudaStream_t>(stream);
     const unsigned rows = unsigned(T) * H;
+#if defined(STRATA_HIP_GFX906)
+    if (ple_gfx906_on()) {
+        gfx906_ple_gate_norm_kernel<<<rows, 512, 0, st>>>(key, hidden, value, w.norm_key, w.norm_query, w.norm_conv,
+                                                          gated, query_norm);
+        gfx906_ple_conv_hist_batch_kernel<<<D / 256, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T,
+                                                                   nullptr);
+        launch_check();
+        return;
+    }
+#endif
     const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
     rms_rep_kernel<<<rows, 1024, 0, st>>>(key, w.norm_key, key);
     rms_rep_kernel<<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm);
@@ -327,6 +341,16 @@ void native_ple_postops_batch_snap(float* key, float* hidden, const float* value
         throw std::invalid_argument("native PLE postops batch (snapshots): null input or empty batch");
     auto st = static_cast<cudaStream_t>(stream);
     const unsigned rows = unsigned(T) * H;
+#if defined(STRATA_HIP_GFX906)
+    if (ple_gfx906_on()) {
+        gfx906_ple_gate_norm_kernel<<<rows, 512, 0, st>>>(key, hidden, value, w.norm_key, w.norm_query, w.norm_conv,
+                                                          gated, query_norm);
+        gfx906_ple_conv_hist_batch_kernel<<<D / 256, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T,
+                                                                   snap);
+        launch_check();
+        return;
+    }
+#endif
     const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
     rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(key, w.norm_key, key, N, NG_RMS_EPS);
     rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm, N, NG_RMS_EPS);
@@ -352,6 +376,16 @@ void native_ple_postops_slots_snap(float* key, float* hidden, const float* value
     }
     auto st = static_cast<cudaStream_t>(stream);
     const unsigned rows = unsigned(T) * H;
+#if defined(STRATA_HIP_GFX906)
+    if (ple_gfx906_on()) {
+        gfx906_ple_gate_norm_kernel<<<rows, 512, 0, st>>>(key, hidden, value, w.norm_key, w.norm_query, w.norm_conv,
+                                                          gated, query_norm);
+        gfx906_ple_conv_hist_slots_kernel<<<dim3(D / 256, unsigned(groups.n)), 256, 0, st>>>(
+            groups, query_norm, w.conv1d_f16, hidden, gated, snap);
+        launch_check();
+        return;
+    }
+#endif
     const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
     rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(key, w.norm_key, key, N, NG_RMS_EPS);
     rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm, N, NG_RMS_EPS);
@@ -363,4 +397,7 @@ void native_ple_postops_slots_snap(float* key, float* hidden, const float* value
     history_slots_snap_kernel<<<dim3(D / 256, unsigned(groups.n)), 256, 0, st>>>(groups, query_norm, snap);
     launch_check();
 }
+#if defined(STRATA_HIP_GFX906)
+#include "gfx906_ple_postops.cuh"
+#endif
 } // namespace strata::kernels

@@ -1767,10 +1767,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             const bool batched = !ple_batch_kv && ple_batch && n >= 1 && (pw.key_bf16 != nullptr || nkey) && ple_native_bf16_enabled();
             if (ple_batch_kv) {
                 try {
-                    bf16_gemv_fp32_mmvf_multi(ple_ + (size_t) tb * N, N, ss.ple.w.key_bf16,
-                                              xn_ + (size_t) tb * HC * N, HC * N, N, HC * N, n, cs);
-                    bf16_gemv_fp32_mmvf_multi(ple_ + (size_t) tb * N, N, ss.ple.w.value_bf16,
-                                              z_ + (size_t) tb * N, N, N, N, n, cs);
+#if defined(STRATA_HIP_GFX906)
+                    if (!bf16_gemv_fp32_mmvf_multi_pair(ple_ + (size_t) tb * N, N, ss.ple.w.key_bf16,
+                                                        xn_ + (size_t) tb * HC * N, HC * N, HC * N,
+                                                        ss.ple.w.value_bf16, z_ + (size_t) tb * N, N, N, N, n, cs))
+#endif
+                    {
+                        bf16_gemv_fp32_mmvf_multi(ple_ + (size_t) tb * N, N, ss.ple.w.key_bf16,
+                                                  xn_ + (size_t) tb * HC * N, HC * N, N, HC * N, n, cs);
+                        bf16_gemv_fp32_mmvf_multi(ple_ + (size_t) tb * N, N, ss.ple.w.value_bf16,
+                                                  z_ + (size_t) tb * N, N, N, N, n, cs);
+                    }
                 } catch (const std::exception& e) {
                     err = std::string("verify PLE multi: ") + e.what();
                     return false;
@@ -1797,7 +1804,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // hyper-connection read's `lo_`, which the read below rewrites.
             static const bool ple_post_env = [] {
                 const char* e = std::getenv("STRATA_DF_PLE");
+#if defined(STRATA_HIP_GFX906)
+                return e == nullptr || e[0] == '\0' || std::atoi(e) != 0;
+#else
                 return e != nullptr && std::atoi(e) != 0;
+#endif
             }();
             PleSlotGroups ple_grp{};
             bool ple_slots_ok = batch_rec_ && ple_batch_kv && ple_post_env && n >= 1 && n <= kWindowMaxT;
