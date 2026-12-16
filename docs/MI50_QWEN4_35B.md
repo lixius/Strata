@@ -3,7 +3,10 @@
 > **硬件环境**：AMD Instinct MI50 32 GiB HBM2 (`gfx906`, `pp_table` 超频 `1850/1175 MHz`, 实测 D2D `876.7 GB/s`, `FCLK 1278 MHz`) + Intel Xeon E5-2673 v4 @ 2.30GHz（单路 20 核 40 线程）+ 123 GiB RAM + ROCm 7.14 Docker (`strata714`)  
 > **目标模型**：`unsloth/Qwen4-35B-A3B-GGUF`（**`UD-Q4_K_XL`** 与 **`UD-Q5_K_XL`**），**10,240 / 10,240 全权重常驻 32 GiB HBM2 显存（0% CPU 专家未命中）**，Engram（`per_layer_token_embd.weight`）常驻主机内存（`--ple-io ram`）。  
 > **核心战绩（端到端 OpenAI HTTP Server 与 CLI 实测）**：
-> - **`UD-Q5_K_XL` + `OceanZ/Qwen4-35B-A3B-DFlash2`（Stage Q4-11 最新生产甜点，`Q8_0` 词表头 + `Q5_K/Q6_K` 64-row SoA 路由专家 + 零冷缺页流式 FP16 KV + 单核 Wave64 QSA Top-K/Scorer/Dot2 注意力 + 2-Launch 融合 PLE + `213 MiB` `OceanZ` WiSE-FT 524K DFlash2）**：
+> - **`UD-Q5_K_XL` + `QuantMind Uncensored-Agent DFlash2` + ICLR 2025 无损 Block Verification（Stage Q4-12 最新生产甜点，`SC117` abliterated + `Q8_0` 词表头 + `Q5_K/Q6_K` 64-row SoA 路由专家 + 零冷缺页流式 FP16 KV + 单核 Wave64 QSA + 2-Launch PLE + `213 MiB` `quantmind_unc_agent` DFlash2 + `STRATA_DF2_BLOCK_VERIFY=1` + `STRATA_DF2_PROB_DT=0.75`）**：
+>   - **Stage Q4-12（`mi50-stage-q4-12`，相对 Stage Q4-11 `0b32df1c1` 100% 数学无损提速，27 组热核全部 `0 B` spill，`+0 B` 模型显存）**：
+>     - **方案 1 — ICLR 2025 无损最优 Block Verification（Sun et al. `arXiv:2403.10444`，`STRATA_DF2_BLOCK_VERIFY=1`）**：在 `spec_prob.hpp` 与 `sampler.cu`（两阶段 `spec_verify_dist_kernel` + `spec_block_verify_kernel`，仅 `19–32 VGPR / 0 B spill`）实现跨窗口联合验证与窗口互不相交 Philox 计数器（`spec_bv_draft_counter` / `spec_bv_accept_counter`），精确枚举误差 **`<= 5.55e-17`**、`spec_prob_test` **79/79**、`spec_verify_parity` 开关双测 **1,296/1,296 行 0 mismatch**。热均衡 `ABCCBA` 大样本（同 `quantmind_unc`, `DT=0.75`，每组 ~23,000 tok）纯 Block Verification 净提速：**`short24 +2.36%`（`+2.91% tok/rnd`）、`long8 +1.14%`（接受率 `+2.52pp`）、`suite7 +0.70%`（`+1.59% tok/rnd`）**。
+>     - **方案 2 — 去审查对齐草稿模型 `quant-mind/Qwen4-35B-A3B-Dflash2-Uncensored-Agent`（`213 MiB` `q4_0-selq4`）+ `STRATA_DF2_PROB_DT=0.75`**：三方同台（`DT=1.0`）全线击败 `OceanZ`（`short24 +1.40%`、`long8 +7.55%`、`suite7 +3.32%`；`BlackwellBoy BE` 在 `short24` 与代码/JSON 落后）。配合 `DT=0.75` + `BV=1`，**热均衡 `ABCCBA` 2× 合并（每臂 48 题 `short24` + 16 题 18K `long8` + 14 题 `suite7`）全线胜出 Q4-11 基线**：**`short24 195.60 → 198.74 tok/s (+1.61%)`**、**`long8 190.18 → 197.98 tok/s (+4.10%, p1=198.01 / p2=197.95)`**、**`suite7 253.87 → 269.83 tok/s (+6.29%, 4.042 tok/rnd)`**；`P=2` 并发贪心 **`+4.43%`**、双路 42K **`+1.88%`**。
 >   - **Stage Q4-11（`mi50-stage-q4-11`，相对 Stage Q4-10 `ef7e9bfe7` 配对提速，26 组 298 核全部 `0 B` spill，`+0 B` VRAM）**：
 >     - **GPU `STRATA_VERIFY_PROFILE=1` 整步压榨（`T=8` verify 窗口）**：短文 `17.35 →` **`16.94 ms (-2.4%)`**（突破 `17 ms` 关口）、32K `18.88 →` **`17.90 ms (-5.2%, -0.98 ms)`**（突破 `18 ms` 关口）、**150K `23.25 → 20.52 ms (-11.74%, -2.73 ms)`**（墙钟 `25.05 → 22.10 ms/rnd, -11.78%`；其中 10 层 `QSA scores+topk` `2.972 → 1.281 ms (-56.9%)`，`QSA attention` `1.144 → 0.909 ms (-20.5%)`）
 >     - **超长上下文预填充与 CLI 贪心解码（同 `OceanZ` 草稿包）**：32K Prefill `2,184.8 →` **`2,219.4 tok/s (+1.59%)`**、**150K Prefill `76.86 → 74.62 s (-2.24 s, 1,990.8 → 2,050.5 tok/s, +3.00%)`**；CLI 128-tok 贪心解码短文 `160.63 →` **`178.23 tok/s (+10.96%)`**、32K `149.45 →` **`171.70 tok/s (+14.89%)`**、150K `143.84 →` **`164.01 tok/s (+14.02%)`**（三档接受率均高于基线）
@@ -437,11 +440,12 @@ Qwen4-35B-A3B GGUF 原生声明 `qwen4exp.context_length = 1,048,576`（1M 原�
 
 ```bash
 # 0. 线上生产固定档（默认 MODEL=sc117: SC117/Qwen4-35B-A3B-abliterated-UD-GGUF UD-Q5_K_XL；可选切回 huihui 或 official 原版）
-#    注：SC117 仅对 L8–L33 的 78 个残差写回张量做双模式正交消融（已同步官方 2026-12-07 e45bb952 MTP），
-#    分片 2（SHA-256 936673997e... 逐字节一致）/ 21 GiB Q8_0 Engram / blk.40 MTP / OceanZ DFlash2 / Vision mmproj 全部直接复用；
+#    注：Stage Q4-12 起 DF2_MODEL=auto 在 sc117/huihui 下自动选用 QuantMind Uncensored-Agent DFlash2（213 MiB），
+#    official 自动选用 OceanZ WiSE-FT 524K，并默认开启无损 Block Verification（DF2_BLOCK_VERIFY=1，退回设 0）与 DF2_PROB_DT=0.75（退回设 1.0）；
+#    分片 2（SHA-256 936673997e... 逐字节一致）/ 21 GiB Q8_0 Engram / blk.40 MTP / Vision mmproj 全部直接复用；
 #    独立使用 packs/sc117_qwen4_q5kxl（773 MiB）与 SSD 桶 qwen4-sc117-q5_k_xl（统一纳入 200 GiB 跨模型共享 LRU 池）。
-#    线上实机抽检（:8082, q5-prod, OceanZ DFlash2, 余 1,519 MiB 显存）：中文 temp=0 140.1 tok/s、Python temp=1.0 266.8 tok/s（接受 66.4%）、安全概念 temp=1.0 185.5 tok/s（接受 50.6%）。
-./deploy/mi50/strata-qwen4-35b.sh --preset q5-prod -d                   # 线上默认：SC117 abliterated (P=2, 512K FP16 流式, 0.0.0.0:8082)
+./deploy/mi50/strata-qwen4-35b.sh --preset q5-prod -d                   # 线上默认：SC117 + QuantMind DFlash2 + BV=1 + DT=0.75 (P=2, 512K FP16 流式, 0.0.0.0:8082)
+DF2_MODEL=oceanz DF2_BLOCK_VERIFY=0 DF2_PROB_DT=1.0 ./deploy/mi50/strata-qwen4-35b.sh --preset q5-prod -d  # 一键回退至 Q4-11 OceanZ / 逐 token 验证行为
 ./deploy/mi50/strata-qwen4-35b.sh --preset q5-prod --model huihui -d    # 一键切回 Huihui abliterated UD-Q5_K_XL (沿用独立 SSD 缓存)
 ./deploy/mi50/strata-qwen4-35b.sh --preset q5-prod --model official -d  # 一键切回原版 unsloth/Qwen4-35B-A3B-GGUF (沿用原模型 SSD 缓存)
 ./deploy/mi50/strata-qwen4-35b.sh --preset q5-512k --model sc117 -d     # 任意 q5-* 档均默认 sc117，支持 --model sc117|abliterated|huihui|official 或 MODEL=...
@@ -522,6 +526,12 @@ API_KEY="your-secret" ./deploy/mi50/strata-qwen4-35b.sh -H 0.0.0.0 -p 8082 -d
    - **❌ 单 CTA 合并式 `q8_inject`**：较既有 32-CTA Split-K 多出 **`+24 µs`** 串行长尾，直接淘汰。
    - **❌ PCIe 零拷贝锁页主机 KV 读加非时序 `slc` 修饰 (`kv_stream.cu`)**：微基准实测反慢 **`+1%` 至 `+4.8%`**；Stage Q4-10 的 `kv_stream.cu` 已达 **`11.2 GB/s`**（~98% PCIe Gen3 x16 物理带宽），加 `slc` 绕过 L2 会破坏跨波 PCIe 读合并。
    - **⚠️ 多阶段 LDS 规约数组复用必防 WAR（Write-After-Read）数据竞争**：`gfx906_ple_gate_norm_kernel` 初版复用同一 `s_w[0][8]` 做 3 阶段规约且阶段间缺少读写屏障，在轻载单核微基准下因 8 波锁步运行完全隐藏，但在实机满载并发时快波会覆写慢波未读完的 `pk`/`sum_dot`（直接导致 `short24` 接受率在 18/24 题上系统性下滑）；同理 `gfx906_qsa_topk_kernel` Case 2 中 `s_cnt/s_eq_cells` 读取亦须提至 `qsa906_cta_exc_scan` 内部屏障之前。凡同一核内存在多阶段 LDS 规约，**优先拆为独立 LDS 槽（如 `s_wk/s_wq/s_wd/s_wg` 仅 +64 B、零额外 barrier）**，彻底消灭隐蔽 WAR 竞争。
+
+9. **Stage Q4-12 实测结论与关键工程教训（Block Verification + 草稿温度 + 去审查草稿权重）**：
+   - **⚠️ Block Verification 必须采用窗口互不相交的 Philox 计数器（防跨窗口条件偏置）**：传统逐 token 拒收采样拒绝位置 `L` 后不再读取 `t > L` 的随机数，因此下一窗口从 `pos0 + L + 1` 起复用 `pos | kSpecCtrDraft` / `pos | kSpecCtrAccept` 不产生相关性；但 Block Verification 的后向递推会显式依赖整窗 `d_{L+1..γ-1}` 与 `u_{L+1..γ}`，若下一窗口复用同一 counter，这些随机数已被前窗拒绝事件条件化而偏离 `Uniform(0,1)`。必须以严格单调递增的窗起点 `pos0` 与窗内偏移 `(pos0, k)` 联合编码（`spec_bv_draft_counter` / `spec_bv_accept_counter`），才能确保跨窗口 100% 独立无偏（已通过 100 万次跨窗口 3-token Markov 联合分布卡方检验 `chi2=63.5, df=55`）。
+   - **⚠️ `STRATA_DF2_PROB_DT` 与 Block Verification 存在明显正协同，但 `DT < 0.75` 会过锐化掉速**：不开启 Block Verification 时，`DT=0.75` 在 `short24` 反降 `-0.74%`（因逐 token 校验会白白丢弃 `p/q > 1` 的盈余）；开启 Block Verification 后，`p/q > 1` 的盈余可向后结转挽救后续草稿，将 `short24` 拉回 `+1.61%`（纯 BV 净贡献 `+2.36%`），同时 `long8` 达 `+4.10%`、`suite7` 达 `+6.29%`。但继续压低至 `DT=0.65 / 0.55 / 0.45` 会过度削平尾部质量导致吞吐回落，故锁定 `DT=0.75` 为甜点。
+   - **❌ `BlackwellBoy/Qwen4-35B-A3B-BE-DFlash2` 未全面胜出**：虽在中文散文 `zh_prose_t07`（`235.0`）与 `30K agent_t3_greedy`（`286.1`）占优，但在 `short24`（`-0.61%`）、`code_py`（`287.8 vs 311.1`）与 `json_edit`（`320.3 vs 375.5`）落后于 `quantmind_unc`；仍保留为可选 `DF2_MODEL=blackwellboy`，默认生产切为 `DF2_MODEL=quantmind`（`sc117`/`huihui`）。
+   - **归档目录**：[`docs/bench-results/2026-12-16-mi50-stage-q4-12/`](bench-results/2026-12-16-mi50-stage-q4-12/README.md)。
 
 ### 8.2 后续优化空间与外部参考评估（`jwyjohn/qwen4-35b-a3b-mi50` 拆解）
 

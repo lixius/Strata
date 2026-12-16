@@ -2681,11 +2681,12 @@ __global__ void __launch_bounds__(256, 1) select_kernel(const float* __restrict_
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
     if (tid == 0) prev = *anchor_tok;
     __syncthreads();
-    const bool prob_mode = (sample_meta != nullptr && sample_meta[0] == 1);
+    const int prob_mode = (sample_meta != nullptr) ? sample_meta[0] : 0;
+    const bool prob_on = (prob_mode == 1 || prob_mode == 2);
     uint64_t seed = 0, pos0 = 0;
     float temp_draft = 1.0f, top_p = 1.0f, min_p = 0.0f;
     int top_k = kDf2TopK, min_keep = 1;
-    if (tid == 0 && prob_mode) {
+    if (tid == 0 && prob_on) {
         seed = (uint64_t) (uint32_t) sample_meta[1] | ((uint64_t) (uint32_t) sample_meta[2] << 32);
         pos0 = (uint64_t) (uint32_t) sample_meta[3] | ((uint64_t) (uint32_t) sample_meta[4] << 32);
         temp_draft = __int_as_float(sample_meta[5]);
@@ -2719,7 +2720,7 @@ __global__ void __launch_bounds__(256, 1) select_kernel(const float* __restrict_
         }
         __syncthreads();
         if (tid == 0) {
-            if (!prob_mode || !(temp_draft > 0.0f)) {
+            if (!prob_on || !(temp_draft > 0.0f)) {
                 int bj = 0;
                 float bv = sc[0];
                 for (int j = 1; j < kDf2TopK; ++j)
@@ -2789,7 +2790,10 @@ __global__ void __launch_bounds__(256, 1) select_kernel(const float* __restrict_
                     fsum += (double) qf[m];
                 }
                 if (!(fsum > 0.0)) { qf[0] = 1.0f; fsum = 1.0; n_keep = 1; }
-                const float u = df2_philox_uniform(seed, (pos0 + (uint64_t) i) | strata::core::kSpecCtrDraft);
+                const uint64_t draft_ctr = (prob_mode == 2)
+                    ? strata::core::spec_bv_draft_counter(pos0, i)
+                    : ((pos0 + (uint64_t) i) | strata::core::kSpecCtrDraft);
+                const float u = df2_philox_uniform(seed, draft_ctr);
                 double cum = 0.0;
                 int pi = 0;
                 for (int m = 0; m < n_keep; ++m)

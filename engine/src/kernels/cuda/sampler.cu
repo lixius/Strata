@@ -958,7 +958,8 @@ __global__ void __launch_bounds__(32)
 spec_draft_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int kpart,
                         const SamplerParams* __restrict__ dp, const int* __restrict__ step_rec,
                         const int* __restrict__ sub_to_id, int* __restrict__ ring, int cap, int j,
-                        int* __restrict__ out_id, float* __restrict__ out_prob, int* __restrict__ qrow, int gate_pick, float tscale) {
+                        int* __restrict__ out_id, float* __restrict__ out_prob, int* __restrict__ qrow, int gate_pick,
+                        float tscale, int block_verify) {
     const int lane = (int) threadIdx.x;
     SamplerParams p = *dp;
     p.temperature *= tscale;   // 1 unless STRATA_SPEC_PROB_DT: any q is valid, a sharper one may be kept more often
@@ -982,8 +983,10 @@ spec_draft_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int
     } else {
         n_keep = sampled_probs_warp(sel_logit, k, p, ex);
         if (lane == 0) {
-            const float u = philox_uniform(p.seed, strata::core::coupled_draft_counter((int64_t) step_rec[0]) |
-                                                       strata::core::kSpecCtrDraft);
+            const uint64_t ctr = block_verify
+                ? strata::core::spec_bv_draft_counter(strata::core::coupled_draft_counter((int64_t) step_rec[0] - j), j)
+                : (strata::core::coupled_draft_counter((int64_t) step_rec[0]) | strata::core::kSpecCtrDraft);
+            const float u = philox_uniform(p.seed, ctr);
             double cum = 0.0;
             int pi = n_keep > 0 ? n_keep - 1 : 0;
             for (int i = 0; i < n_keep; ++i) {
@@ -1132,6 +1135,229 @@ spec_verify_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_voca
         }
         out[t] = tok;
     }
+}
+
+// ---- OPTIMAL LOSSLESS BLOCK VERIFICATION (Sun et al., ICLR 2025, arXiv:2403.10444; STRATA_DF2_BLOCK_VERIFY=1) ----
+//
+// Two-stage GPU verifier preserving the exact joint target distribution P while coupling acceptance across the full
+// draft window:
+//   Stage 2a (`spec_verify_dist_kernel<<<T, 32>>>`): reuses the exact `warp_merge_lists` + `sampled_probs_warp` per
+//     row so `SpecRowDist[t]` holds the identical post-chain distribution p_t as `spec_verify_merge_kernel`.
+//   Stage 2b (`spec_block_verify_kernel<<<1, 32>>>`): single warp computing capped forward likelihood ratios
+//     c_{t+1} = min(1, c_t * p_t(d_t) / q_t(d_t)) and exact backward stopping probabilities
+//     beta_k = (c_k - A_k) / (1 - A_k), A_k = sum_x min(q_k(x), c_k * p_k(x)), sampling the residual
+//     (c_k * p_k(x) - q_k(x))_+ at the chosen rejection slot L (or plain sample from p_gamma when L == gamma).
+// All working arrays reside in __shared__ so private-segment register spill is 0 B on gfx906.
+struct SpecRowDist {
+    int32_t n_keep;
+    int32_t pad;
+    int32_t ids[kSelMax];
+    double probs[kSelMax];
+};
+
+__global__ void __launch_bounds__(32)
+spec_verify_dist_kernel(const int2* __restrict__ cand, int n_blocks, int n_vocab, const SamplerParams p, int k,
+                        SpecRowDist* __restrict__ dists) {
+    const int t = blockIdx.x;
+    const int lane = (int) threadIdx.x;
+    __shared__ int2 lists[kSplitMaxBlocks * kSelMax];
+    __shared__ int sel_ids[kSelMax];
+    __shared__ float sel_logit[kSelMax];
+    __shared__ double ex[kSelMax];
+    const int2* src = cand + (size_t) t * n_blocks * k;
+    for (int e = lane; e < n_blocks * k; e += 32) lists[e] = src[e];
+    __syncwarp();
+    warp_merge_lists(lists, n_blocks, k, k, n_vocab, [&](int i, float v, int id) {
+        if (lane == 0) { sel_ids[i] = id < n_vocab ? id : 0; sel_logit[i] = v; }
+    });
+    __syncwarp();
+    const int n_keep = sampled_probs_warp(sel_logit, k, p, ex);
+    SpecRowDist& dst = dists[t];
+    if (lane == 0) dst.n_keep = n_keep;
+    for (int i = lane; i < n_keep; i += 32) {
+        dst.ids[i] = sel_ids[i];
+        dst.probs[i] = ex[i];
+    }
+}
+
+__device__ __forceinline__ int spec_bv_sample_plain(const SpecRowDist& R, float u) {
+    double cum = 0.0;
+    int tok = R.ids[R.n_keep > 0 ? R.n_keep - 1 : 0];
+    for (int i = 0; i < R.n_keep; ++i) {
+        cum += R.probs[i];
+        if ((double) u < cum) { tok = R.ids[i]; break; }
+    }
+    return tok;
+}
+
+__device__ __forceinline__ int spec_bv_pick_weights(const SpecRowDist& R, int n, const double* w, double sum, float u) {
+    double cum = 0.0;
+    int last = -1;
+    for (int i = 0; i < n; ++i) {
+        if (!(w[i] > 0.0)) continue;
+        last = i;
+        cum += w[i] / sum;
+        if ((double) u < cum) return R.ids[i];
+    }
+    return last >= 0 ? R.ids[last] : R.ids[n > 0 ? n - 1 : 0];
+}
+
+__global__ void __launch_bounds__(32)
+spec_block_verify_kernel(const SpecRowDist* __restrict__ dists, int T, const SamplerParams p,
+                         const int32_t* __restrict__ dtok, const int32_t* __restrict__ qbuf, int n_q,
+                         int* __restrict__ out) {
+    const int lane = (int) threadIdx.x;
+    const int gamma = T - 1;
+    __shared__ double c[kSplitMaxRows + 1];
+    __shared__ double rw[kSelMax];
+    __shared__ double ov[kSelMax];
+
+    // Forward pass: capped prefix likelihood ratios c[0..gamma]
+    int done_full = 0;
+    if (lane == 0) {
+        c[0] = 1.0;
+        for (int t = 0; t < gamma; ++t) {
+            const SpecRowDist& R = dists[t];
+            const int d = dtok[t];
+            double pd = 0.0;
+            for (int i = 0; i < R.n_keep; ++i)
+                if (R.ids[i] == d) { pd = R.probs[i]; break; }
+            double qd = -1.0;
+            if (t < n_q) {
+                const int32_t* qid = qbuf + (size_t) t * strata::core::kSpecQStride;
+                const float* qpr = (const float*) (qid + strata::core::kSpecQEntries);
+                for (int j = 0; j < strata::core::kSpecQEntries && qid[j] >= 0; ++j)
+                    if (qid[j] == d) { qd = (double) qpr[j]; break; }
+            }
+            double r = 0.0;
+            if (pd > 0.0) r = (qd > 0.0) ? (pd / qd) : pd;
+            const double nxt = c[t] * r;
+            c[t + 1] = nxt < 1.0 ? nxt : 1.0;
+        }
+        const float u_full = philox_uniform(p.seed, strata::core::spec_bv_accept_counter(p.counter, gamma));
+        if ((double) u_full < c[gamma]) {
+            for (int t = 0; t < gamma; ++t) out[t] = dtok[t];
+            const float u_bonus = philox_uniform(p.seed, p.counter + (uint64_t) gamma);
+            out[gamma] = spec_bv_sample_plain(dists[gamma], u_bonus);
+            done_full = 1;
+        }
+    }
+    done_full = __shfl_sync(kFullMask, done_full, 0);
+    if (done_full) return;
+
+    // Backward pass: k = gamma - 1 down to 0
+    for (int k = gamma - 1; k >= 0; --k) {
+        const SpecRowDist& R = dists[k];
+        const int n = R.n_keep < kSelMax ? R.n_keep : kSelMax;
+        const int dk = dtok[k];
+        const double ck = c[k];
+        const bool has_q = (k < n_q);
+        const int32_t* qid = has_q ? qbuf + (size_t) k * strata::core::kSpecQStride : nullptr;
+        const float* qpr = has_q ? (const float*) (qid + strata::core::kSpecQEntries) : nullptr;
+        int point = 1;
+        if (lane == 0 && has_q) {
+            double qd = -1.0;
+            for (int j = 0; j < strata::core::kSpecQEntries && qid[j] >= 0; ++j)
+                if (qid[j] == dk) { qd = (double) qpr[j]; break; }
+            point = (qd > 0.0) ? 0 : 1;
+        }
+        point = __shfl_sync(kFullMask, point, 0);
+        for (int i = lane; i < n; i += 32) {
+            const int id = R.ids[i];
+            const double cp = ck * R.probs[i];
+            double qi = 0.0;
+            if (point) {
+                qi = (id == dk) ? 1.0 : 0.0;
+            } else {
+                for (int j = 0; j < strata::core::kSpecQEntries && qid[j] >= 0; ++j)
+                    if (qid[j] == id) { qi = (double) qpr[j]; break; }
+            }
+            ov[i] = (cp < qi ? cp : qi);
+            const double diff = cp - qi;
+            rw[i] = (id == dk || !(diff > 0.0)) ? 0.0 : diff;
+        }
+        __syncwarp();
+        int stopped = 0;
+        if (lane == 0) {
+            double ov_sum = 0.0;
+            double res_sum = 0.0;
+            for (int i = 0; i < n; ++i) {
+                ov_sum += ov[i];
+                res_sum += rw[i];
+            }
+            bool stop = false;
+            if (k == 0) {
+                stop = true;
+            } else if (res_sum > 0.0) {
+                const double denom = 1.0 - (ov_sum < 1.0 ? ov_sum : 1.0);
+                double beta;
+                if (ck >= 1.0 || !(denom > 0.0)) {
+                    beta = 1.0;
+                } else {
+                    beta = res_sum / denom;
+                    if (beta > 1.0) beta = 1.0;
+                }
+                const float uk = philox_uniform(p.seed, strata::core::spec_bv_accept_counter(p.counter, k));
+                stop = ((double) uk < beta);
+            }
+            if (stop) {
+                for (int t = 0; t < k; ++t) out[t] = dtok[t];
+                const float ur = philox_uniform(p.seed, (p.counter + (uint64_t) k) | strata::core::kSpecCtrResid);
+                if (res_sum > 0.0) {
+                    out[k] = spec_bv_pick_weights(R, n, rw, res_sum, ur);
+                    for (int t = k + 1; t < T; ++t) out[t] = (t < gamma) ? (dtok[t] == 0 ? 1 : 0) : 0;
+                } else {
+                    double alt_sum = 0.0;
+                    for (int i = 0; i < n; ++i) {
+                        const double wi = (R.ids[i] == dk) ? 0.0 : R.probs[i];
+                        rw[i] = wi;
+                        alt_sum += wi;
+                    }
+                    if (alt_sum > 0.0) {
+                        out[k] = spec_bv_pick_weights(R, n, rw, alt_sum, ur);
+                        for (int t = k + 1; t < T; ++t) out[t] = (t < gamma) ? (dtok[t] == 0 ? 1 : 0) : 0;
+                    } else {
+                        out[k] = dk;
+                        for (int t = k + 1; t < T; ++t) {
+                            const float up = philox_uniform(p.seed, p.counter + (uint64_t) t);
+                            out[t] = spec_bv_sample_plain(dists[t], up);
+                        }
+                    }
+                }
+                stopped = 1;
+            }
+        }
+        stopped = __shfl_sync(kFullMask, stopped, 0);
+        if (stopped) return;
+    }
+}
+
+SpecRowDist* spec_block_scratch(void* stream) {
+    struct Slot {
+        int device;
+        void* stream;
+        SpecRowDist* ptr;
+        bool failed;
+    };
+    static std::mutex mu;
+    static std::vector<Slot> slots;
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(mu);
+    for (Slot& s : slots) {
+        if (s.device == device && s.stream == stream) return s.failed ? nullptr : s.ptr;
+    }
+    SpecRowDist* ptr = nullptr;
+    if (cudaMalloc(&ptr, (size_t) kSplitMaxRows * sizeof(SpecRowDist)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        slots.push_back({device, stream, nullptr, true});
+        return nullptr;
+    }
+    slots.push_back({device, stream, ptr, false});
+    return ptr;
 }
 
 // Which sampled path runs, read once: `STRATA_OLD_SAMPLER=1` is `sampler_kernel` (engine 0.1.20),
@@ -1398,8 +1624,23 @@ static bool sample_tokens_spec_impl(const float* logits, int n_tokens, int n_voc
     if (scratch == nullptr) return false;
     sampler_split_part_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSplitWarps * 32, 0,
                                 (cudaStream_t) stream>>>(logits, n_vocab, history, history_len, p, k, n_blocks, scratch);
-    spec_verify_merge_kernel<Augmented><<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(scratch, n_blocks, n_vocab, p, k,
-                                                                                    n_tokens, dtok, qbuf, n_q, out);
+    bool ran_block_verify = false;
+    if constexpr (!Augmented) {
+        if (strata::core::spec_block_verify_env() && n_tokens > 1 && n_q > 0) {
+            SpecRowDist* dists = spec_block_scratch(stream);
+            if (dists != nullptr) {
+                spec_verify_dist_kernel<<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(
+                    scratch, n_blocks, n_vocab, p, k, dists);
+                spec_block_verify_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(
+                    dists, n_tokens, p, dtok, qbuf, n_q, out);
+                ran_block_verify = true;
+            }
+        }
+    }
+    if (!ran_block_verify) {
+        spec_verify_merge_kernel<Augmented><<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(
+            scratch, n_blocks, n_vocab, p, k, n_tokens, dtok, qbuf, n_q, out);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         if constexpr (Augmented) return false;
@@ -1442,7 +1683,8 @@ void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const in
     coupled_check("spec_draft split part");
     spec_draft_merge_kernel<<<1, 32, 0, s>>>((const int2*) scratch, n_blocks, nv, kpart, params, step_rec, sub_to_id,
                                              ring, cap, j, out_id, out_prob,
-                                             qrows + (size_t) j * strata::core::kSpecQStride, gate_pick, tscale);
+                                             qrows + (size_t) j * strata::core::kSpecQStride, gate_pick, tscale,
+                                             strata::core::spec_block_verify_env() ? 1 : 0);
     coupled_check("spec_draft merge");
 }
 

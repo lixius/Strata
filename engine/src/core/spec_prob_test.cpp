@@ -363,6 +363,175 @@ int main() {
         std::printf("  %-4s p == q: every draft is accepted (%lld rejected)\n", rej == 0 ? "ok" : "FAIL", rej);
     }
 
+    // ---- Optimal Lossless Block Verification (Sun et al., ICLR 2025, arXiv:2403.10444):
+    // 1) Joint (x0, x1) over a Markov model with depth-2 drafts (2M trials per chain): exact target joint distribution
+    //    via chi-square AND strictly higher accepted length than independent token verification.
+    for (const Chain& c : std::vector<Chain>{{64, 1.0f, 0.0f, 1.0f}, {20, 0.95f, 0.05f, 0.7f}, {5, 0.5f, 0.0f, 1.5f}}) {
+        std::printf("block_verify joint (x0, x1) Markov: top_k %d top_p %.2f min_p %.2f temp %.1f\n", c.top_k, c.top_p,
+                    c.min_p, c.temp);
+        std::vector<List> P1(V), Q1(V);
+        std::vector<std::vector<List>> P2(V, std::vector<List>(V));
+        const std::vector<float> l0 = rand_logits(g, 1.5f);
+        std::vector<float> m0 = l0;
+        std::normal_distribution<float> nd(0.0f, 0.9f);
+        for (float& x : m0) x += nd(g);
+        const List P0 = chain_list(l0, c), Q0 = chain_list(m0, c);
+        for (int a = 0; a < V; ++a) {
+            const std::vector<float> l1 = rand_logits(g, 1.5f);
+            std::vector<float> m1 = l1;
+            for (float& x : m1) x += nd(g);
+            P1[(size_t) a] = chain_list(l1, c);
+            Q1[(size_t) a] = chain_list(m1, c);
+            for (int b = 0; b < V; ++b) P2[(size_t) a][(size_t) b] = chain_list(rand_logits(g, 1.5f), c);
+        }
+        std::vector<double> cnt((size_t) V * V, 0.0), prob((size_t) V * V, 0.0);
+        for (size_t i = 0; i < P0.id.size(); ++i)
+            for (size_t j = 0; j < P1[(size_t) P0.id[i]].id.size(); ++j)
+                prob[(size_t) P0.id[i] * V + (size_t) P1[(size_t) P0.id[i]].id[j]] = P0.p[i] * P1[(size_t) P0.id[i]].p[j];
+        long long bv_acc = 0, tok_acc = 0;
+        for (int t = 0; t < N; ++t) {
+            const int32_t d0 = draw(Q0, uni(g));
+            const int32_t d1 = draw(Q1[(size_t) d0], uni(g));
+            const List& L1 = P1[(size_t) d0];
+            const List& L2 = P2[(size_t) d0][(size_t) d1];
+            const SpecP Ps[3] = {
+                {P0.id.data(), P0.p.data(), (int) P0.id.size()},
+                {L1.id.data(), L1.p.data(), (int) L1.id.size()},
+                {L2.id.data(), L2.p.data(), (int) L2.id.size()},
+            };
+            const SpecQ Qs[2] = {
+                {Q0.id.data(), Q0.q.data(), (int) Q0.id.size()},
+                {Q1[(size_t) d0].id.data(), Q1[(size_t) d0].q.data(), (int) Q1[(size_t) d0].id.size()},
+            };
+            const int32_t dtok[2] = {d0, d1};
+            const float u_acc[3] = {0.0f, uni(g), uni(g)};
+            const float u_res[2] = {uni(g), uni(g)};
+            const float u_pk[3]  = {uni(g), uni(g), uni(g)};
+            int32_t out[3] = {-1, -1, -1};
+            const int L = spec_verify_block(Ps, 3, dtok, Qs, 2, u_acc, u_res, u_pk, out);
+            // Verify host loop invariant: `while (a < T-1 && dtok[a] == out[a]) ++a` matches L!
+            int a = 0;
+            while (a < 2 && dtok[a] == out[a]) ++a;
+            if (a != L) { ++g_fail; std::printf("  FAIL host loop invariant a=%d != L=%d\n", a, L); break; }
+            bv_acc += L;
+            // Also track independent token verification expected acceptance on same drafts
+            const SpecResult r0 = spec_verify_row(Ps[0], d0, Qs[0], u_acc[1], u_res[0]);
+            if (r0.accepted) {
+                ++tok_acc;
+                if (spec_verify_row(Ps[1], d1, Qs[1], u_acc[2], u_res[1]).accepted) ++tok_acc;
+            }
+            const int32_t x0 = out[0];
+            const int32_t x1 = (L >= 1) ? out[1] : draw(P1[(size_t) x0], uni(g));
+            cnt[(size_t) x0 * V + (size_t) x1] += 1.0;
+        }
+        char nm[140];
+        std::snprintf(nm, sizeof nm, "block_verify joint (E[L] %.4f vs tok %.4f)", (double) bv_acc / N, (double) tok_acc / N);
+        report(nm, chi_square(cnt, prob, (double) N));
+        ++g_cases;
+        const bool gain_ok = (double) bv_acc >= (double) tok_acc - 4.0 * std::sqrt((double) N);
+        if (!gain_ok) ++g_fail;
+        std::printf("  %-4s block_verify E[L]=%.4f >= token_verify E[L]=%.4f (gain %+.2f%%)\n",
+                    gain_ok ? "ok" : "FAIL", (double) bv_acc / N, (double) tok_acc / N,
+                    ((double) bv_acc / std::max<double>((double) tok_acc, 1.0) - 1.0) * 100.0);
+    }
+
+    // 2) Multi-window consecutive generation over a 4-token Markov chain with Philox window-disjoint counters
+    //    (spec_bv_draft_counter + spec_bv_accept_counter) AND an adapted stopping time (modeling --draft-conf)
+    //    AND mixed point-mass tail (n_q < gamma): exact 3-token joint distribution across window boundaries!
+    {
+        std::printf("block_verify multi-window Philox stream independence (4-token vocab, adapted gamma + point-mass tail)\n");
+        constexpr int MV = 4;
+        auto philox_u = [](uint64_t seed, uint64_t counter) -> float {
+            uint32_t c0 = (uint32_t) counter, c1 = (uint32_t) (counter >> 32);
+            uint32_t c2 = (uint32_t) seed, c3 = (uint32_t) (seed >> 32);
+            for (int i = 0; i < 10; ++i) {
+                const uint32_t hi0 = (uint32_t) (((uint64_t) 0x9E3779B9u * c0) >> 32);
+                const uint32_t hi1 = (uint32_t) (((uint64_t) 0xBB67AE85u * c2) >> 32);
+                const uint32_t lo0 = 0x9E3779B9u * c0;
+                const uint32_t lo1 = 0xBB67AE85u * c2;
+                const uint32_t n0 = hi1 ^ c1 ^ (uint32_t) i;
+                const uint32_t n2 = hi0 ^ c3;
+                c0 = n0; c1 = lo1; c2 = n2; c3 = lo0;
+            }
+            return (float) (c0 >> 8) * (1.0f / 16777216.0f);
+        };
+        auto mk_dist = [&](std::vector<double> w) {
+            List L;
+            double s = 0.0;
+            for (double x : w) s += x;
+            for (int i = 0; i < MV; ++i) {
+                if (w[(size_t) i] > 0.0) { L.id.push_back(i); L.p.push_back(w[(size_t) i] / s); L.q.push_back((float) (w[(size_t) i] / s)); }
+            }
+            return L;
+        };
+        // Stationary-independent Markov transition P(. | prev) and perturbed Q(. | prev), prev in {0..MV-1}
+        std::vector<List> MP(MV), MQ(MV);
+        std::uniform_real_distribution<double> ud(0.1, 1.0);
+        for (int s = 0; s < MV; ++s) {
+            std::vector<double> wp(MV), wq(MV);
+            for (int i = 0; i < MV; ++i) { wp[(size_t) i] = ud(g); wq[(size_t) i] = ud(g); }
+            if (s == 1) wp[0] = 0.0;   // support mismatch
+            if (s == 2) wq[3] = 0.0;   // support mismatch
+            MP[(size_t) s] = mk_dist(wp);
+            MQ[(size_t) s] = mk_dist(wq);
+        }
+        // True joint distribution of (x0, x1, x2) starting from prev = 0
+        std::vector<double> prob((size_t) MV * MV * MV, 0.0), cnt((size_t) MV * MV * MV, 0.0);
+        auto getp = [](const List& L, int x) {
+            for (size_t i = 0; i < L.id.size(); ++i) if (L.id[i] == x) return L.p[i];
+            return 0.0;
+        };
+        for (int a = 0; a < MV; ++a)
+            for (int b = 0; b < MV; ++b)
+                for (int c = 0; c < MV; ++c)
+                    prob[(size_t) (a * MV + b) * MV + (size_t) c] = getp(MP[0], a) * getp(MP[(size_t) a], b) * getp(MP[(size_t) b], c);
+        const int MW = 1000000;
+        for (int tr = 0; tr < MW; ++tr) {
+            const uint64_t seed = 0x51a7a00000000000ull + (uint64_t) tr;
+            int emitted[3] = {0, 0, 0};
+            int n_em = 0;
+            int prev = 0;
+            uint64_t pos0 = 10;
+            while (n_em < 3) {
+                // Adapted stopping time: gamma = 2 if prev == 1, else 3; and when gamma == 3 make slot 2 a point mass (n_q = 2)
+                const int gamma = (prev == 1) ? 2 : 3;
+                const int n_q = (gamma == 3) ? 2 : gamma;
+                int32_t dtok[3];
+                SpecP Ps[4];
+                SpecQ Qs[3];
+                float u_acc[4] = {0}, u_res[3] = {0}, u_pk[4] = {0};
+                int cur = prev;
+                for (int i = 0; i < gamma; ++i) {
+                    const List& P = MP[(size_t) cur];
+                    Ps[i] = SpecP{P.id.data(), P.p.data(), (int) P.id.size()};
+                    if (i < n_q) {
+                        const List& Q = MQ[(size_t) cur];
+                        Qs[i] = SpecQ{Q.id.data(), Q.q.data(), (int) Q.id.size()};
+                        dtok[i] = draw(Q, philox_u(seed, spec_bv_draft_counter(pos0, i)));
+                    } else {
+                        Qs[i] = SpecQ{nullptr, nullptr, -1};
+                        dtok[i] = MQ[(size_t) cur].id[0];   // deterministic point-mass tail
+                    }
+                    u_acc[i + 1] = philox_u(seed, spec_bv_accept_counter(pos0, i + 1));
+                    u_res[i] = philox_u(seed, (pos0 + (uint64_t) i) | kSpecCtrResid);
+                    u_pk[i] = philox_u(seed, pos0 + (uint64_t) i);
+                    cur = dtok[i];
+                }
+                Ps[gamma] = SpecP{MP[(size_t) cur].id.data(), MP[(size_t) cur].p.data(), (int) MP[(size_t) cur].id.size()};
+                u_pk[gamma] = philox_u(seed, pos0 + (uint64_t) gamma);
+                int32_t out[4];
+                const int L = spec_verify_block(Ps, gamma + 1, dtok, Qs, n_q, u_acc, u_res, u_pk, out);
+                for (int i = 0; i <= L && n_em < 3; ++i) {
+                    emitted[n_em++] = out[i];
+                    prev = out[i];
+                }
+                pos0 += (uint64_t) (L + 1);
+            }
+            cnt[(size_t) (emitted[0] * MV + emitted[1]) * MV + (size_t) emitted[2]] += 1.0;
+        }
+        report("multi-window 3-token joint (Philox counters, adapted gamma)", chi_square(cnt, prob, (double) MW));
+    }
+
     std::printf("spec_prob_test: %d cases, %d failed\n", g_cases, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

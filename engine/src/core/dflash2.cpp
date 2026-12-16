@@ -1658,7 +1658,7 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     for (int i = 1; i < 8; ++i) h_meta_[24 + i] = mask_token_;
     if (prob_active_) {
         auto f2i = [](float f) { int32_t i; std::memcpy(&i, &f, 4); return i; };
-        h_meta_[kernels::kDf2SampleMetaOff + 0] = 1;
+        h_meta_[kernels::kDf2SampleMetaOff + 0] = spec_block_verify_env() ? 2 : 1;
         h_meta_[kernels::kDf2SampleMetaOff + 1] = (int32_t) (uint32_t) draft_sp_.seed;
         h_meta_[kernels::kDf2SampleMetaOff + 2] = (int32_t) (uint32_t) (draft_sp_.seed >> 32);
         h_meta_[kernels::kDf2SampleMetaOff + 3] = (int32_t) (uint32_t) s;

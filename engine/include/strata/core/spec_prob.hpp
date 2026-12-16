@@ -37,7 +37,30 @@
 #include <cstdlib>
 #include <cstring>
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define STRATA_SPEC_PROB_HD __host__ __device__
+#else
+#define STRATA_SPEC_PROB_HD
+#endif
+
 namespace strata::core {
+
+/// STRATA_DF2_BLOCK_VERIFY=1 (alias STRATA_SPEC_BLOCK_VERIFY=1): optimal lossless Block Verification
+/// (Sun et al., ICLR 2025, arXiv:2403.10444) for probabilistic speculative verification.  Preserves the exact
+/// joint target distribution P while coupling acceptance across the draft window so surplus likelihood ratio
+/// p(d_t)/q(d_t) > 1 at later positions compensates earlier ratios < 1.  Opt-in in the C++ library (matching
+/// STRATA_DF2_PROB / STRATA_SPEC_PROB so upstream legacy parity tests stay untouched); enabled by default in
+/// MI50 production presets via `DF2_BLOCK_VERIFY=1` (opt-out with `DF2_BLOCK_VERIFY=0`).
+inline bool spec_block_verify_env() {
+    static const bool on = [] {
+        if (const char* e = std::getenv("STRATA_DF2_BLOCK_VERIFY"); e != nullptr && e[0] != '\0')
+            return std::strcmp(e, "0") != 0;
+        if (const char* e = std::getenv("STRATA_SPEC_BLOCK_VERIFY"); e != nullptr && e[0] != '\0')
+            return std::strcmp(e, "0") != 0;
+        return false;
+    }();
+    return on;
+}
 
 /// The default confidence gate tests the drawn token. gated_proposal.hpp carries its admitted
 /// mass and a NULL outcome to the verifier; a failed gate is still a proposal attempt.
@@ -79,6 +102,17 @@ inline constexpr int kSpecQStride = 2 * kSpecQEntries;
 inline constexpr uint64_t kSpecCtrAccept = 1ull << 62;
 inline constexpr uint64_t kSpecCtrResid = 1ull << 63;
 inline constexpr uint64_t kSpecCtrDraft = 1ull << 61;
+inline constexpr uint64_t kSpecCtrBlockVerify = (1ull << 62) | (1ull << 61);
+
+/// Window-disjoint Philox counters for Block Verification: keyed on `(pos0, index)` where `pos0` strictly
+/// increases across windows (each window commits >= 1 token), guaranteeing zero counter reuse between
+/// consecutive windows even when a later draft `d_k` influences stopping at an earlier slot `L < k`.
+STRATA_SPEC_PROB_HD inline constexpr uint64_t spec_bv_accept_counter(uint64_t pos0, int k) {
+    return (((pos0 & ((1ull << 55) - 1)) << 6) | (uint64_t) (k & 63)) | kSpecCtrBlockVerify;
+}
+STRATA_SPEC_PROB_HD inline constexpr uint64_t spec_bv_draft_counter(uint64_t pos0, int i) {
+    return (((pos0 & ((1ull << 57) - 1)) << 4) | (uint64_t) (i & 15)) | kSpecCtrDraft;
+}
 
 /// The post-chain distribution of a row: `n` ids and their probabilities (double, the sampler's own `ex`).
 struct SpecP {
@@ -155,6 +189,111 @@ inline SpecResult spec_verify_row(const SpecP& P, int32_t d, const SpecQ& Q, flo
     }
     if (!(sum > 0.0)) return {d, 1};   // p and q agree everywhere (rounding): the draft is as likely as it can be
     return {spec_pick(SpecP{P.id, P.p, n}, w, sum, u_resid), 0};
+}
+
+/// Optimal lossless Block Verification (Sun et al., ICLR 2025, arXiv:2403.10444) over a verify window of T >= 2
+/// rows (`gamma = T - 1` drafts `dtok[0..gamma-1]`).  `Q[t].n < 0` (or `Q == nullptr` or `t >= n_q`) denotes a
+/// point-mass row at `dtok[t]`.
+///   u_acc[k]   for k = 1..gamma : uniform from spec_bv_accept_counter(pos0, k)
+///   u_resid[k] for k = 0..gamma-1: uniform from (pos0 + k) | kSpecCtrResid
+///   u_pick[t]  for t = 0..gamma  : uniform from (pos0 + t)
+/// Writes all T entries of `out[0..T-1]` so the host's unchanged loop `while (a < T-1 && window[a+1] == out[a]) ++a`
+/// accepts `out[0..L-1] == dtok[0..L-1]` and emits the bonus/replacement token `out[L]`.  Returns L in [0, gamma].
+inline int spec_verify_block(const SpecP* P, int T, const int32_t* dtok, const SpecQ* Q, int n_q,
+                             const float* u_acc, const float* u_resid, const float* u_pick, int32_t* out) {
+    if (T <= 1) {
+        if (T == 1) out[0] = spec_sample(P[0], u_pick[0]);
+        return 0;
+    }
+    const int gamma = T - 1;
+    double c[65];
+    c[0] = 1.0;
+    for (int t = 0; t < gamma; ++t) {
+        const int32_t d = dtok[t];
+        double pd = 0.0;
+        for (int i = 0; i < P[t].n; ++i)
+            if (P[t].id[i] == d) { pd = P[t].p[i]; break; }
+        double qd = -1.0;
+        if (Q != nullptr && t < n_q && Q[t].n >= 0) {
+            for (int j = 0; j < Q[t].n; ++j)
+                if (Q[t].id[j] == d) { qd = (double) Q[t].q[j]; break; }
+        }
+        double r = 0.0;
+        if (pd > 0.0) r = (qd > 0.0) ? (pd / qd) : pd;
+        const double nxt = c[t] * r;
+        c[t + 1] = nxt < 1.0 ? nxt : 1.0;
+    }
+    if ((double) u_acc[gamma] < c[gamma]) {
+        for (int t = 0; t < gamma; ++t) out[t] = dtok[t];
+        out[gamma] = spec_sample(P[gamma], u_pick[gamma]);
+        return gamma;
+    }
+    for (int k = gamma - 1; k >= 0; --k) {
+        const int32_t dk = dtok[k];
+        const double ck = c[k];
+        const int n = P[k].n < 64 ? P[k].n : 64;
+        double qd = -1.0;
+        if (Q != nullptr && k < n_q && Q[k].n >= 0) {
+            for (int j = 0; j < Q[k].n; ++j)
+                if (Q[k].id[j] == dk) { qd = (double) Q[k].q[j]; break; }
+        }
+        const bool point = !(qd > 0.0);
+        double rw[64];
+        double ov_sum = 0.0;
+        double res_sum = 0.0;
+        for (int i = 0; i < n; ++i) {
+            const double cp = ck * P[k].p[i];
+            double qi = 0.0;
+            if (point) {
+                qi = (P[k].id[i] == dk) ? 1.0 : 0.0;
+            } else {
+                for (int j = 0; j < Q[k].n; ++j)
+                    if (Q[k].id[j] == P[k].id[i]) { qi = (double) Q[k].q[j]; break; }
+            }
+            ov_sum += (cp < qi ? cp : qi);
+            const double diff = cp - qi;
+            const double wi = (P[k].id[i] == dk || !(diff > 0.0)) ? 0.0 : diff;
+            rw[i] = wi;
+            res_sum += wi;
+        }
+        bool stop = false;
+        if (k == 0) {
+            stop = true;
+        } else if (res_sum > 0.0) {
+            const double denom = 1.0 - (ov_sum < 1.0 ? ov_sum : 1.0);
+            double beta;
+            if (ck >= 1.0 || !(denom > 0.0)) {
+                beta = 1.0;
+            } else {
+                beta = res_sum / denom;
+                if (beta > 1.0) beta = 1.0;
+            }
+            stop = ((double) u_acc[k] < beta);
+        }
+        if (stop) {
+            for (int t = 0; t < k; ++t) out[t] = dtok[t];
+            if (res_sum > 0.0) {
+                out[k] = spec_pick(SpecP{P[k].id, P[k].p, n}, rw, res_sum, u_resid[k]);
+                for (int t = k + 1; t < T; ++t) out[t] = (t < gamma) ? (dtok[t] == 0 ? 1 : 0) : 0;
+                return k;
+            }
+            double alt_sum = 0.0;
+            for (int i = 0; i < n; ++i) {
+                const double wi = (P[k].id[i] == dk) ? 0.0 : P[k].p[i];
+                rw[i] = wi;
+                alt_sum += wi;
+            }
+            if (alt_sum > 0.0) {
+                out[k] = spec_pick(SpecP{P[k].id, P[k].p, n}, rw, alt_sum, u_resid[k]);
+                for (int t = k + 1; t < T; ++t) out[t] = (t < gamma) ? (dtok[t] == 0 ? 1 : 0) : 0;
+                return k;
+            }
+            out[k] = dk;
+            for (int t = k + 1; t < T; ++t) out[t] = spec_sample(P[t], u_pick[t]);
+            return k;
+        }
+    }
+    return 0;
 }
 
 }  // namespace strata::core

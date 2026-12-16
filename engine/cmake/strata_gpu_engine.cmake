@@ -1087,6 +1087,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(spec_verify_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME spec_verify_parity COMMAND spec_verify_parity)
   set_tests_properties(spec_verify_parity PROPERTIES ENVIRONMENT "STRATA_OLD_SAMPLER=0;STRATA_SAMPLER_ONE_BLOCK=0")
+  add_test(NAME spec_verify_parity_bv COMMAND spec_verify_parity)
+  set_tests_properties(spec_verify_parity_bv PROPERTIES ENVIRONMENT "STRATA_DF2_BLOCK_VERIFY=1;STRATA_OLD_SAMPLER=0;STRATA_SAMPLER_ONE_BLOCK=0")
   # the explicit mu / NULL verifier of the gated proposal (STRATA_SPEC_PROB=1, pick gate) against a CPU oracle
   add_executable(spec_proposal_parity src/kernels/spec_proposal_parity.cpp)
   target_include_directories(spec_proposal_parity PRIVATE ${_strata_gpu_include_directories})

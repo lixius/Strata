@@ -35,10 +35,10 @@
 #    DRAFTING=auto|dflash2|mtp|dual|off (auto 在单路与 P=2/4 档优先启用 DFlash2 q4_0-selq4, 缺失时单路回退 MTP / 多路回退 off;
 #                                        dual/learn 启动引擎原生 --draft auto 双驻 DFlash2+MTP 并在推理中按请求类型 Bandit 自动切换, 仅支持单路 P=1)
 #    DRAFT_RULE=learn|df2|mtp (DRAFTING=dual 下的默认路由规则, 默认 learn; 单请求也可传 draft=mtp|dflash2)  DRAFT_MTP_SPEC=4  DRAFT_LOG=0|1
-#    DF2_MODEL=auto|oceanz|radixark|dari|incoai (auto 优先 OceanZ WiSE-FT 524K DFlash2，缺失时回退 RadixArk 原版)
-#    DF2_PACK_CTR=/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-oceanz.q4_0-selq4.pack (显式指定时优先覆盖 DF2_MODEL)
+#    DF2_MODEL=auto|quantmind|blackwellboy|oceanz|radixark|dari|incoai (auto: sc117/huihui 优先 QuantMind Uncensored-Agent DFlash2，official 优先 OceanZ WiSE-FT 524K，缺失时依次回退 OceanZ -> RadixArk)
+#    DF2_PACK_CTR=/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-quantmind_unc_agent.q4_0-selq4.pack (显式指定时优先覆盖 DF2_MODEL)
 #    DF2_VOCAB_CTR=/work/Strata-data/dflash2/qwen4_vocab_144k.bin (仅 DF2_HEAD=pruned 时生效)
-#    DRAFT_CONF=0.30  DF2_MIN_T=2  DF2_LOOKUP_SKIP=8  DF2_SHADOW_SKIP=8  DF2_ATTN_MODE=causal|noncausal  DF2_PROB=1  DF2_HEAD=native|pruned (默认 native 全量 248K SoA 零漏词最优)
+#    DRAFT_CONF=0.30  DF2_MIN_T=2  DF2_LOOKUP_SKIP=8  DF2_SHADOW_SKIP=8  DF2_ATTN_MODE=causal|noncausal  DF2_PROB=1  DF2_PROB_DT=0.75  DF2_BLOCK_VERIFY=1  DF2_HEAD=native|pruned (默认 native 全量 248K SoA 零漏词最优)
 #    DF2_BYPASS=1 (推理中无损 EWMA 自动旁路: DFlash2 <-> 纯 T=1 切换, 高熵散文跳过草稿以 T=1 满速解码并定期探针恢复)  DF2_LOG_MIB=512 (DFlash2 环日志内存预算)
 #    SPEC=8 (DFlash2/dual 默认 8, MTP-1207 默认 4)  SPEC_COST=0|1 (MTP/dual 默认 1)  SPEC_PROB=0|1 (MTP/dual 默认 1, 非贪心无损采样)  SPEC_MIN_P=""  MTP_Q4=""  HC_Q8_MODE=4|1|2
 #    VISION=cpu|off (默认 cpu: 0 显存占用, 需存在 mmproj-Qwen4-35B-A3B-BF16.gguf 与 strata-vision)  VISION_THREADS=18  VISION_MAX_TOKENS=1024
@@ -322,24 +322,28 @@ case "$EXPERT_RAM_MODE" in
 esac
 NR_HUGEPAGES="${NR_HUGEPAGES:-auto}"
 
-# Speculative drafting: auto prefers OceanZ WiSE-FT DFlash2 (q4_0-selq4) when present, falling back to RadixArk DFlash2, then embedded blk.40 MTP (695 MiB)
+# Speculative drafting: auto prefers QuantMind Uncensored-Agent DFlash2 for abliterated models (sc117/huihui) and OceanZ WiSE-FT for official, falling back to OceanZ -> RadixArk -> embedded blk.40 MTP (695 MiB)
 DRAFTING="${DRAFTING:-auto}"
 DF2_MODEL="${DF2_MODEL:-auto}"
 if [[ -z "${DF2_PACK_CTR:-}" ]]; then
   case "$DF2_MODEL" in
     auto)
-      if [[ "$ACTION" == "start" ]] && docker exec "$CTR_NAME" test -f /work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-oceanz.q4_0-selq4.pack 2>/dev/null; then
+      if [[ "$ACTION" == "start" ]] && [[ "$MODEL" == "sc117" || "$MODEL" == "huihui" ]] && docker exec "$CTR_NAME" test -f /work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-quantmind_unc_agent.q4_0-selq4.pack 2>/dev/null; then
+        DF2_PACK_CTR="/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-quantmind_unc_agent.q4_0-selq4.pack"
+      elif [[ "$ACTION" == "start" ]] && docker exec "$CTR_NAME" test -f /work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-oceanz.q4_0-selq4.pack 2>/dev/null; then
         DF2_PACK_CTR="/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-oceanz.q4_0-selq4.pack"
       else
         DF2_PACK_CTR="/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack"
       fi
       ;;
+    quantmind|quantmind_unc|quantmind_unc_agent) DF2_PACK_CTR="/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-quantmind_unc_agent.q4_0-selq4.pack" ;;
+    blackwellboy|blackwellboy_be)              DF2_PACK_CTR="/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-blackwellboy_be.q4_0-selq4.pack" ;;
     oceanz)    DF2_PACK_CTR="/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-oceanz.q4_0-selq4.pack" ;;
     radixark)  DF2_PACK_CTR="/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack" ;;
     dari|dari_agent) DF2_PACK_CTR="/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-dari_agent.q4_0-selq4.pack" ;;
     incoai)    DF2_PACK_CTR="/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-incoai.q4_0-selq4.pack" ;;
     *)
-      echo "Unknown DF2_MODEL: '$DF2_MODEL' (valid: auto, oceanz, radixark, dari, incoai)" >&2
+      echo "Unknown DF2_MODEL: '$DF2_MODEL' (valid: auto, quantmind, blackwellboy, oceanz, radixark, dari, incoai)" >&2
       exit 1 ;;
   esac
 fi
@@ -350,6 +354,8 @@ DF2_LOOKUP_SKIP="${DF2_LOOKUP_SKIP:-8}"
 DF2_SHADOW_SKIP="${DF2_SHADOW_SKIP:-8}"
 DF2_ATTN_MODE="${DF2_ATTN_MODE:-causal}"
 DF2_PROB="${DF2_PROB:-1}"
+DF2_PROB_DT="${DF2_PROB_DT:-0.75}"
+DF2_BLOCK_VERIFY="${DF2_BLOCK_VERIFY:-1}"
 DF2_HEAD="${DF2_HEAD:-native}"
 SPEC_MIN_P="${SPEC_MIN_P:-}"
 SPEC_PROB="${SPEC_PROB:-}"
@@ -817,6 +823,8 @@ env = {
     "STRATA_MTP_FULL_HEAD": "1",
     "STRATA_DF2_HEAD": "$ACTIVE_DF2_HEAD",
     "STRATA_DF2_PROB": "$DF2_PROB",
+    "STRATA_DF2_PROB_DT": "$DF2_PROB_DT",
+    "STRATA_DF2_BLOCK_VERIFY": "$DF2_BLOCK_VERIFY",
     "STRATA_DF2_MIN_T": "$DF2_MIN_T",
     "STRATA_DF2_LOOKUP_SKIP": "$DF2_LOOKUP_SKIP",
     "STRATA_DF2_SHADOW_SKIP": "$DF2_SHADOW_SKIP",

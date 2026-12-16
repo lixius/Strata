@@ -13773,9 +13773,10 @@ int main(int argc, char** argv) {
                              df2_chain ? (std::string("; layer split: the drafter is on CUDA") + std::to_string(df2.device()) + " (" + (df2_on_last ? "last" : "first") +
                                           " stage), the other stages' taps are gathered onto it").c_str() : "");
                 if (strata::core::Dflash2Drafter::prob_env())
-                    std::fprintf(stderr, "strata serve: DFlash2 lossless selector rejection sampling ON (STRATA_DF2_PROB=1, dt=%.2f, min_temp=%.2f, conf=%.2f)\n",
+                    std::fprintf(stderr, "strata serve: DFlash2 lossless selector rejection sampling ON (STRATA_DF2_PROB=1, dt=%.2f, min_temp=%.2f, conf=%.2f, block_verify=%d)\n",
                                  strata::core::Dflash2Drafter::prob_temp_scale(), strata::core::Dflash2Drafter::prob_min_temp(),
-                                 strata::core::Dflash2Drafter::prob_conf_override() >= 0.0 ? strata::core::Dflash2Drafter::prob_conf_override() : o.draft_conf);
+                                 strata::core::Dflash2Drafter::prob_conf_override() >= 0.0 ? strata::core::Dflash2Drafter::prob_conf_override() : o.draft_conf,
+                                 strata::core::spec_block_verify_env() ? 1 : 0);
                 if (const auto bc = strata::spec::df2_bypass_config_from_env(); bc.enabled)
                     std::fprintf(stderr, "strata serve: DFlash2 lossless EWMA auto-bypass ON (STRATA_DF2_BYPASS=1, min_tpr=%.2f, consec=%d, probe=%d..%d, alpha=%.2f)\n",
                                  bc.min_tpr, bc.consec, bc.probe_every, bc.probe_max, bc.alpha);

@@ -212,36 +212,68 @@ int main(int argc, char** argv) {
                 check(cudaDeviceSynchronize(), "sync");
                 int out[kMaxT];
                 check(cudaMemcpy(out, d_out, (size_t) T * sizeof(int), cudaMemcpyDeviceToHost), "down");
-                for (int t = 0; t < T; ++t) {
-                    const uint64_t pos = p.counter + (uint64_t) t;
-                    const SpecP sp{P[(size_t) t].id.data(), P[(size_t) t].p.data(), (int) P[(size_t) t].id.size()};
-                    int32_t want;
-                    if (t == T - 1) {
-                        want = strata::core::spec_sample(sp, host_philox_uniform(p.seed, pos));
-                        ++plain;
-                    } else {
-                        SpecQ sq{nullptr, nullptr, -1};
-                        if (t < n_q) sq = SpecQ{Q[(size_t) t].id.data(), Q[(size_t) t].pf.data(), (int) Q[(size_t) t].id.size()};
-                        const auto r = strata::core::spec_verify_row(sp, dtok[(size_t) t], sq,
-                                                                     host_philox_uniform(p.seed, pos | strata::core::kSpecCtrAccept),
-                                                                     host_philox_uniform(p.seed, pos | strata::core::kSpecCtrResid));
-                        want = r.token;
-                        (r.accepted ? accepted : rejected) += 1;
-                        qrows_total += t < n_q;
+                const bool bv_active = strata::core::spec_block_verify_env() && T > 1 && n_q > 0;
+                if (bv_active) {
+                    SpecP Ps[kMaxT];
+                    SpecQ Qs[kMaxT];
+                    float u_acc[kMaxT] = {}, u_res[kMaxT] = {}, u_pk[kMaxT] = {};
+                    for (int t = 0; t < T; ++t) {
+                        Ps[t] = SpecP{P[(size_t) t].id.data(), P[(size_t) t].p.data(), (int) P[(size_t) t].id.size()};
+                        u_pk[t] = host_philox_uniform(p.seed, p.counter + (uint64_t) t);
+                        if (t < T - 1) {
+                            Qs[t] = (t < n_q)
+                                ? SpecQ{Q[(size_t) t].id.data(), Q[(size_t) t].pf.data(), (int) Q[(size_t) t].id.size()}
+                                : SpecQ{nullptr, nullptr, -1};
+                            u_acc[t + 1] = host_philox_uniform(p.seed, strata::core::spec_bv_accept_counter(p.counter, t + 1));
+                            u_res[t] = host_philox_uniform(p.seed, (p.counter + (uint64_t) t) | strata::core::kSpecCtrResid);
+                            qrows_total += t < n_q;
+                        }
                     }
-                    ++rows;
-                    if (out[t] != want) {
-                        if (++bad <= 10)
-                            std::printf("MISMATCH nv %d T %d row %d: kernel %d host %d (draft %d, n_q %d, top_k %d top_p %.2f min_p %.2f temp %.1f%s)\n",
-                                        nv, T, t, out[t], want, t < T - 1 ? dtok[(size_t) t] : -1, n_q, p.top_k, p.top_p, p.min_p,
-                                        p.temperature, pen ? " penalties" : "");
+                    int32_t want[kMaxT];
+                    const int L = strata::core::spec_verify_block(Ps, T, dtok.data(), Qs, n_q, u_acc, u_res, u_pk, want);
+                    accepted += L;
+                    if (L < T - 1) ++rejected; else ++plain;
+                    for (int t = 0; t < T; ++t) {
+                        ++rows;
+                        if (out[t] != want[t]) {
+                            if (++bad <= 10)
+                                std::printf("MISMATCH [BV] nv %d T %d row %d (L=%d): kernel %d host %d (draft %d, n_q %d, top_k %d top_p %.2f min_p %.2f temp %.1f%s)\n",
+                                            nv, T, t, L, out[t], want[t], t < T - 1 ? dtok[(size_t) t] : -1, n_q, p.top_k, p.top_p, p.min_p,
+                                            p.temperature, pen ? " penalties" : "");
+                        }
+                    }
+                } else {
+                    for (int t = 0; t < T; ++t) {
+                        const uint64_t pos = p.counter + (uint64_t) t;
+                        const SpecP sp{P[(size_t) t].id.data(), P[(size_t) t].p.data(), (int) P[(size_t) t].id.size()};
+                        int32_t want;
+                        if (t == T - 1) {
+                            want = strata::core::spec_sample(sp, host_philox_uniform(p.seed, pos));
+                            ++plain;
+                        } else {
+                            SpecQ sq{nullptr, nullptr, -1};
+                            if (t < n_q) sq = SpecQ{Q[(size_t) t].id.data(), Q[(size_t) t].pf.data(), (int) Q[(size_t) t].id.size()};
+                            const auto r = strata::core::spec_verify_row(sp, dtok[(size_t) t], sq,
+                                                                         host_philox_uniform(p.seed, pos | strata::core::kSpecCtrAccept),
+                                                                         host_philox_uniform(p.seed, pos | strata::core::kSpecCtrResid));
+                            want = r.token;
+                            (r.accepted ? accepted : rejected) += 1;
+                            qrows_total += t < n_q;
+                        }
+                        ++rows;
+                        if (out[t] != want) {
+                            if (++bad <= 10)
+                                std::printf("MISMATCH nv %d T %d row %d: kernel %d host %d (draft %d, n_q %d, top_k %d top_p %.2f min_p %.2f temp %.1f%s)\n",
+                                            nv, T, t, out[t], want, t < T - 1 ? dtok[(size_t) t] : -1, n_q, p.top_k, p.top_p, p.min_p,
+                                            p.temperature, pen ? " penalties" : "");
+                        }
                     }
                 }
             }
         }
     }
-    std::printf("spec_verify_parity: %lld rows (%lld drafts kept, %lld rejected, %lld plain last rows, %lld with a q list): %lld mismatches\n",
-                rows, accepted, rejected, plain, qrows_total, bad);
+    std::printf("spec_verify_parity (block_verify=%d): %lld rows (%lld drafts kept, %lld rejected, %lld plain/full, %lld with a q list): %lld mismatches\n",
+                strata::core::spec_block_verify_env() ? 1 : 0, rows, accepted, rejected, plain, qrows_total, bad);
     cudaFree(d_logits); cudaFree(d_out); cudaFree(d_hist); cudaFree(d_dtok); cudaFree(d_q);
     return bad == 0 ? 0 : 1;
 }
