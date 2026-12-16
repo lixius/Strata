@@ -46,7 +46,8 @@ __global__ void __launch_bounds__(512, 2) gfx906_ple_gate_norm_kernel(
     float* __restrict__ gated_out, float* __restrict__ norm_out) {
     static_assert(N % 4 == 0, "gfx906_ple_gate_norm_kernel requires N % 4 == 0");
     constexpr int ITERS = (N + 2047) / 2048;   // 1 for q4_lite (N=2048), 2 for flash_next (N=2560)
-    __shared__ float s_w[2][8];
+    // Separate wave-reduction slots per phase prevent LDS WAR races without extra barriers.
+    __shared__ float s_wk[8], s_wq[8], s_wd[8], s_wg[8];
     const int row = (int) blockIdx.x;
     const int tok = row / H;
     const int h = row % H;
@@ -70,11 +71,11 @@ __global__ void __launch_bounds__(512, 2) gfx906_ple_gate_norm_kernel(
     }
     pk = ple906_w64_sum(pk);
     pq = ple906_w64_sum(pq);
-    if (lane == 0) { s_w[0][wave] = pk; s_w[1][wave] = pq; }
+    if (lane == 0) { s_wk[wave] = pk; s_wq[wave] = pq; }
     __syncthreads();
     float tk = 0.0f, tq = 0.0f;
 #pragma unroll
-    for (int w = 0; w < 8; ++w) { tk += s_w[0][w]; tq += s_w[1][w]; }
+    for (int w = 0; w < 8; ++w) { tk += s_wk[w]; tq += s_wq[w]; }
     const float sk = rsqrtf(tk * (1.0f / (float) N) + NG_RMS_EPS);
     const float sq = rsqrtf(tq * (1.0f / (float) N) + NG_RMS_EPS);
 
@@ -91,11 +92,11 @@ __global__ void __launch_bounds__(512, 2) gfx906_ple_gate_norm_kernel(
         }
     }
     const float pd = ple906_w64_sum(dot_local);
-    if (lane == 0) s_w[0][wave] = pd;
+    if (lane == 0) s_wd[wave] = pd;
     __syncthreads();
     float sum_dot = 0.0f;
 #pragma unroll
-    for (int w = 0; w < 8; ++w) sum_dot += s_w[0][w];
+    for (int w = 0; w < 8; ++w) sum_dot += s_wd[w];
     const float s = sum_dot * (1.0f / sqrtf((float) N));
     const float mag = sqrtf(fmaxf(fabsf(s), 1e-6f));
     const float sign = float((s > 0.0f) - (s < 0.0f));
@@ -115,11 +116,11 @@ __global__ void __launch_bounds__(512, 2) gfx906_ple_gate_norm_kernel(
         }
     }
     pg = ple906_w64_sum(pg);
-    if (lane == 0) s_w[0][wave] = pg;
+    if (lane == 0) s_wg[wave] = pg;
     __syncthreads();
     float tg = 0.0f;
 #pragma unroll
-    for (int w = 0; w < 8; ++w) tg += s_w[0][w];
+    for (int w = 0; w < 8; ++w) tg += s_wg[w];
     const float sg = rsqrtf(tg * (1.0f / (float) N) + NG_RMS_EPS);
 #pragma unroll
     for (int it = 0; it < ITERS; ++it) {

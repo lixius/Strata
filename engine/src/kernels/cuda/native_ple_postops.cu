@@ -397,7 +397,4 @@ void native_ple_postops_slots_snap(float* key, float* hidden, const float* value
     history_slots_snap_kernel<<<dim3(D / 256, unsigned(groups.n)), 256, 0, st>>>(groups, query_norm, snap);
     launch_check();
 }
-#if defined(STRATA_HIP_GFX906)
-#include "gfx906_ple_postops.cuh"
-#endif
 } // namespace strata::kernels

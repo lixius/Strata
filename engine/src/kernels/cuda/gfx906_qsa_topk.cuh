@@ -478,13 +478,13 @@ __global__ void __launch_bounds__(NT) gfx906_qsa_topk_kernel(
             if (t == 0) { s_cnt = n_gt; s_eq_cells = 0; }
             __syncthreads();
             for (int64_t base = 0; base < nb; base += NT) {
+                const int cur_cnt = s_cnt;
+                const int cur_cells = s_eq_cells;
                 const int64_t b = base + t;
                 const int w = b < nb ? weight(b) : 0;
                 const bool is_eq = w > 0 && order_key(sc[b]) == lb;
                 const int pos = qsa906_cta_exc_scan<NT>(is_eq ? 1 : 0, s_w, t);
                 const int c_exc = qsa906_cta_exc_scan<NT>(is_eq ? w : 0, s_w, t);
-                const int cur_cnt = s_cnt;
-                const int cur_cells = s_eq_cells;
                 if (is_eq && cur_cells + c_exc < eq_budget && cur_cnt + pos < TS_CAP)
                     sm.cand.idx[cur_cnt + pos] = ((uint32_t) b << 1) | 0u;
                 if (t == NT - 1) {
