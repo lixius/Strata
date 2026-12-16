@@ -1,0 +1,63 @@
+{
+  "short_greedy": {
+    "wall_s": 0.9722583498805761,
+    "prompt_tokens": 35,
+    "completion_tokens": 192,
+    "text_head": "The user wants a concise explanation of quicksort in 4 bullet points. Let me make it accurate and tight.\n\nKey elements:\n1. Pick a pivot element from the array.\n2. Partition: rearrange so elements smaller than pivot go left, larger go right;"
+  },
+  "short_greedy_text": "The user wants a concise explanation of quicksort in 4 bullet points. Let me make it accurate and tight.\n\nKey elements:\n1. Pick a pivot element from the array.\n2. Partition: rearrange so elements smaller than pivot go left, larger go right; pivot lands in final sorted position.\n3. Recursively apply to the sub-arrays left and right of the pivot.\n4. Base case: subarrays of size 0 or 1 are already sorted; average O(n log n), worst case O(n²) if pivots are consistently bad (mitigated by randomization/median-of-three, introsort).\n\nKeep it concise as requested.**Quicksort in 4 steps:**\n\n- **Choose a pivot** — select one element from the array (via first/last element, random, or median-of-three) to serve as the comparison benchmark.\n\n- **Partition** — rearr",
+  "short_t10": {
+    "wall_s": 2.5100481999106705,
+    "prompt_tokens": 34,
+    "completion_tokens": 384,
+    "text_head": "The user wants a detailed comparison of TCP and QUIC congestion control. This is a technical question. Let me think about what I know.\n\nThe question is somewhat ambiguous: are they asking about the algorithms themselves (Reno/CUBIC/BBR for "
+  },
+  "ctx18k_g0": {
+    "wall_s": 10.90233511920087,
+    "prompt_tokens": 19760,
+    "completion_tokens": 256,
+    "text_head": "The document repeats five distinct themes (DOC18K-A through E) cyclically. Summarize them.**Summary of the five recurring architectural themes**\n\nThe document cycles repeatedly through five distinct technical passages (labeled DOC18K-A thro"
+  },
+  "ctx18k_g1": {
+    "wall_s": 11.165816328953952,
+    "prompt_tokens": 19761,
+    "completion_tokens": 256,
+    "text_head": "The user asks to explain how Vega20 wavefront scheduling interacts with sparse attention top-k gathering. The document is highly repetitive — 5 unique facts (DOC18K-A through E) repeated many times. I should answer using the content availab"
+  },
+  "ctx18k_g2": {
+    "wall_s": 11.270217563956976,
+    "prompt_tokens": 19760,
+    "completion_tokens": 256,
+    "text_head": "The user asks to explain how speculative decoding and MoE routing affect HBM2 bandwidth utilization. The document is a repeated set of 5 facts. I should answer using the document content (DOC18K-C and DOC18K-D, plus DOC18K-A for HBM2 channe"
+  },
+  "ctx18k_g3": {
+    "wall_s": 11.412105202907696,
+    "prompt_tokens": 19760,
+    "completion_tokens": 256,
+    "text_head": "The user asks to summarize the persistent conversation cache tiering strategy (DOC18K-E) in 4 concise sentences. The content is repeated many times. Just summarize.\n\nI should note the content is identical across sections. Provide 4 sentence"
+  },
+  "ctx72k_t1": {
+    "wall_s": 40.69500909605995,
+    "prompt_tokens": 79015,
+    "completion_tokens": 320,
+    "text_head": "The document is a repeating cycle of 5 sections (A–E), repeated 213 times. I need to summarize the five technical themes in detail. Let me identify them and elaborate.\n\nThemes:\nA: GPU microarchitecture — wavefront scheduling, register file "
+  },
+  "ctx72k_t2": {
+    "wall_s": 3.170964111108333,
+    "prompt_tokens": 79359,
+    "completion_tokens": 320,
+    "text_head": "The user asks how the five mechanisms interact under memory bandwidth constraints. I should give a substantive technical answer, drawing on the five themes: (A) GPU microarchitecture / wavefront scheduling / memory-level parallelism; (B) sp"
+  },
+  "ctx150k_t1": {
+    "wall_s": 87.78835265594535,
+    "prompt_tokens": 168764,
+    "completion_tokens": 320,
+    "text_head": "The user wants key architectural tradeoffs described across the sections. The document is highly repetitive — 5 distinct document IDs (A–E) cycling. So I should synthesize the five unique content pieces and extract tradeoffs.\n\nLet me identi"
+  },
+  "ctx150k_t2": {
+    "wall_s": 2.7839762810617685,
+    "prompt_tokens": 169110,
+    "completion_tokens": 320,
+    "text_head": "The user is asking a question that requires reasoning about the five document snippets. At 150K context length, which bottleneck dominates?\n\nLet me think about this. The documents describe:\n- GPU microarchitecture (Vega20, LDS 64KiB, L2 8Mi"
+  }
+}

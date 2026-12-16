@@ -1,0 +1,85 @@
+{
+  "pair1_t10": {
+    "wall_s": 4.209730867994949,
+    "total_completion_tokens": 768,
+    "agg_tok_s": 182.43446530960549,
+    "reqs": [
+      {
+        "wall_s": 4.20438675605692,
+        "prompt_tokens": 36,
+        "completion_tokens": 384,
+        "text_head": "The user wants a complete Python asyncio worker pool with backpressure and graceful shutdown. Let me write a well-designed implementation.\n\nKey components:\n1. Worker pool with N workers consuming from a queue\n2. Backpressure — bounded queue"
+      },
+      {
+        "wall_s": 4.100031150039285,
+        "prompt_tokens": 36,
+        "completion_tokens": 384,
+        "text_head": "The user asks for an explanation of the mathematical intuition behind FlashAttention and online softmax rescaling. This is a technical ML/systems question. I should give a thorough, well-organized explanation covering:\n\n1. The problem: soft"
+      }
+    ],
+    "texts": []
+  },
+  "pair2_t10": {
+    "wall_s": 4.532956114970148,
+    "total_completion_tokens": 768,
+    "agg_tok_s": 169.42586262056892,
+    "reqs": [
+      {
+        "wall_s": 4.180653453106061,
+        "prompt_tokens": 43,
+        "completion_tokens": 384,
+        "text_head": "The user wants a lock-free ring buffer in C++20 with acquire-release ordering, and an explanation of every barrier (memory ordering constraint). Let me write a solid single-producer single-consumer (SPSC) ring buffer, which is the canonical"
+      },
+      {
+        "wall_s": 4.532227138057351,
+        "prompt_tokens": 42,
+        "completion_tokens": 384,
+        "text_head": "The user wants a technical comparison of B-trees, LSM-trees, and learned indexes for write-heavy NVMe workloads. This is a systems/database internals question. Let me give a thorough, accurate technical answer.\n\nKey dimensions to consider:\n"
+      }
+    ],
+    "texts": []
+  },
+  "pair3_greedy": {
+    "wall_s": 2.5120431578252465,
+    "total_completion_tokens": 512,
+    "agg_tok_s": 203.81815431994977,
+    "reqs": [
+      {
+        "wall_s": 2.5116877648979425,
+        "prompt_tokens": 44,
+        "completion_tokens": 256,
+        "text_head": "The user asks about architectural differences between GCN5 (gfx906, i.e., Vega-based CDNA/GCN5th gen) and RDNA3 (gfx1100) wave execution. Let me give a solid technical answer.\n\nKey differences:\n\n1. **Wavefront size**: GCN5 (gfx906) supports"
+      },
+      {
+        "wall_s": 2.3886378321330994,
+        "prompt_tokens": 39,
+        "completion_tokens": 256,
+        "text_head": "The user wants a derivation of time and space complexity of merge sort and heapsort, step by step. I should give a rigorous derivation: recurrences, master theorem / recursion tree, and space analysis (auxiliary space, recursion stack). Let"
+      }
+    ],
+    "texts": [
+      "The user asks about architectural differences between GCN5 (gfx906, i.e., Vega-based CDNA/GCN5th gen) and RDNA3 (gfx1100) wave execution. Let me give a solid technical answer.\n\nKey differences:\n\n1. **Wavefront size**: GCN5 (gfx906) supports wave32 and wave64 (wave64 native, wave32 via WWM — wave mode). RDNA3 supports wave32 and wave64, but RDNA3's wave64 is implemented as dual-issue of two wave32 (actually RDNA3 has native wave32 execution; wave64 is emulated by pairing). Actually RDNA1/2/3 have wave32 native and wave64 as \"double-width\" mode where two wave32 slots are combined. RDNA3 also has wave32-only mode.\n\n2. **Wavefront occupancy / scheduling**: GCN5 has 10 SIMD units per CU, each with 16 lanes (SIMD16), 4 wavefronts per SIMD (wave64 = 4 waves in flight per SIMD). RDNA3 has 4 SIMDs per CU, each",
+      "The user wants a derivation of time and space complexity of merge sort and heapsort, step by step. I should give a rigorous derivation: recurrences, master theorem / recursion tree, and space analysis (auxiliary space, recursion stack). Let me be thorough and clear.\n\nLet me structure:\n\n1. Preliminaries: definitions, assumptions (comparison-based, RAM model), notation.\n2. Merge sort:\n   - Algorithm description (pseudocode).\n   - Time: recurrence T(n) = 2T(n/2) + Θ(n). Solve by recursion tree, substitution, master theorem. Also exact constant derivation: number of comparisons.\n   - Best/worst/average all Θ(n log n).\n   - Space: in-place merge vs. auxiliary array. Standard: Θ(n) auxiliary for the buffer + Θ(log n) recursion stack → Θ(n). Bottom-up variant avoids recursion stack but still Θ(n). In-place merge sort (OTIS, Wikidata) O(1) extra but more complex.\n3. Heapsort:\n   - Algorithm: build heap, extract-max loop.\n   - Build heap cost: derive Θ(n) via sum over heights: Σ_{h=0}^{log"
+    ]
+  },
+  "pair4_42k_t10": {
+    "wall_s": 55.49955036910251,
+    "total_completion_tokens": 512,
+    "agg_tok_s": 9.225299963601843,
+    "reqs": [
+      {
+        "wall_s": 55.49851174093783,
+        "prompt_tokens": 46344,
+        "completion_tokens": 256,
+        "text_head": "The user asks to explain memory hierarchy tradeoffs mentioned in the text. The text is highly repetitive — 617 sections cycling through 5 templates (A–E). I should explain the memory hierarchy tradeoffs described in these five themes, and n"
+      },
+      {
+        "wall_s": 45.49161000805907,
+        "prompt_tokens": 46343,
+        "completion_tokens": 256,
+        "text_head": "The user asks to explain the caching and speculative decoding tradeoffs mentioned in the sections. Let me answer based on Section E (persistent conversation caches) and Section C (speculative decoding), plus context from other sections (spa"
+      }
+    ],
+    "texts": []
+  }
+}
