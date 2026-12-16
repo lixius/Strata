@@ -1199,6 +1199,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slot_groups_mul
 
 #if defined(STRATA_HIP_GFX906)
 #include "gfx906_qsa_select.cuh"
+#include "gfx906_qsa_topk.cuh"
 #endif
 
 #if defined(__HIPCC__)
@@ -2014,7 +2015,7 @@ bool qsa_block_scores_slots(const float* const* pooled, const float* const* dead
     }
 #if defined(STRATA_HIP_GFX906)
     if (qsa_scores_gfx906_on()) {
-        gfx906_qsa_block_scores_slots_kernel<<<dim3(240, (unsigned) nq), SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
+        gfx906_qsa_block_scores_slots_kernel<<<dim3(QSA906_SC_CTAS, (unsigned) nq), QSA906_SC_WARPS * 32, 0, (cudaStream_t) stream>>>(
             keys, q_idx, steps, max_blocks, scores, scores_early_exit());
     } else
 #endif
@@ -2056,7 +2057,7 @@ bool qsa_block_scores_slot_groups(const QsaScoreGroups& groups, const float* q_i
     } else {
 #if defined(STRATA_HIP_GFX906)
         if (qsa_scores_gfx906_on()) {
-            gfx906_qsa_block_scores_slot_groups_kernel<<<dim3(240u, (unsigned) groups.ng), SCORE_WARPS * 32, 0, st>>>(
+            gfx906_qsa_block_scores_slot_groups_kernel<<<dim3(QSA906_SC_CTAS, (unsigned) groups.ng), QSA906_SC_WARPS * 32, 0, st>>>(
                 groups, q_idx, steps, max_blocks, scores, scores_early_exit());
         } else
 #endif
@@ -2240,7 +2241,7 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
         }
 #if defined(STRATA_HIP_GFX906)
         if (qsa_scores_gfx906_on()) {
-            gfx906_qsa_block_scores_multi_kernel<<<240, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
+            gfx906_qsa_block_scores_multi_kernel<<<QSA906_SC_CTAS, QSA906_SC_WARPS * 32, 0, (cudaStream_t) stream>>>(
                 pooled, dead, q_idx, steps, (int) nq, max_blocks, scores, scores_early_exit());
         } else
 #endif
@@ -2324,7 +2325,7 @@ void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const i
     static const bool early = [] { const char* v = std::getenv("STRATA_QSA_EARLY_EXIT"); return v == nullptr || std::atoi(v) != 0; }();
 #if defined(STRATA_HIP_GFX906)
     if (qsa_scores_gfx906_on()) {
-        gfx906_qsa_block_scores_rows_kernel<<<240, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
+        gfx906_qsa_block_scores_rows_kernel<<<QSA906_SC_CTAS, QSA906_SC_WARPS * 32, 0, (cudaStream_t) stream>>>(
             q_idx, steps, (int) nq, max_blocks, scores, early, rows);
     } else
 #endif
@@ -3064,6 +3065,18 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     }();
     if (cluster && !old && nq <= CL_MAXQ && qsa_block_topk_cluster(scores, steps, nq, max_blocks, cap, s, ids, stream))
         return;
+#endif
+#if defined(STRATA_HIP_GFX906)
+    // Stage Q4-11: single-launch adaptive Wave64 Top-K (0 global scratch, 100% bit-exact to qsa_block_topk_ref).
+    // Opt-out: STRATA_QSA_TOPK_GFX906=0 or STRATA_TOPK_OLD=1.
+    if (!old && s.idx_block == R && nq <= 65535 &&
+        cap >= qsa_selection_width(kTopkMaxCells, s) && qsa_topk_gfx906_on()) {
+        gfx906_qsa_topk_kernel<1024><<<(unsigned) nq, 1024, 0, (cudaStream_t) stream>>>(
+            scores, steps, max_blocks, cap, ids);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk (gfx906): %s\n", cudaGetErrorString(e)); std::exit(1); }
+        return;
+    }
 #endif
     // Multi-CTA split decode top-k (Turing & opt-in HIP STRATA_TOPK_SPLIT=1): the same ids
     if (!old && active_blocks <= 0 && max_blocks >= 16384 && s.idx_block == R &&
