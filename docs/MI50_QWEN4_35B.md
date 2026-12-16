@@ -536,7 +536,10 @@ API_KEY="your-secret" ./deploy/mi50/strata-qwen4-35b.sh -H 0.0.0.0 -p 8082 -d
 10. **无损 `BF16` Engram (`40.96 GB`) 与 Linux `mlock` 缺页空洞修复**：
     - **根因**：`engine/src/kernels/ngram.cpp` 原先在未设 `VM_LOCKED` 时先用 16 线程遍历预热 38.2 GiB 文件再调 `mlock()`，在宿主机页缓存较满时会触发 `kswapd` 提前回收前 90% 区域的 64K/128K folio，而 `mlock()` 内部 `__mm_populate(..., ignore_errors=1)` 未能全部补回，导致线上推理每次请求持续产生数百 MB NVMe major page faults（累计 `2.2 GB` / `27,293` faults）。
     - **修复**：调整为先提升 `RLIMIT_MEMLOCK` 软上限 -> `mlock2(..., MLOCK_ONFAULT)`（可由 `STRATA_PLE_MLOCK_ONFAULT=0` 回退）抢先对整个 VMA 上锁 -> 16 线程并行摸页（每页直进 unevictable LRU）-> 升级 `mlock()` 并执行 `mincore()` 全量 100% 校验与缺失页自动补洞；同时在 `deploy/mi50/strata-qwen4-35b.sh` 增加 `PLE_MODE=auto|q8|bf16|shard2`（`PLE_MODE=bf16` 自动选中 `Qwen4-35B-A3B-engram-BF16.gguf`、使用独立 SSD 缓存分桶 `qwen4-<model>-<quant>-engram-bf16` 并默认收紧 `CONV_CACHE_MIB=24576`）。
-    - **实测验证**：重启后 `PLE table locked in RAM in 1.7 s`，`mincore` 实测 `10,000,225 / 10,000,225` 页 **100.0000% 常驻（`0.00 MiB` 缺失）**，连续实测请求全部 **`0.0 MB from storage (0 major faults)`**，剩余显存维持 `1,519 MiB`，原 `Q8_0` 285 条 SSD 会话缓存池（`59,350 MiB`）完整保留。
+    - **实测验证**：重启后 `PLE table locked in RAM in 1.7 s`，`mincore` 实测 `10,000,225 / 10,000,225` 页 **100.0000% 常驻（`0.00 MiB` 缺失）**，`smaps` `Rss = Locked = Size = 40,000,900 kB`，连续实测请求（含 10K 冷 Prompt）全部 **`0.0 MB from storage (0 major faults)`**，原 `Q8_0` 285 条 SSD 会话缓存池（`59,350 MiB`）完整保留。
+    - **上游精选补丁移植**（`a16119dac` + `83de0012c`/`feaf8513e` 精简切片）：
+      - `terminal/serve/frontend.py`：修复思考末尾紧贴代码块（```` ```</think>```python ````）误判为引用导致空回复的问题（`test_parser_think_end_quotes.py` **11/11 PASS**）；
+      - `engine/src/kernels/cuda/ple.cu` + `ngram.cpp` + `prefill.cpp` + `strata-qwen4-35b.sh`：支持 `Q8_0` / `BF16` 原始行 GPU 端 `STRATA_PLE_COMPACT=1` + `STRATA_PLE_COPY_STREAM=1` 预填充解码（`ple_iq4nl_dequant_test` 全量 65,536 比特模式 **9/9 bitwise equal**，`BF16` 10K Prefill 实测 `2,014.5 tok/s` / `0 major faults`，余 `1,391 MiB` 显存，可通过 `PLE_COMPACT=0` 回退）。
 
 ### 8.2 后续优化空间与外部参考评估（`jwyjohn/qwen4-35b-a3b-mi50` 拆解）
 
