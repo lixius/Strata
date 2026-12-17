@@ -1,0 +1,58 @@
+=== ORACLE VERIFY ===
+[load] trunk.bin GPU 4.45 GiB uploaded & 233 Q8_0 tensors repacked SoA64 in 3.54 s
+[load] mtp.bin GPU 86.2 MiB uploaded (8 Q8_0 SoA64) + 512 MXFP4 experts attached
+[kv] 9 DSA caches (ctx=4096, resident=0): 40.7 MiB VRAM, 0.0 MiB pinned host
+[experts] 0 / 14848 slots in HBM2 (0.00 GiB, SoA64=1) + 18-thread Xeon AVX2 DDR4 pool in 0.02 s | VRAM free 0.35 / 31.98 GiB
+[init] ready in 3.75 s (has_mtp=1, vram_slots=0/14848, free=0.35 GiB)
+[oracle] loaded /work/nemochonk-dev/oracle/real_golden.bin (12 tensors)
+  - prompt_ids                       dtype=3 ndim=1 shape=[16,0,0,0]
+  - block_streams                    dtype=0 ndim=4 shape=[40,16,3,3072]
+  - final_hidden                     dtype=0 ndim=2 shape=[16,3072,0,0]
+  - trunk_logits_last                dtype=0 ndim=1 shape=[262144,0,0,0]
+  - trunk_top16_ids                  dtype=3 ndim=2 shape=[16,16,0,0]
+  - trunk_top16_vals                 dtype=0 ndim=2 shape=[16,16,0,0]
+  - mtp_input_tokens                 dtype=3 ndim=1 shape=[3,0,0,0]
+  - mtp_draft_tokens                 dtype=3 ndim=1 shape=[3,0,0,0]
+  - mtp_hidden_steps                 dtype=0 ndim=2 shape=[3,3072,0,0]
+  - mtp_logits_steps                 dtype=0 ndim=2 shape=[3,262144,0,0]
+  - mtp_top16_ids                    dtype=3 ndim=2 shape=[3,16,0,0]
+  - mtp_top16_vals                   dtype=0 ndim=2 shape=[3,16,0,0]
+[oracle] block 00 streams(last_tok): cos=0.999982 max_abs=0.02579
+[oracle] block 05 streams(last_tok): cos=0.999988 max_abs=0.03780
+[oracle] block 10 streams(last_tok): cos=0.999985 max_abs=0.02697
+[oracle] block 15 streams(last_tok): cos=0.999909 max_abs=0.05339
+[oracle] block 20 streams(last_tok): cos=0.999701 max_abs=0.37136
+[oracle] block 25 streams(last_tok): cos=0.999619 max_abs=1.99139
+[oracle] block 30 streams(last_tok): cos=0.999636 max_abs=1.07034
+[oracle] block 35 streams(last_tok): cos=0.999313 max_abs=1.13394
+[oracle] block 39 streams(last_tok): cos=0.999356 max_abs=2.20665
+[oracle] final_hidden: cos_all=0.999594 cos_last=0.999301
+[oracle] trunk_logits_last: cos=0.999221 max_abs=0.5157 top1 got=1327 ref=1327 (MATCH)
+[oracle] mtp_hidden_step_0: cos=0.999364
+[oracle] mtp_hidden_step_1: cos=0.999416
+[oracle] mtp_hidden_step_2: cos=0.999303
+[oracle] mtp_logits_step_0: cos=0.999673 top1 got=7498 ref=9056 (MISMATCH)
+[oracle] mtp_logits_step_1: cos=0.999710 top1 got=1398 ref=1398 (MATCH)
+[oracle] mtp_logits_step_2: cos=0.999740 top1 got=1327 ref=1327 (MATCH)
+[oracle] OVERALL: PASS
+
+=== STRATA_VERIFY_PROFILE=1 SPEC=0 (4096 pp, 128 tg) ===
+[load] trunk.bin GPU 4.45 GiB uploaded & 233 Q8_0 tensors repacked SoA64 in 3.57 s
+[kv] 8 DSA caches (ctx=65536, resident=0): 578.2 MiB VRAM, 0.0 MiB pinned host
+[experts] 8160 / 14336 slots in HBM2 (25.40 GiB, SoA64=1) + 18-thread Xeon AVX2 DDR4 pool in 2.52 s | VRAM free 0.95 / 31.98 GiB
+[init] ready in 6.17 s (has_mtp=0, vram_slots=8160/14336, free=0.95 GiB)
+1032,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048
+[cli] pp=4096 in 5225.2 ms (783.9 tok/s) | tg=128 in 2087.4 ms (61.32 tok/s, 16.44 ms/rnd, 1.01 tok/rnd) | spec=0 conf=0.00 acc=0/0 (0.0%) hist=[0,0,0,0] | vram_hit=947000/1182440 (80.1%) finish=length
+[profile:prefill] calls=8 tok=4096 avg_total=633.52 ms | embed=1056us wide=7847us | gdp(proj=116608 scan=53036 out=8694) | dsa(proj=6038 idx=12605 attn=17019 out=6069) | dense=15980us | moe(route+down=31394 exec=345768 up+sh=11143) | lm_head=128us mtp=0us rb=0us
+[profile:decode] calls=127 tok=127 avg_total=15.44 ms | embed=22us wide=1755us | gdp(proj=2889 scan=656 out=514) | dsa(proj=270 idx=493 attn=455 out=231) | dense=439us | moe(route+down=1700 exec=4228 up+sh=685) | lm_head=1017us mtp=0us rb=0us
+
+=== STRATA_VERIFY_PROFILE=1 SPEC=3 (4096 pp, 128 tg) ===
+[load] trunk.bin GPU 4.45 GiB uploaded & 233 Q8_0 tensors repacked SoA64 in 3.54 s
+[load] mtp.bin GPU 86.2 MiB uploaded (8 Q8_0 SoA64) + 512 MXFP4 experts attached
+[kv] 9 DSA caches (ctx=65536, resident=0): 650.5 MiB VRAM, 0.0 MiB pinned host
+[experts] 8102 / 14848 slots in HBM2 (25.22 GiB, SoA64=1) + 18-thread Xeon AVX2 DDR4 pool in 2.48 s | VRAM free 0.95 / 31.98 GiB
+[init] ready in 6.86 s (has_mtp=1, vram_slots=8102/14848, free=0.95 GiB)
+1032,1049,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048,1046,1048
+[cli] pp=4096 in 5630.8 ms (727.4 tok/s) | tg=128 in 1175.6 ms (108.88 tok/s, 31.77 ms/rnd, 3.46 tok/rnd) | spec=3 conf=0.00 acc=90/110 (81.8%) hist=[4,4,1,28] | vram_hit=961734/1230990 (78.1%) finish=length
+[profile:prefill] calls=8 tok=4096 avg_total=668.72 ms | embed=1016us wide=7894us | gdp(proj=116560 scan=53021 out=8679) | dsa(proj=6037 idx=12597 attn=16989 out=6068) | dense=15977us | moe(route+down=31397 exec=381024 up+sh=11184) | lm_head=128us mtp=15404us rb=0us
+[profile:decode] calls=37 tok=147 avg_total=25.63 ms | embed=69us wide=1846us | gdp(proj=3180 scan=1203 out=631) | dsa(proj=377 idx=564 attn=552 out=256) | dense=462us | moe(route+down=1737 exec=12656 up+sh=908) | lm_head=1057us mtp=4481us rb=26us

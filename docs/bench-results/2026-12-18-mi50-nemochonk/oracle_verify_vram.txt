@@ -1,0 +1,36 @@
+[load] trunk.bin GPU 4.45 GiB uploaded & 233 Q8_0 tensors repacked SoA64 in 3.47 s
+[load] mtp.bin GPU 86.2 MiB uploaded (8 Q8_0 SoA64) + 512 MXFP4 experts attached
+[kv] 9 DSA caches (ctx=4096, resident=0): 40.7 MiB VRAM, 0.0 MiB pinned host
+[experts] 8294 / 14848 slots in HBM2 (25.82 GiB, SoA64=1) + 18-thread Xeon AVX2 DDR4 pool in 2.54 s | VRAM free 0.95 / 31.98 GiB
+[init] ready in 6.17 s (has_mtp=1, vram_slots=8294/14848, free=0.95 GiB)
+[oracle] loaded /work/nemochonk-dev/oracle/real_golden.bin (12 tensors)
+  - prompt_ids                       dtype=3 ndim=1 shape=[16,0,0,0]
+  - block_streams                    dtype=0 ndim=4 shape=[40,16,3,3072]
+  - final_hidden                     dtype=0 ndim=2 shape=[16,3072,0,0]
+  - trunk_logits_last                dtype=0 ndim=1 shape=[262144,0,0,0]
+  - trunk_top16_ids                  dtype=3 ndim=2 shape=[16,16,0,0]
+  - trunk_top16_vals                 dtype=0 ndim=2 shape=[16,16,0,0]
+  - mtp_input_tokens                 dtype=3 ndim=1 shape=[3,0,0,0]
+  - mtp_draft_tokens                 dtype=3 ndim=1 shape=[3,0,0,0]
+  - mtp_hidden_steps                 dtype=0 ndim=2 shape=[3,3072,0,0]
+  - mtp_logits_steps                 dtype=0 ndim=2 shape=[3,262144,0,0]
+  - mtp_top16_ids                    dtype=3 ndim=2 shape=[3,16,0,0]
+  - mtp_top16_vals                   dtype=0 ndim=2 shape=[3,16,0,0]
+[oracle] block 00 streams(last_tok): cos=0.999982 max_abs=0.02579
+[oracle] block 05 streams(last_tok): cos=0.999987 max_abs=0.03995
+[oracle] block 10 streams(last_tok): cos=0.999972 max_abs=0.03079
+[oracle] block 15 streams(last_tok): cos=0.999882 max_abs=0.07904
+[oracle] block 20 streams(last_tok): cos=0.998939 max_abs=0.75861
+[oracle] block 25 streams(last_tok): cos=0.999571 max_abs=1.42088
+[oracle] block 30 streams(last_tok): cos=0.999622 max_abs=0.97469
+[oracle] block 35 streams(last_tok): cos=0.999197 max_abs=1.14694
+[oracle] block 39 streams(last_tok): cos=0.999440 max_abs=1.94347
+[oracle] final_hidden: cos_all=0.999353 cos_last=0.999462
+[oracle] trunk_logits_last: cos=0.999388 max_abs=0.5806 top1 got=1327 ref=1327 (MATCH)
+[oracle] mtp_hidden_step_0: cos=0.999290
+[oracle] mtp_hidden_step_1: cos=0.999368
+[oracle] mtp_hidden_step_2: cos=0.999073
+[oracle] mtp_logits_step_0: cos=0.999637 top1 got=7498 ref=9056 (MISMATCH)
+[oracle] mtp_logits_step_1: cos=0.999680 top1 got=1398 ref=1398 (MATCH)
+[oracle] mtp_logits_step_2: cos=0.999685 top1 got=1327 ref=1327 (MATCH)
+[oracle] OVERALL: PASS

@@ -1,0 +1,44 @@
+{
+  "effort_scaling": {
+    "low": {
+      "predicted_n": 206,
+      "predicted_per_second": 81.58,
+      "accept_rate": 0.6442,
+      "vram_hit_rate": 0.7995,
+      "reasoning_chars": 339,
+      "content_chars": 170,
+      "finish_reason": "stop",
+      "content_preview": "Count divisible by 3: ⌊100/3⌋ = 33  \nDivisible by 5: ⌊100/5⌋ = 20  \nDivisible by both (15): ⌊100/15⌋ = 6  \n\n“3 or 5 but not both” = (33 − 6) + (20 − 6) = 27 + 1"
+    },
+    "high": {
+      "predicted_n": 222,
+      "predicted_per_second": 79.84,
+      "accept_rate": 0.5833,
+      "vram_hit_rate": 0.8279,
+      "reasoning_chars": 365,
+      "content_chars": 253,
+      "finish_reason": "stop",
+      "content_preview": "- Divisible by 3: \\(\\lfloor 100/3 \\rfloor = 33\\)\n- Divisible by 5: \\(\\lfloor 100/5 \\rfloor = 20\\)\n- Divisible by both (i.e., by 15): \\(\\lfloor 100/15 \\rfloor = "
+    },
+    "max": {
+      "predicted_n": 325,
+      "predicted_per_second": 83.14,
+      "accept_rate": 0.6006,
+      "vram_hit_rate": 0.8491,
+      "reasoning_chars": 705,
+      "content_chars": 285,
+      "finish_reason": "stop",
+      "content_preview": "- Divisible by 3: \\(\\left\\lfloor \\frac{100}{3}\\right\\rfloor=33\\)\n- Divisible by 5: \\(\\left\\lfloor \\frac{100}{5}\\right\\rfloor=20\\)\n- Divisible by both (i.e., by "
+    }
+  },
+  "chinese": {
+    "predicted_n": 207,
+    "predicted_per_second": 73.99,
+    "accept_rate": 0.417,
+    "vram_hit_rate": 0.9494,
+    "reasoning_chars": 216,
+    "content_chars": 51,
+    "finish_reason": "stop",
+    "content": "量子隧穿效应是指微观粒子即使能量不足以克服势垒，也会以一定概率穿透势垒、出现在其另一侧的量子力学现象。"
+  }
+}
