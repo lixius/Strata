@@ -591,7 +591,7 @@ static bool test_moe_oracle_and_hybrid(const std::string& oracle_dir, hipStream_
         }
     }
 
-    // 3C. Verify parameterized 29-layer cache (28 trunk + 1 MTP layer)
+    // 3C. Verify parameterized 29-layer cache + pin_mtp_slots + multi-layer fair promotion (>64 candidates)
     {
         std::vector<const uint8_t*> ptrs29(29, h_bank.data());
         nc_moe::NcExpertCache cache29;
@@ -600,15 +600,99 @@ static bool test_moe_oracle_and_hybrid(const std::string& oracle_dir, hipStream_
         cfg29.num_experts_per_layer = E_SUB;
         cfg29.vram_budget_bytes     = 32ull * nc_moe::kExpertBytes;
         cfg29.mtp_layer_idx         = 28;
-        cfg29.mtp_initial_slots     = 8;
+        cfg29.mtp_initial_slots     = 16;
+        cfg29.pin_mtp_slots         = true;
+        cfg29.promote_hysteresis    = 1.0f;
         cfg29.pool_workers          = 4;
         HIP_CHECK(cache29.init_from_memory(ptrs29, cfg29));
+        // Simulate misses across layers 0..27 (>100 unique misses so old 64-cap would starve layer 27!)
+        std::vector<int32_t> tids1(10);
+        for (int k = 0; k < 10; ++k) tids1[k] = 6 + k; // experts 6..15 mostly uncached
+        nc_moe::NcMoeDispatchHandle hm{};
+        for (int l = 0; l < 28; ++l) {
+            cache29.submit_layer_cpu(l, 1, tids1.data(), h_lat_q8_cpu.data(), hm);
+            cache29.wait_and_merge_cpu(hm, d_pair_out, stream);
+        }
+        // Make layer 27 expert 15 hottest -> must be promoted, and all 16 MTP slots must remain pinned!
+        for (int r = 0; r < 5; ++r) {
+            cache29.submit_layer_cpu(27, 1, tids1.data(), h_lat_q8_cpu.data(), hm);
+            cache29.wait_and_merge_cpu(hm, d_pair_out, stream);
+        }
+        const int prom29 = cache29.step_promote(stream, 8);
         int mtp_cached = 0;
         for (int e = 0; e < E_SUB; ++e) if (cache29.expert_slot(28, e) >= 0) ++mtp_cached;
-        std::printf("  [29-Layer MTP Cache] layers=%d slots=%d mtp_layer28_cached=%d/%d %s\n",
-                    cache29.num_layers(), cache29.num_slots(), mtp_cached, E_SUB,
-                    (cache29.num_layers() == 29 && mtp_cached == 8) ? "PASS" : "FAIL");
-        if (cache29.num_layers() != 29 || mtp_cached != 8) ok = false;
+        const bool l27_promoted = (cache29.expert_slot(27, 15) >= 0);
+        std::printf("  [29-Layer MTP Pin ] layers=%d slots=%d mtp28_pinned=%d/%d l27_promoted=%d prom=%d %s\n",
+                    cache29.num_layers(), cache29.num_slots(), mtp_cached, E_SUB, (int)l27_promoted, prom29,
+                    (cache29.num_layers() == 29 && mtp_cached == E_SUB && l27_promoted) ? "PASS" : "FAIL");
+        if (cache29.num_layers() != 29 || mtp_cached != E_SUB || !l27_promoted) ok = false;
+    }
+
+    // 3D. Verify Prefill GPU-Streamed Misses + Concurrent Xeon CPU Misses Parity (T=64)
+    {
+        constexpr int TP = 64;
+        std::vector<int32_t> h_ids64(TP * TOPK);
+        std::vector<float>   h_w64(TP * TOPK);
+        std::vector<nc_moe::NcBlockQ8_0> h_xq64(TP * 24);
+        std::vector<nc_moe::NcQ8_0Gpu>   h_xq64_gpu(TP * 24);
+        std::vector<nc_moe::NcQ8_0Gpu>   h_lat_q8_gpu_host(T * 24);
+        HIP_CHECK(hipMemcpy(h_lat_q8_gpu_host.data(), d_lat_q8_gpu, T * 24 * sizeof(nc_moe::NcQ8_0Gpu), hipMemcpyDeviceToHost));
+        for (int t = 0; t < TP; ++t) {
+            const int src_t = t & 3;
+            for (int k = 0; k < TOPK; ++k) {
+                h_ids64[t * TOPK + k] = h_ids_got[src_t * TOPK + k];
+                h_w64[t * TOPK + k]   = h_w_got[src_t * TOPK + k];
+            }
+            std::memcpy(&h_xq64[t * 24], &h_lat_q8_cpu[src_t * 24], 24 * sizeof(nc_moe::NcBlockQ8_0));
+            std::memcpy(&h_xq64_gpu[t * 24], &h_lat_q8_gpu_host[src_t * 24], 24 * sizeof(nc_moe::NcQ8_0Gpu));
+        }
+        nc_moe::NcQ8_0Gpu* d_xq64 = nullptr;
+        float *d_pout64 = nullptr, *d_w64 = nullptr, *d_rlat64 = nullptr, *d_rout64 = nullptr;
+        HIP_CHECK(hipMalloc(&d_xq64, TP * 24 * sizeof(nc_moe::NcQ8_0Gpu)));
+        HIP_CHECK(hipMalloc(&d_pout64, TP * TOPK * 768 * sizeof(float)));
+        HIP_CHECK(hipMalloc(&d_w64, TP * TOPK * sizeof(float)));
+        HIP_CHECK(hipMalloc(&d_rlat64, TP * 768 * sizeof(float)));
+        HIP_CHECK(hipMalloc(&d_rout64, TP * 3072 * sizeof(float)));
+        HIP_CHECK(hipMemcpy(d_xq64, h_xq64_gpu.data(), TP * 24 * sizeof(nc_moe::NcQ8_0Gpu), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_w64, h_w64.data(), TP * TOPK * sizeof(float), hipMemcpyHostToDevice));
+
+        // Test both CPU-only L1D-unpack (cnt=16) AND Concurrent GPU-Stream + CPU (stream=1) at T=64!
+        for (int smode : {0, 1}) {
+            nc_moe::NcExpertCache cache_st;
+            nc_moe::NcExpertCacheConfig cfg_st{};
+            cfg_st.num_moe_layers        = 1;
+            cfg_st.num_experts_per_layer = E_SUB;
+            cfg_st.vram_budget_bytes     = 8ull * nc_moe::kExpertBytes; // 8 hits, 8 misses
+            cfg_st.max_tokens            = TP;
+            cfg_st.gpu_stream_min_tokens = smode ? 64 : 1000000;
+            cfg_st.pool_workers          = 18;
+            HIP_CHECK(cache_st.init_from_memory({h_bank.data()}, cfg_st));
+
+            nc_moe::NcMoeDispatchHandle hs{};
+            cache_st.submit_layer_cpu(0, TP, h_ids64.data(), h_xq64.data(), hs);
+            cache_st.launch_layer_gpu(hs, d_xq64, d_pout64, stream);
+            cache_st.wait_and_merge_cpu(hs, d_pout64, stream);
+            nc_moe::launch_combine_rmsnorm(d_pout64, d_w64, d_lnorm, d_rlat64, TP, stream);
+            nc_moe::launch_bf16_gemv(d_rlat64, 768, d_up, d_rout64, 3072, 3072, 768, TP, stream);
+            HIP_CHECK(hipStreamSynchronize(stream));
+
+            std::vector<float> h_rout64(TP * 3072);
+            HIP_CHECK(hipMemcpy(h_rout64.data(), d_rout64, TP * 3072 * sizeof(float), hipMemcpyDeviceToHost));
+            float max_diff64 = 0.0f;
+            for (int t = 0; t < TP; ++t) {
+                auto st = compare_f32(&h_rout64[t * 3072], &ref_gpu_soa64_out[(t & 3) * 3072], 3072);
+                if (st.max_abs > max_diff64) max_diff64 = st.max_abs;
+            }
+            const bool mode_ok = (smode == 0 ? (hs.n_gpu_stream_jobs == 0 && hs.n_cpu_miss > 0) : (hs.n_gpu_stream_jobs > 0))
+                                 && max_diff64 < 1e-4f;
+            std::printf("  [Prefill T=64 stream=%d ] gpu_stream_jobs=%d (%d pairs) cpu_miss=%d | max_abs_vs_SoA64=%.2e %s\n",
+                        smode, hs.n_gpu_stream_jobs, hs.n_gpu_stream_miss, hs.n_cpu_miss, max_diff64,
+                        mode_ok ? "PASS" : "FAIL");
+            if (!mode_ok) ok = false;
+        }
+
+        HIP_CHECK(hipFree(d_xq64)); HIP_CHECK(hipFree(d_pout64)); HIP_CHECK(hipFree(d_w64));
+        HIP_CHECK(hipFree(d_rlat64)); HIP_CHECK(hipFree(d_rout64));
     }
 
     HIP_CHECK(hipFree(d_shortcut)); HIP_CHECK(hipFree(d_gate)); HIP_CHECK(hipFree(d_biases));
@@ -774,6 +858,85 @@ static void run_microbenchmarks(hipStream_t stream) {
         HIP_CHECK(hipFree(d_short)); HIP_CHECK(hipFree(d_gate)); HIP_CHECK(hipFree(d_bias));
         HIP_CHECK(hipFree(d_lg)); HIP_CHECK(hipFree(d_ids)); HIP_CHECK(hipFree(d_w));
         HIP_CHECK(hipFree(d_xq)); HIP_CHECK(hipFree(d_pout));
+    }
+
+    // 4C. Realistic Prefill T=512 (512 experts: 280 VRAM hits + 232 misses, avg 10 tok/expert, mixed-sign MXFP4)
+    //     A/B: CPU-only misses vs Concurrent PCIe-GPU-Stream (2T NT) + 18T Xeon AVX2 (L1D-reuse)!
+    {
+        constexpr int TP = 512;
+        constexpr int NE = 512;
+        constexpr int N_VRAM = 280;
+        const size_t bank512_bytes = (size_t)NE * nc_moe::kExpertBytes;
+        std::vector<uint8_t> h_bank512(bank512_bytes);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        (void)::madvise(h_bank512.data(), bank512_bytes, MADV_HUGEPAGE);
+#endif
+        for (int e = 0; e < NE; ++e) {
+            uint8_t* ep = h_bank512.data() + (size_t)e * nc_moe::kExpertBytes;
+            for (size_t i = 0; i < nc_moe::kExpertBytes; i += 17) {
+                ep[i] = 124;
+                for (int j = 1; j < 17; ++j) ep[i + j] = (uint8_t)((e * 13 + j * 29 + (i >> 4)) & 0xFFu);
+            }
+        }
+        std::mt19937 rng(123);
+        std::vector<int32_t> h_ids512(TP * 10);
+        for (int t = 0; t < TP; ++t) {
+            for (int k = 0; k < 10; ++k) h_ids512[t * 10 + k] = (int)(rng() % NE);
+        }
+        std::vector<nc_moe::NcBlockQ8_0> h_xq512(TP * 24);
+        for (size_t i = 0; i < h_xq512.size(); ++i) {
+            h_xq512[i].d = 0x3800;
+            for (int j = 0; j < 32; ++j) h_xq512[i].qs[j] = (int8_t)(((int)(i + j) & 31) - 16);
+        }
+
+        nc_moe::NcQ8_0Gpu* d_xq512 = nullptr;
+        float* d_pout512 = nullptr;
+        HIP_CHECK(hipMalloc(&d_xq512, TP * 24 * sizeof(nc_moe::NcQ8_0Gpu)));
+        HIP_CHECK(hipMalloc(&d_pout512, TP * 10 * 768 * sizeof(float)));
+        HIP_CHECK(hipMemset(d_xq512, 0x11, TP * 24 * sizeof(nc_moe::NcQ8_0Gpu)));
+
+        for (int stream_mode : {0, 1}) {
+            nc_moe::NcExpertCache cache512;
+            nc_moe::NcExpertCacheConfig cfg512{};
+            cfg512.num_moe_layers        = 1;
+            cfg512.num_experts_per_layer = NE;
+            cfg512.vram_budget_bytes     = (size_t)N_VRAM * nc_moe::kExpertBytes;
+            cfg512.max_tokens            = TP;
+            cfg512.pool_workers          = 18;
+            cfg512.gpu_stream_min_tokens = stream_mode ? 64 : 1000000;
+            HIP_CHECK(cache512.init_from_memory({h_bank512.data()}, cfg512));
+
+            nc_moe::NcMoeDispatchHandle hp{};
+            // Warmup
+            cache512.submit_layer_cpu(0, TP, h_ids512.data(), h_xq512.data(), hp);
+            cache512.launch_layer_gpu(hp, d_xq512, d_pout512, stream);
+            cache512.wait_and_merge_cpu(hp, d_pout512, stream);
+            HIP_CHECK(hipStreamSynchronize(stream));
+
+            const int iters = 3;
+            double ms_sub = 0, ms_gpu = 0, ms_wait = 0, ms_tot = 0;
+            for (int it = 0; it < iters; ++it) {
+                const auto t0 = std::chrono::steady_clock::now();
+                cache512.submit_layer_cpu(0, TP, h_ids512.data(), h_xq512.data(), hp);
+                const auto t1 = std::chrono::steady_clock::now();
+                cache512.launch_layer_gpu(hp, d_xq512, d_pout512, stream);
+                const auto t2 = std::chrono::steady_clock::now();
+                cache512.wait_and_merge_cpu(hp, d_pout512, stream);
+                HIP_CHECK(hipStreamSynchronize(stream));
+                const auto t3 = std::chrono::steady_clock::now();
+                ms_sub  += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                ms_gpu  += std::chrono::duration<double, std::milli>(t2 - t1).count();
+                ms_wait += std::chrono::duration<double, std::milli>(t3 - t2).count();
+                ms_tot  += std::chrono::duration<double, std::milli>(t3 - t0).count();
+            }
+            ms_sub /= iters; ms_gpu /= iters; ms_wait /= iters; ms_tot /= iters;
+            std::printf("  [MoE Prefill T=512 (280hit/232miss) stream=%d] %.2f ms/L (28L=%.0f ms) [sub=%.2f gpu=%.2f wait=%.2f] | gpu=%d exp(%d p), cpu=%d p\n",
+                        stream_mode, ms_tot, ms_tot * 28.0, ms_sub, ms_gpu, ms_wait,
+                        hp.n_gpu_stream_jobs, hp.n_gpu_stream_miss, hp.n_cpu_miss);
+        }
+
+        HIP_CHECK(hipFree(d_xq512));
+        HIP_CHECK(hipFree(d_pout512));
     }
 
     HIP_CHECK(hipEventDestroy(ev0));

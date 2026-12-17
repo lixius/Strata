@@ -1833,8 +1833,18 @@ inline void launch_indexer_select(
     }
 }
 
+inline bool dsa_t1_chunk32_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_NC_DSA_T1_CHUNK32");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+
 // Runs 16:1 NoPE Sparse MQA attention (automatically dispatches Split-K decode vs single-pass prefill).
 // topk_ids may be nullptr when pos0 + n_tok <= topk_cap (dense causal).
+// Uses unified CHUNK=64 across T=1..16 so T=1 (--spec 0) and T=2..4 (--spec 1..3) are bit-exact
+// (set STRATA_NC_DSA_T1_CHUNK32=1 to opt into CHUNK=32 at T=1).
 inline void launch_sparse_mqa(
     const float* q, int64_t q_stride_tok,
     const NcDsaLayerCache& cache,
@@ -1849,7 +1859,7 @@ inline void launch_sparse_mqa(
     const int32_t max_n_ids = std::min(pos0 + n_tok, topk_cap);
 
     if (n_tok <= kMaxDecodeSplitT) {
-        if (n_tok == 1) {
+        if (n_tok == 1 && dsa_t1_chunk32_on()) {
             constexpr int CHUNK = 32;
             const int n_chunks = std::max(1, (max_n_ids + CHUNK - 1) / CHUNK);
             hipLaunchKernelGGL((nc_dsa_mqa_decode_chunk_kernel<CHUNK>),

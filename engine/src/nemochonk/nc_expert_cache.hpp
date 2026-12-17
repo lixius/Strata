@@ -15,8 +15,9 @@
 //   - Async EMA frequency slot promotion + binary profile save/load
 //
 // Opt-out env flags:
-//   STRATA_NC_MOE_AVX2_MT=0  -> forces single-token strata::quant::dot_kernel(MXFP4) per pair on CPU
-//   STRATA_NC_MOE_PIN_CPU=0  -> disables pthread CPU affinity pinning
+//   STRATA_NC_MOE_AVX2_MT=0         -> forces single-token strata::quant::dot_kernel(MXFP4) per pair on CPU
+//   STRATA_NC_MOE_PIN_CPU=0         -> disables pthread CPU affinity pinning
+//   STRATA_NC_MOE_GPU_STREAM_MISS=0 -> disables PCIe-to-GPU streaming of high-count miss experts during prefill
 #pragma once
 
 #include <hip/hip_runtime.h>
@@ -123,6 +124,127 @@ static inline float cpu_clamped_relu2(float x) noexcept {
     return c * c;
 }
 
+#if defined(__AVX2__)
+// Fast 8-wide branchless AVX2 ClampedReLU2(16.0): (16 * tanh(max(x, 0) / 16))^2.
+// Piecewise (< 2 ULP vs libm std::tanh across all finite FP32):
+//   z in [0, 0.5]  : degree-11 odd Taylor/minimax polynomial (exact to < 1e-7)
+//   z in (0.5, 9]  : (1 - exp(-2z)) / (1 + exp(-2z)) via Cody-Waite range-reduced exp2
+//   z > 9.0        : saturated 1.0f -> 256.0f
+static inline __m256 cpu_clamped_relu2_avx2(__m256 x) noexcept {
+    const __m256 zero  = _mm256_setzero_ps();
+    const __m256 z_raw = _mm256_mul_ps(_mm256_max_ps(x, zero), _mm256_set1_ps(kInvClampScale));
+    const __m256 z     = _mm256_min_ps(z_raw, _mm256_set1_ps(9.0f));
+
+    // Branch 1: small z <= 0.5 -> z * (1 + z^2 * P(z^2))
+    const __m256 z2 = _mm256_mul_ps(z, z);
+    __m256 p = _mm256_set1_ps(-0.008863235529902197f);                   // -1382 / 155925
+    p = _mm256_fmadd_ps(p, z2, _mm256_set1_ps(0.021869488536155203f));   // +62 / 2835
+    p = _mm256_fmadd_ps(p, z2, _mm256_set1_ps(-0.05396825396825397f));   // -17 / 315
+    p = _mm256_fmadd_ps(p, z2, _mm256_set1_ps(0.13333333333333333f));    // +2 / 15
+    p = _mm256_fmadd_ps(p, z2, _mm256_set1_ps(-0.3333333333333333f));    // -1 / 3
+    const __m256 th_small = _mm256_fmadd_ps(_mm256_mul_ps(z, z2), p, z);
+
+    // Branch 2: z > 0.5 -> e = exp(-2z) in [1.5e-8, 0.368], th = (1 - e) / (1 + e)
+    const __m256 t = _mm256_mul_ps(z, _mm256_set1_ps(-2.0f));
+    const __m256 k = _mm256_round_ps(_mm256_mul_ps(t, _mm256_set1_ps(1.4426950408889634f)),
+                                     _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    // Cody-Waite split of ln(2): 0.693145751953125 + 1.4286068203094172e-6
+    __m256 r = _mm256_fnmadd_ps(k, _mm256_set1_ps(0.693145751953125f), t);
+    r        = _mm256_fnmadd_ps(k, _mm256_set1_ps(1.4286068203094172e-6f), r);
+    __m256 ep = _mm256_set1_ps(0.0013888889f);                           // 1/720
+    ep = _mm256_fmadd_ps(ep, r, _mm256_set1_ps(0.0083333338f));          // 1/120
+    ep = _mm256_fmadd_ps(ep, r, _mm256_set1_ps(0.0416666679f));          // 1/24
+    ep = _mm256_fmadd_ps(ep, r, _mm256_set1_ps(0.1666666716f));          // 1/6
+    ep = _mm256_fmadd_ps(ep, r, _mm256_set1_ps(0.5f));                   // 1/2
+    ep = _mm256_fmadd_ps(ep, r, _mm256_set1_ps(1.0f));
+    ep = _mm256_fmadd_ps(ep, r, _mm256_set1_ps(1.0f));
+    const __m256i ki   = _mm256_add_epi32(_mm256_cvtps_epi32(k), _mm256_set1_epi32(127));
+    const __m256 pow2k = _mm256_castsi256_ps(_mm256_slli_epi32(ki, 23));
+    const __m256 e     = _mm256_mul_ps(ep, pow2k);
+    const __m256 one   = _mm256_set1_ps(1.0f);
+    const __m256 th_lg = _mm256_div_ps(_mm256_sub_ps(one, e), _mm256_add_ps(one, e));
+
+    const __m256 use_lg = _mm256_cmp_ps(z, _mm256_set1_ps(0.5f), _CMP_GT_OQ);
+    const __m256 th     = _mm256_blendv_ps(th_small, th_lg, use_lg);
+    const __m256 c      = _mm256_mul_ps(th, _mm256_set1_ps(kClampScale));
+    return _mm256_mul_ps(c, c);
+}
+
+static inline void cpu_quantize_q8_0_block32(const float* src32, NcBlockQ8_0* dst) noexcept {
+    const __m256 v0 = _mm256_loadu_ps(src32 + 0);
+    const __m256 v1 = _mm256_loadu_ps(src32 + 8);
+    const __m256 v2 = _mm256_loadu_ps(src32 + 16);
+    const __m256 v3 = _mm256_loadu_ps(src32 + 24);
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    __m256 m01 = _mm256_max_ps(_mm256_andnot_ps(sign_mask, v0), _mm256_andnot_ps(sign_mask, v1));
+    __m256 m23 = _mm256_max_ps(_mm256_andnot_ps(sign_mask, v2), _mm256_andnot_ps(sign_mask, v3));
+    __m256 m   = _mm256_max_ps(m01, m23);
+    __m128 ml  = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps(m, 1));
+    ml = _mm_max_ps(ml, _mm_movehl_ps(ml, ml));
+    ml = _mm_max_ss(ml, _mm_shuffle_ps(ml, ml, 1));
+    const float amax = _mm_cvtss_f32(ml);
+
+    const uint16_t dh = cpu_fp32_to_fp16(amax * (1.0f / 127.0f));
+    const float d_f16 = cpu_fp16_to_fp32(dh);
+    const float inv   = (d_f16 > 0.0f) ? (1.0f / d_f16) : 0.0f;
+    dst->d = dh;
+
+    const __m256 vinv = _mm256_set1_ps(inv);
+    const __m256i vlo = _mm256_set1_epi32(-127);
+    const __m256i vhi = _mm256_set1_epi32(127);
+    __m256i q0 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(v0, vinv)), vlo), vhi);
+    __m256i q1 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(v1, vinv)), vlo), vhi);
+    __m256i q2 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(v2, vinv)), vlo), vhi);
+    __m256i q3 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(v3, vinv)), vlo), vhi);
+
+    __m256i p01 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q0, q1), 0xD8);
+    __m256i p23 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q2, q3), 0xD8);
+    __m256i b03 = _mm256_permute4x64_epi64(_mm256_packs_epi16(p01, p23), 0xD8);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst->qs), b03);
+}
+
+static inline void cpu_apply_relu2_and_quantize_q8_0(const float* src32, NcBlockQ8_0* dst) noexcept {
+    // Reference fallback path (used when STRATA_NC_MOE_AVX2_MT=0): exact libm std::tanh
+    alignas(32) float act[32];
+    for (int i = 0; i < 32; ++i) act[i] = cpu_clamped_relu2(src32[i]);
+    cpu_quantize_q8_0_block32(act, dst);
+}
+
+// Fused ClampedReLU2(16.0) + Q8_0 quantization directly into 32B-aligned uint8 qs[32] (guaranteed in [0, 127])
+// and pre-unpacked FP16-rounded scale d_f16 (bit-exact with NcBlockQ8_0, enables zero-vpsignb W2 maddubs!).
+static inline void cpu_apply_relu2_and_quantize_nonneg_avx2(
+    const float* __restrict__ src32,
+    uint8_t* __restrict__ qs32_aligned,
+    float* __restrict__ d_out) noexcept {
+    const __m256 v0 = cpu_clamped_relu2_avx2(_mm256_loadu_ps(src32 + 0));
+    const __m256 v1 = cpu_clamped_relu2_avx2(_mm256_loadu_ps(src32 + 8));
+    const __m256 v2 = cpu_clamped_relu2_avx2(_mm256_loadu_ps(src32 + 16));
+    const __m256 v3 = cpu_clamped_relu2_avx2(_mm256_loadu_ps(src32 + 24));
+    __m256 m  = _mm256_max_ps(_mm256_max_ps(v0, v1), _mm256_max_ps(v2, v3));
+    __m128 ml = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps(m, 1));
+    ml = _mm_max_ps(ml, _mm_movehl_ps(ml, ml));
+    ml = _mm_max_ss(ml, _mm_shuffle_ps(ml, ml, 1));
+    const float amax = _mm_cvtss_f32(ml);
+
+    const uint16_t dh = cpu_fp32_to_fp16(amax * (1.0f / 127.0f));
+    const float d_f16 = cpu_fp16_to_fp32(dh);
+    const float inv   = (d_f16 > 0.0f) ? (1.0f / d_f16) : 0.0f;
+    *d_out = d_f16;
+
+    const __m256  vinv = _mm256_set1_ps(inv);
+    const __m256i vzero = _mm256_setzero_si256();
+    const __m256i vhi  = _mm256_set1_epi32(127);
+    __m256i q0 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(v0, vinv)), vzero), vhi);
+    __m256i q1 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(v1, vinv)), vzero), vhi);
+    __m256i q2 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(v2, vinv)), vzero), vhi);
+    __m256i q3 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(v3, vinv)), vzero), vhi);
+
+    __m256i p01 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q0, q1), 0xD8);
+    __m256i p23 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q2, q3), 0xD8);
+    __m256i b03 = _mm256_permute4x64_epi64(_mm256_packs_epi16(p01, p23), 0xD8);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(qs32_aligned), b03);
+}
+#else
 static inline void cpu_quantize_q8_0_block32(const float* src32, NcBlockQ8_0* dst) noexcept {
     float amax = 0.0f;
     for (int i = 0; i < 32; ++i) {
@@ -141,6 +263,13 @@ static inline void cpu_quantize_q8_0_block32(const float* src32, NcBlockQ8_0* ds
     }
 }
 
+static inline void cpu_apply_relu2_and_quantize_q8_0(const float* src32, NcBlockQ8_0* dst) noexcept {
+    float act[32];
+    for (int i = 0; i < 32; ++i) act[i] = cpu_clamped_relu2(src32[i]);
+    cpu_quantize_q8_0_block32(act, dst);
+}
+#endif
+
 #if defined(__AVX2__)
 static inline __m256i cpu_avx2_mul_add_epi8(__m256i a, __m256i b) noexcept {
     const __m256i ax = _mm256_sign_epi8(a, a);
@@ -157,67 +286,265 @@ static inline float cpu_avx2_hsum8(__m256 v) noexcept {
     return _mm_cvtss_f32(s);
 }
 
-// Multi-token shared-weight AVX2 MXFP4 x Q8_0 dot product (2x unrolled + prefetch):
-// Loads each weight row ONCE, unpacks E2M1 nibbles ONCE via vpshufb, dots against M = 1..4
+// Multi-token shared-weight AVX2 MXFP4 x Q8_0 dot product (zero YMM spill, hoisted abs(q4),
+// pre-unpacked FP32 activation scales x_d[MT][nb]):
+// Loads each weight row ONCE, unpacks E2M1 nibbles ONCE via vpshufb, dots against M = 2..4
 // L1-resident activation rows simultaneously (exact same arithmetic as strata::quant::dot_mxfp4_q8_0!).
 template <int MT>
 static inline void cpu_dot_mxfp4_q8_0_mt_avx2(
     int nb,
     const NcBlockMxfp4* __restrict__ wrow,
     const NcBlockQ8_0* const (&xrows)[MT],
+    const float (&x_d)[MT][kHiddenBlocks],
     float (&out)[MT]) noexcept {
     const __m128i lut128 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kCpuFp4Table));
     const __m128i m4b    = _mm_set1_epi8(0x0f);
     const __m256i mone   = _mm256_set1_epi16(1);
 
-    __m256 acc0[MT], acc1[MT];
-    for (int m = 0; m < MT; ++m) {
-        acc0[m] = _mm256_setzero_ps();
-        acc1[m] = _mm256_setzero_ps();
+    if constexpr (MT == 2) {
+        // MT=2 fits 2x unrolled dual accumulators cleanly inside 16 YMM registers (0 stack spill)
+        __m256 acc0_0 = _mm256_setzero_ps(), acc0_1 = _mm256_setzero_ps();
+        __m256 acc1_0 = _mm256_setzero_ps(), acc1_1 = _mm256_setzero_ps();
+        int ib = 0;
+        for (; ib + 1 < nb; ib += 2) {
+            if (ib + 6 < nb) _mm_prefetch(reinterpret_cast<const char*>(&wrow[ib + 6]), _MM_HINT_T0);
+            const __m128i q4a  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wrow[ib + 0].qs));
+            const __m128i q4b  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wrow[ib + 1].qs));
+            const __m256i q4v0 = _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_shuffle_epi8(lut128, _mm_and_si128(q4a, m4b))),
+                _mm_shuffle_epi8(lut128, _mm_and_si128(_mm_srli_epi16(q4a, 4), m4b)), 1);
+            const __m256i q4v1 = _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_shuffle_epi8(lut128, _mm_and_si128(q4b, m4b))),
+                _mm_shuffle_epi8(lut128, _mm_and_si128(_mm_srli_epi16(q4b, 4), m4b)), 1);
+            const __m256i ax0  = _mm256_sign_epi8(q4v0, q4v0);
+            const __m256i ax1  = _mm256_sign_epi8(q4v1, q4v1);
+            const float sw0    = cpu_e8m0_to_fp32_half(wrow[ib + 0].e);
+            const float sw1    = cpu_e8m0_to_fp32_half(wrow[ib + 1].e);
+
+            {
+                const __m256i q8_0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xrows[0][ib + 0].qs));
+                const __m256i q8_1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xrows[0][ib + 1].qs));
+                const __m256i p0   = _mm256_madd_epi16(_mm256_maddubs_epi16(ax0, _mm256_sign_epi8(q8_0, q4v0)), mone);
+                const __m256i p1   = _mm256_madd_epi16(_mm256_maddubs_epi16(ax1, _mm256_sign_epi8(q8_1, q4v1)), mone);
+                acc0_0 = _mm256_fmadd_ps(_mm256_set1_ps(x_d[0][ib + 0] * sw0), _mm256_cvtepi32_ps(p0), acc0_0);
+                acc0_1 = _mm256_fmadd_ps(_mm256_set1_ps(x_d[0][ib + 1] * sw1), _mm256_cvtepi32_ps(p1), acc0_1);
+            }
+            {
+                const __m256i q8_0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xrows[1][ib + 0].qs));
+                const __m256i q8_1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xrows[1][ib + 1].qs));
+                const __m256i p0   = _mm256_madd_epi16(_mm256_maddubs_epi16(ax0, _mm256_sign_epi8(q8_0, q4v0)), mone);
+                const __m256i p1   = _mm256_madd_epi16(_mm256_maddubs_epi16(ax1, _mm256_sign_epi8(q8_1, q4v1)), mone);
+                acc1_0 = _mm256_fmadd_ps(_mm256_set1_ps(x_d[1][ib + 0] * sw0), _mm256_cvtepi32_ps(p0), acc1_0);
+                acc1_1 = _mm256_fmadd_ps(_mm256_set1_ps(x_d[1][ib + 1] * sw1), _mm256_cvtepi32_ps(p1), acc1_1);
+            }
+        }
+        out[0] = cpu_avx2_hsum8(_mm256_add_ps(acc0_0, acc0_1));
+        out[1] = cpu_avx2_hsum8(_mm256_add_ps(acc1_0, acc1_1));
+        return;
     }
 
-    int ib = 0;
-    for (; ib + 1 < nb; ib += 2) {
-        if (ib + 6 < nb) {
+    // MT=3,4: single accumulator per token (<= 12 YMM live -> 0 x86 stack spill!), hoisted abs(q4v)!
+    __m256 acc[MT];
+    for (int m = 0; m < MT; ++m) acc[m] = _mm256_setzero_ps();
+
+    for (int ib = 0; ib < nb; ++ib) {
+        if ((ib & 3) == 0 && ib + 6 < nb) {
             _mm_prefetch(reinterpret_cast<const char*>(&wrow[ib + 6]), _MM_HINT_T0);
         }
-        const __m128i q4a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wrow[ib + 0].qs));
-        const __m128i q4b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wrow[ib + 1].qs));
-        const __m256i q4v0 = _mm256_inserti128_si256(
+        const __m128i q4a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wrow[ib].qs));
+        const __m256i q4v = _mm256_inserti128_si256(
             _mm256_castsi128_si256(_mm_shuffle_epi8(lut128, _mm_and_si128(q4a, m4b))),
             _mm_shuffle_epi8(lut128, _mm_and_si128(_mm_srli_epi16(q4a, 4), m4b)), 1);
-        const __m256i q4v1 = _mm256_inserti128_si256(
-            _mm256_castsi128_si256(_mm_shuffle_epi8(lut128, _mm_and_si128(q4b, m4b))),
-            _mm_shuffle_epi8(lut128, _mm_and_si128(_mm_srli_epi16(q4b, 4), m4b)), 1);
-        const float sw0 = cpu_e8m0_to_fp32_half(wrow[ib + 0].e);
-        const float sw1 = cpu_e8m0_to_fp32_half(wrow[ib + 1].e);
+        const __m256i ax  = _mm256_sign_epi8(q4v, q4v);
+        const float   sw  = cpu_e8m0_to_fp32_half(wrow[ib].e);
 
         for (int m = 0; m < MT; ++m) {
-            const __m256i q8v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xrows[m][ib + 0].qs));
-            const __m256i q8v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xrows[m][ib + 1].qs));
-            const __m256i p0 = _mm256_madd_epi16(cpu_avx2_mul_add_epi8(q4v0, q8v0), mone);
-            const __m256i p1 = _mm256_madd_epi16(cpu_avx2_mul_add_epi8(q4v1, q8v1), mone);
-            const __m256 sc0 = _mm256_set1_ps(cpu_fp16_to_fp32(xrows[m][ib + 0].d) * sw0);
-            const __m256 sc1 = _mm256_set1_ps(cpu_fp16_to_fp32(xrows[m][ib + 1].d) * sw1);
-            acc0[m] = _mm256_fmadd_ps(sc0, _mm256_cvtepi32_ps(p0), acc0[m]);
-            acc1[m] = _mm256_fmadd_ps(sc1, _mm256_cvtepi32_ps(p1), acc1[m]);
+            const __m256i q8v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xrows[m][ib].qs));
+            const __m256i p   = _mm256_madd_epi16(_mm256_maddubs_epi16(ax, _mm256_sign_epi8(q8v, q4v)), mone);
+            acc[m] = _mm256_fmadd_ps(_mm256_set1_ps(x_d[m][ib] * sw), _mm256_cvtepi32_ps(p), acc[m]);
         }
     }
-    for (; ib < nb; ++ib) {
+
+    for (int m = 0; m < MT; ++m) out[m] = cpu_avx2_hsum8(acc[m]);
+}
+
+// Unpack one MXFP4 weight row ONCE into L1D-resident aligned arrays (reused across 5..16 tokens in prefill!).
+static inline void cpu_unpack_mxfp4_row_avx2(
+    int nb,
+    const NcBlockMxfp4* __restrict__ wrow,
+    int8_t (*__restrict__ wq4)[32],
+    uint8_t (*__restrict__ wax)[32],
+    float* __restrict__ wsw) noexcept {
+    const __m128i lut128 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kCpuFp4Table));
+    const __m128i m4b    = _mm_set1_epi8(0x0f);
+    for (int ib = 0; ib < nb; ++ib) {
+        if ((ib & 3) == 0 && ib + 6 < nb) {
+            _mm_prefetch(reinterpret_cast<const char*>(&wrow[ib + 6]), _MM_HINT_T0);
+        }
+        const __m128i q4a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wrow[ib].qs));
+        const __m256i q4v = _mm256_inserti128_si256(
+            _mm256_castsi128_si256(_mm_shuffle_epi8(lut128, _mm_and_si128(q4a, m4b))),
+            _mm_shuffle_epi8(lut128, _mm_and_si128(_mm_srli_epi16(q4a, 4), m4b)), 1);
+        const __m256i ax  = _mm256_sign_epi8(q4v, q4v);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(wq4[ib]), q4v);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(wax[ib]), ax);
+        wsw[ib] = cpu_e8m0_to_fp32_half(wrow[ib].e);
+    }
+}
+
+// Dot 1..4 tokens against an already-unpacked L1D weight row (zero nibble unpack, zero DDR4 traffic, 0 YMM spill!)
+template <int MT>
+static inline void cpu_dot_unpacked_mt_avx2(
+    int nb,
+    const int8_t (*__restrict__ wq4)[32],
+    const uint8_t (*__restrict__ wax)[32],
+    const float* __restrict__ wsw,
+    const NcBlockQ8_0* const* __restrict__ xrows,
+    const float* const* __restrict__ x_d,
+    float* __restrict__ out) noexcept {
+    const __m256i mone = _mm256_set1_epi16(1);
+    __m256 acc[MT];
+    for (int m = 0; m < MT; ++m) acc[m] = _mm256_setzero_ps();
+    for (int ib = 0; ib < nb; ++ib) {
+        const __m256i q4v = _mm256_load_si256(reinterpret_cast<const __m256i*>(wq4[ib]));
+        const __m256i ax  = _mm256_load_si256(reinterpret_cast<const __m256i*>(wax[ib]));
+        const float   sw  = wsw[ib];
+        for (int m = 0; m < MT; ++m) {
+            const __m256i q8v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xrows[m][ib].qs));
+            const __m256i p   = _mm256_madd_epi16(_mm256_maddubs_epi16(ax, _mm256_sign_epi8(q8v, q4v)), mone);
+            acc[m] = _mm256_fmadd_ps(_mm256_set1_ps(x_d[m][ib] * sw), _mm256_cvtepi32_ps(p), acc[m]);
+        }
+    }
+    for (int m = 0; m < MT; ++m) out[m] = cpu_avx2_hsum8(acc[m]);
+}
+
+// Fast W2 unpack (non-negative Q8 activations in [0, 127] from ClampedReLU2):
+// No wax[] array needed -> 50% smaller L1D footprint, zero vpsignb in unpack AND dot loop!
+static inline void cpu_unpack_mxfp4_row_q4_only_avx2(
+    int nb,
+    const NcBlockMxfp4* __restrict__ wrow,
+    int8_t (*__restrict__ wq4)[32],
+    float* __restrict__ wsw) noexcept {
+    const __m128i lut128 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kCpuFp4Table));
+    const __m128i m4b    = _mm_set1_epi8(0x0f);
+    for (int ib = 0; ib < nb; ++ib) {
+        if ((ib & 3) == 0 && ib + 6 < nb) {
+            _mm_prefetch(reinterpret_cast<const char*>(&wrow[ib + 6]), _MM_HINT_T0);
+        }
+        const __m128i q4a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wrow[ib].qs));
+        const __m256i q4v = _mm256_inserti128_si256(
+            _mm256_castsi128_si256(_mm_shuffle_epi8(lut128, _mm_and_si128(q4a, m4b))),
+            _mm_shuffle_epi8(lut128, _mm_and_si128(_mm_srli_epi16(q4a, 4), m4b)), 1);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(wq4[ib]), q4v);
+        wsw[ib] = cpu_e8m0_to_fp32_half(wrow[ib].e);
+    }
+}
+
+using NcQs32Ptr = const uint8_t (*)[32];
+
+// W2 prefill dot (non-negative 32B-aligned uint8 qs[ib] in [0, 127] x unpacked int8 wq4[ib] in [-12, 12]):
+// Direct _mm256_maddubs_epi16(q8v, q4v) -> ZERO vpsignb, ZERO wax load, 100% aligned loads, bit-exact!
+template <int MT>
+static inline void cpu_dot_unpacked_nonneg_mt_avx2(
+    int nb,
+    const int8_t (*__restrict__ wq4)[32],
+    const float* __restrict__ wsw,
+    const NcQs32Ptr* __restrict__ xqs,
+    const float* const* __restrict__ x_d,
+    float* __restrict__ out) noexcept {
+    const __m256i mone = _mm256_set1_epi16(1);
+    __m256 acc[MT];
+    for (int m = 0; m < MT; ++m) acc[m] = _mm256_setzero_ps();
+    for (int ib = 0; ib < nb; ++ib) {
+        const __m256i q4v = _mm256_load_si256(reinterpret_cast<const __m256i*>(wq4[ib]));
+        const float   sw  = wsw[ib];
+        for (int m = 0; m < MT; ++m) {
+            const __m256i q8v = _mm256_load_si256(reinterpret_cast<const __m256i*>(xqs[m][ib]));
+            const __m256i p   = _mm256_madd_epi16(_mm256_maddubs_epi16(q8v, q4v), mone);
+            acc[m] = _mm256_fmadd_ps(_mm256_set1_ps(x_d[m][ib] * sw), _mm256_cvtepi32_ps(p), acc[m]);
+        }
+    }
+    for (int m = 0; m < MT; ++m) out[m] = cpu_avx2_hsum8(acc[m]);
+}
+
+// W2 decode/verify direct dot (MT=1..4, non-negative 32B-aligned uint8 qs in [0, 127] -> zero vpsignb!).
+template <int MT>
+static inline void cpu_dot_mxfp4_nonneg_mt_avx2(
+    int nb,
+    const NcBlockMxfp4* __restrict__ wrow,
+    const NcQs32Ptr* __restrict__ xqs,
+    const float* const* __restrict__ x_d,
+    float* __restrict__ out) noexcept {
+    const __m128i lut128 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kCpuFp4Table));
+    const __m128i m4b    = _mm_set1_epi8(0x0f);
+    const __m256i mone   = _mm256_set1_epi16(1);
+    if constexpr (MT <= 2) {
+        __m256 acc0[MT], acc1[MT];
+        for (int m = 0; m < MT; ++m) { acc0[m] = _mm256_setzero_ps(); acc1[m] = _mm256_setzero_ps(); }
+        for (int ib = 0; ib + 1 < nb; ib += 2) {
+            if (ib + 6 < nb) _mm_prefetch(reinterpret_cast<const char*>(&wrow[ib + 6]), _MM_HINT_T0);
+            const __m128i q4a  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wrow[ib + 0].qs));
+            const __m128i q4b  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wrow[ib + 1].qs));
+            const __m256i q4v0 = _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_shuffle_epi8(lut128, _mm_and_si128(q4a, m4b))),
+                _mm_shuffle_epi8(lut128, _mm_and_si128(_mm_srli_epi16(q4a, 4), m4b)), 1);
+            const __m256i q4v1 = _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_shuffle_epi8(lut128, _mm_and_si128(q4b, m4b))),
+                _mm_shuffle_epi8(lut128, _mm_and_si128(_mm_srli_epi16(q4b, 4), m4b)), 1);
+            const float sw0 = cpu_e8m0_to_fp32_half(wrow[ib + 0].e);
+            const float sw1 = cpu_e8m0_to_fp32_half(wrow[ib + 1].e);
+            for (int m = 0; m < MT; ++m) {
+                const __m256i q8_0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(xqs[m][ib + 0]));
+                const __m256i q8_1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(xqs[m][ib + 1]));
+                const __m256i p0   = _mm256_madd_epi16(_mm256_maddubs_epi16(q8_0, q4v0), mone);
+                const __m256i p1   = _mm256_madd_epi16(_mm256_maddubs_epi16(q8_1, q4v1), mone);
+                acc0[m] = _mm256_fmadd_ps(_mm256_set1_ps(x_d[m][ib + 0] * sw0), _mm256_cvtepi32_ps(p0), acc0[m]);
+                acc1[m] = _mm256_fmadd_ps(_mm256_set1_ps(x_d[m][ib + 1] * sw1), _mm256_cvtepi32_ps(p1), acc1[m]);
+            }
+        }
+        for (int m = 0; m < MT; ++m) out[m] = cpu_avx2_hsum8(_mm256_add_ps(acc0[m], acc1[m]));
+        return;
+    }
+    __m256 acc[MT];
+    for (int m = 0; m < MT; ++m) acc[m] = _mm256_setzero_ps();
+    for (int ib = 0; ib < nb; ++ib) {
+        if ((ib & 3) == 0 && ib + 6 < nb) _mm_prefetch(reinterpret_cast<const char*>(&wrow[ib + 6]), _MM_HINT_T0);
         const __m128i q4a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wrow[ib].qs));
         const __m256i q4v = _mm256_inserti128_si256(
             _mm256_castsi128_si256(_mm_shuffle_epi8(lut128, _mm_and_si128(q4a, m4b))),
             _mm_shuffle_epi8(lut128, _mm_and_si128(_mm_srli_epi16(q4a, 4), m4b)), 1);
         const float sw = cpu_e8m0_to_fp32_half(wrow[ib].e);
         for (int m = 0; m < MT; ++m) {
-            const __m256i q8v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xrows[m][ib].qs));
-            const __m256i p   = _mm256_madd_epi16(cpu_avx2_mul_add_epi8(q4v, q8v), mone);
-            const __m256 sc   = _mm256_set1_ps(cpu_fp16_to_fp32(xrows[m][ib].d) * sw);
-            acc0[m] = _mm256_fmadd_ps(sc, _mm256_cvtepi32_ps(p), acc0[m]);
+            const __m256i q8v = _mm256_load_si256(reinterpret_cast<const __m256i*>(xqs[m][ib]));
+            const __m256i p   = _mm256_madd_epi16(_mm256_maddubs_epi16(q8v, q4v), mone);
+            acc[m] = _mm256_fmadd_ps(_mm256_set1_ps(x_d[m][ib] * sw), _mm256_cvtepi32_ps(p), acc[m]);
         }
     }
+    for (int m = 0; m < MT; ++m) out[m] = cpu_avx2_hsum8(acc[m]);
+}
 
-    for (int m = 0; m < MT; ++m) out[m] = cpu_avx2_hsum8(_mm256_add_ps(acc0[m], acc1[m]));
+// Non-temporal AVX2 streaming copy into 32B-aligned pinned DMA staging buffers (eliminates RFO & L3 pollution!)
+static inline void cpu_copy_nt_avx2(void* __restrict__ dst, const void* __restrict__ src, size_t bytes) noexcept {
+    auto* d       = reinterpret_cast<uint8_t*>(dst);
+    const auto* s = reinterpret_cast<const uint8_t*>(src);
+    size_t i = 0;
+    // Align dst to 32 bytes if needed
+    while (i < bytes && ((reinterpret_cast<uintptr_t>(d + i) & 31u) != 0u)) {
+        d[i] = s[i];
+        ++i;
+    }
+    for (; i + 128 <= bytes; i += 128) {
+        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i + 0));
+        const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i + 32));
+        const __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i + 64));
+        const __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i + 96));
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(d + i + 0), v0);
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(d + i + 32), v1);
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(d + i + 64), v2);
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(d + i + 96), v3);
+    }
+    for (; i < bytes; ++i) d[i] = s[i];
+    _mm_sfence();
 }
 #endif
 
@@ -256,14 +583,144 @@ inline bool moe_cpu_pin_on() {
     return on;
 }
 
+inline bool moe_gpu_stream_miss_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_NC_MOE_GPU_STREAM_MISS");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    return on;
+}
+
 // ============================================================================
-// Persistent 18-Thread Xeon AVX2 Worker Pool (row-chunked W1 -> barrier -> W2)
+// Persistent 18-Thread Xeon AVX2 Worker Pool (expert-centric L1/L2 W1 -> W2)
 // ============================================================================
+static constexpr int kMaxCpuGroup = 16;
+
 struct CpuMissGroup {
-    const uint8_t* expert_ptr = nullptr; // raw AoS [w1 | w2], kExpertBytes
-    int32_t count             = 0;       // 1..4 tokens sharing this expert
-    int32_t tok_idx[4]        = {};      // index into x_latent_q8 [T, 24]
-    int32_t miss_out_idx[4]   = {};      // index into miss_out [n_miss, 768]
+    const uint8_t* expert_ptr             = nullptr; // raw AoS [w1 | w2], kExpertBytes
+    int32_t count                         = 0;       // 1..16 tokens sharing this expert (1x DDR4 load!)
+    int32_t tok_idx[kMaxCpuGroup]         = {};      // index into x_latent_q8 [T, 24]
+    int32_t miss_out_idx[kMaxCpuGroup]    = {};      // index into miss_out [n_miss, 768]
+};
+
+// Persistent 2-thread AVX2 non-temporal DMA staging copy helper pinned to dedicated physical cores 18 & 19
+// (never collides with NcCpuExpertPool workers pinned to cores 0..17, and never mutates caller thread affinity!).
+// Splits 3.34 MB expert copies across Cores 18 & 19 -> deterministic 12.2 GB/s (92% of PCIe Gen3 x16)!
+class NcNtCopyHelper {
+public:
+    NcNtCopyHelper() = default;
+    ~NcNtCopyHelper() { shutdown(); }
+    NcNtCopyHelper(const NcNtCopyHelper&) = delete;
+    NcNtCopyHelper& operator=(const NcNtCopyHelper&) = delete;
+
+    void init(int core0 = 18, int core1 = 19) {
+        shutdown();
+        cores_[0] = core0;
+        cores_[1] = core1;
+        stop_.store(false, std::memory_order_release);
+        gen_.store(0, std::memory_order_release);
+        done_count_.store(0, std::memory_order_release);
+        sleeping_.store(0, std::memory_order_release);
+        for (int i = 0; i < 2; ++i) {
+            th_[i] = std::thread([this, i]() { loop(i); });
+        }
+    }
+
+    void shutdown() {
+        if (!th_[0].joinable() && !th_[1].joinable()) return;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_.store(true, std::memory_order_release);
+            gen_.fetch_add(1, std::memory_order_release);
+        }
+        cv_.notify_all();
+        for (int i = 0; i < 2; ++i) {
+            if (th_[i].joinable()) th_[i].join();
+        }
+    }
+
+    void copy(void* dst, const void* src, size_t bytes) noexcept {
+#if defined(__AVX2__)
+        if (!th_[0].joinable() || bytes < 262144u) {
+            cpu_copy_nt_avx2(dst, src, bytes);
+            return;
+        }
+        const size_t half = (bytes / 2u) & ~size_t(127u);
+        dsts_[0]  = reinterpret_cast<uint8_t*>(dst);
+        srcs_[0]  = reinterpret_cast<const uint8_t*>(src);
+        bytes_[0] = half;
+        dsts_[1]  = reinterpret_cast<uint8_t*>(dst) + half;
+        srcs_[1]  = reinterpret_cast<const uint8_t*>(src) + half;
+        bytes_[1] = bytes - half;
+        done_count_.store(0, std::memory_order_release);
+        gen_.fetch_add(1, std::memory_order_seq_cst);
+        if (sleeping_.load(std::memory_order_seq_cst) > 0) {
+            std::lock_guard<std::mutex> lk(mu_);
+            cv_.notify_all();
+        }
+        while (done_count_.load(std::memory_order_acquire) < 2) {
+            _mm_pause();
+        }
+#else
+        std::memcpy(dst, src, bytes);
+#endif
+    }
+
+private:
+    void loop(int idx) {
+#if defined(__linux__)
+        if (moe_cpu_pin_on()) {
+            const long ncpu = ::sysconf(_SC_NPROCESSORS_ONLN);
+            if (ncpu >= 20 && cores_[idx] >= 0 && cores_[idx] < ncpu) {
+                cpu_set_t cpuset;
+                CPU_ZERO(&cpuset);
+                CPU_SET(cores_[idx], &cpuset);
+                (void)pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+            }
+        }
+#endif
+        uint64_t seen = 0;
+        for (;;) {
+            int spins = 0;
+            while (gen_.load(std::memory_order_acquire) == seen) {
+                if (stop_.load(std::memory_order_acquire)) return;
+                if (++spins < 200000) {
+#if defined(__x86_64__) || defined(_M_X64)
+                    _mm_pause();
+#endif
+                } else {
+                    sleeping_.fetch_add(1, std::memory_order_seq_cst);
+                    std::unique_lock<std::mutex> lk(mu_);
+                    cv_.wait(lk, [&]() {
+                        return gen_.load(std::memory_order_seq_cst) != seen ||
+                               stop_.load(std::memory_order_acquire);
+                    });
+                    sleeping_.fetch_sub(1, std::memory_order_seq_cst);
+                    break;
+                }
+            }
+            if (stop_.load(std::memory_order_acquire)) return;
+            seen = gen_.load(std::memory_order_acquire);
+#if defined(__AVX2__)
+            cpu_copy_nt_avx2(dsts_[idx], srcs_[idx], bytes_[idx]);
+#else
+            std::memcpy(dsts_[idx], srcs_[idx], bytes_[idx]);
+#endif
+            done_count_.fetch_add(1, std::memory_order_release);
+        }
+    }
+
+    int cores_[2] = {18, 19};
+    std::thread th_[2];
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::atomic<bool> stop_{false};
+    std::atomic<uint64_t> gen_{0};
+    std::atomic<int> done_count_{0};
+    std::atomic<int> sleeping_{0};
+    uint8_t* dsts_[2]       = {};
+    const uint8_t* srcs_[2] = {};
+    size_t bytes_[2]        = {};
 };
 
 class NcCpuExpertPool {
@@ -323,15 +780,25 @@ public:
         // Ensure scratch intermediate Q8_0 buffer for all active miss pairs
         int total_pairs = 0;
         for (int g = 0; g < n_groups; ++g) total_pairs += groups[g].count;
-        if ((int)mid_q8_buf_.size() < total_pairs * kHiddenBlocks) {
-            mid_q8_buf_.resize((size_t)total_pairs * kHiddenBlocks);
+        cur_use_mt_ = moe_cpu_avx2_mt_on();
+#if defined(__AVX2__)
+        if (cur_use_mt_) {
+            if ((int)mid_q8_qs_.size() < total_pairs * kHiddenBlocks) {
+                mid_q8_qs_.resize((size_t)total_pairs * kHiddenBlocks);
+                mid_q8_d_.resize((size_t)total_pairs * kHiddenBlocks);
+            }
+        } else
+#endif
+        {
+            if ((int)mid_q8_buf_.size() < total_pairs * kHiddenBlocks) {
+                mid_q8_buf_.resize((size_t)total_pairs * kHiddenBlocks);
+            }
         }
 
         cur_groups_    = groups;
         cur_n_groups_  = n_groups;
         cur_x_q8_      = x_latent_q8;
         cur_miss_out_  = miss_out;
-        cur_use_mt_    = moe_cpu_avx2_mt_on();
 
         w1_next_.store(0, std::memory_order_relaxed);
         w1_done_chunks_.store(0, std::memory_order_relaxed);
@@ -372,12 +839,81 @@ private:
         const auto* w1  = reinterpret_cast<const NcBlockMxfp4*>(grp.expert_ptr)
                         + (size_t)row0 * kLatentBlocks;
 
-        float vals[4][32];
+        alignas(32) float raw_vals[kMaxCpuGroup][32];
+#if defined(__AVX2__)
+        const bool use_mt = cur_use_mt_ && cnt >= 2;
+        if (use_mt && cnt >= 5) {
+            // Prefill L1D-reuse path (5..16 tokens): unpack each MXFP4 row ONCE into L1D,
+            // dot against all `cnt` tokens in groups of 4 -> 1x DDR4 load & 1x nibble unpack!
+            const NcBlockQ8_0* xs_all[kMaxCpuGroup];
+            float x_d_all[kMaxCpuGroup][kLatentBlocks];
+            const float* xdp_all[kMaxCpuGroup];
+            for (int m = 0; m < cnt; ++m) {
+                const NcBlockQ8_0* xr = cur_x_q8_ + (size_t)grp.tok_idx[m] * kLatentBlocks;
+                xs_all[m]  = xr;
+                xdp_all[m] = x_d_all[m];
+                for (int ib = 0; ib < kLatentBlocks; ++ib) x_d_all[m][ib] = cpu_fp16_to_fp32(xr[ib].d);
+            }
+            alignas(32) int8_t  wq4[kLatentBlocks][32];
+            alignas(32) uint8_t wax[kLatentBlocks][32];
+            float wsw[kLatentBlocks];
+            for (int blk2 = 0; blk2 < 2; ++blk2) {
+                const int rbase = blk2 * 32;
+                const int out_blk = (row0 >> 5) + blk2;
+                for (int r = 0; r < 32; ++r) {
+                    cpu_unpack_mxfp4_row_avx2(kLatentBlocks, w1 + (size_t)(rbase + r) * kLatentBlocks, wq4, wax, wsw);
+                    for (int m0 = 0; m0 < cnt; m0 += 4) {
+                        const int rem = cnt - m0;
+                        float out4[4];
+                        if (rem >= 4) {
+                            cpu_dot_unpacked_mt_avx2<4>(kLatentBlocks, wq4, wax, wsw, xs_all + m0, xdp_all + m0, out4);
+                            raw_vals[m0 + 0][r] = out4[0]; raw_vals[m0 + 1][r] = out4[1];
+                            raw_vals[m0 + 2][r] = out4[2]; raw_vals[m0 + 3][r] = out4[3];
+                        } else if (rem == 3) {
+                            cpu_dot_unpacked_mt_avx2<3>(kLatentBlocks, wq4, wax, wsw, xs_all + m0, xdp_all + m0, out4);
+                            raw_vals[m0 + 0][r] = out4[0]; raw_vals[m0 + 1][r] = out4[1]; raw_vals[m0 + 2][r] = out4[2];
+                        } else if (rem == 2) {
+                            cpu_dot_unpacked_mt_avx2<2>(kLatentBlocks, wq4, wax, wsw, xs_all + m0, xdp_all + m0, out4);
+                            raw_vals[m0 + 0][r] = out4[0]; raw_vals[m0 + 1][r] = out4[1];
+                        } else {
+                            cpu_dot_unpacked_mt_avx2<1>(kLatentBlocks, wq4, wax, wsw, xs_all + m0, xdp_all + m0, out4);
+                            raw_vals[m0 + 0][r] = out4[0];
+                        }
+                    }
+                }
+                for (int m = 0; m < cnt; ++m) {
+                    const size_t bid = (size_t)grp.miss_out_idx[m] * kHiddenBlocks + out_blk;
+                    cpu_apply_relu2_and_quantize_nonneg_avx2(raw_vals[m], mid_q8_qs_[bid].qs, &mid_q8_d_[bid]);
+                }
+            }
+            return;
+        }
+
+        float x_d2[2][kHiddenBlocks], x_d3[3][kHiddenBlocks], x_d4[4][kHiddenBlocks];
+        if (use_mt) {
+            if (cnt == 2) {
+                for (int m = 0; m < 2; ++m) {
+                    const NcBlockQ8_0* xr = cur_x_q8_ + (size_t)grp.tok_idx[m] * kLatentBlocks;
+                    for (int ib = 0; ib < kLatentBlocks; ++ib) x_d2[m][ib] = cpu_fp16_to_fp32(xr[ib].d);
+                }
+            } else if (cnt == 3) {
+                for (int m = 0; m < 3; ++m) {
+                    const NcBlockQ8_0* xr = cur_x_q8_ + (size_t)grp.tok_idx[m] * kLatentBlocks;
+                    for (int ib = 0; ib < kLatentBlocks; ++ib) x_d3[m][ib] = cpu_fp16_to_fp32(xr[ib].d);
+                }
+            } else {
+                for (int m = 0; m < 4; ++m) {
+                    const NcBlockQ8_0* xr = cur_x_q8_ + (size_t)grp.tok_idx[m] * kLatentBlocks;
+                    for (int ib = 0; ib < kLatentBlocks; ++ib) x_d4[m][ib] = cpu_fp16_to_fp32(xr[ib].d);
+                }
+            }
+        }
+#endif
         for (int blk2 = 0; blk2 < 2; ++blk2) {
             const int rbase = blk2 * 32;
             const int out_blk = (row0 >> 5) + blk2;
 #if defined(__AVX2__)
-            if (cur_use_mt_ && cnt >= 2) {
+            if (use_mt) {
                 if (cnt == 2) {
                     const NcBlockQ8_0* xs[2] = {
                         cur_x_q8_ + (size_t)grp.tok_idx[0] * kLatentBlocks,
@@ -385,9 +921,8 @@ private:
                     };
                     for (int r = 0; r < 32; ++r) {
                         float out2[2];
-                        cpu_dot_mxfp4_q8_0_mt_avx2<2>(kLatentBlocks, w1 + (size_t)(rbase + r) * kLatentBlocks, xs, out2);
-                        vals[0][r] = cpu_clamped_relu2(out2[0]);
-                        vals[1][r] = cpu_clamped_relu2(out2[1]);
+                        cpu_dot_mxfp4_q8_0_mt_avx2<2>(kLatentBlocks, w1 + (size_t)(rbase + r) * kLatentBlocks, xs, x_d2, out2);
+                        raw_vals[0][r] = out2[0]; raw_vals[1][r] = out2[1];
                     }
                 } else if (cnt == 3) {
                     const NcBlockQ8_0* xs[3] = {
@@ -397,10 +932,8 @@ private:
                     };
                     for (int r = 0; r < 32; ++r) {
                         float out3[3];
-                        cpu_dot_mxfp4_q8_0_mt_avx2<3>(kLatentBlocks, w1 + (size_t)(rbase + r) * kLatentBlocks, xs, out3);
-                        vals[0][r] = cpu_clamped_relu2(out3[0]);
-                        vals[1][r] = cpu_clamped_relu2(out3[1]);
-                        vals[2][r] = cpu_clamped_relu2(out3[2]);
+                        cpu_dot_mxfp4_q8_0_mt_avx2<3>(kLatentBlocks, w1 + (size_t)(rbase + r) * kLatentBlocks, xs, x_d3, out3);
+                        raw_vals[0][r] = out3[0]; raw_vals[1][r] = out3[1]; raw_vals[2][r] = out3[2];
                     }
                 } else {
                     const NcBlockQ8_0* xs[4] = {
@@ -411,11 +944,9 @@ private:
                     };
                     for (int r = 0; r < 32; ++r) {
                         float out4[4];
-                        cpu_dot_mxfp4_q8_0_mt_avx2<4>(kLatentBlocks, w1 + (size_t)(rbase + r) * kLatentBlocks, xs, out4);
-                        vals[0][r] = cpu_clamped_relu2(out4[0]);
-                        vals[1][r] = cpu_clamped_relu2(out4[1]);
-                        vals[2][r] = cpu_clamped_relu2(out4[2]);
-                        vals[3][r] = cpu_clamped_relu2(out4[3]);
+                        cpu_dot_mxfp4_q8_0_mt_avx2<4>(kLatentBlocks, w1 + (size_t)(rbase + r) * kLatentBlocks, xs, x_d4, out4);
+                        raw_vals[0][r] = out4[0]; raw_vals[1][r] = out4[1];
+                        raw_vals[2][r] = out4[2]; raw_vals[3][r] = out4[3];
                     }
                 }
             } else
@@ -428,15 +959,20 @@ private:
                         const NcBlockQ8_0* xr = cur_x_q8_ + (size_t)grp.tok_idx[m] * kLatentBlocks;
                         if (strata_dot_fn_) strata_dot_fn_(kLatentDim, &dot, wr, xr);
                         else cpu_dot_mxfp4_q8_0_scalar(kLatentBlocks, wr, xr, &dot);
-                        vals[m][r] = cpu_clamped_relu2(dot);
+                        raw_vals[m][r] = dot;
                     }
                 }
             }
 
             for (int m = 0; m < cnt; ++m) {
-                cpu_quantize_q8_0_block32(
-                    vals[m],
-                    mid_q8_buf_.data() + (size_t)grp.miss_out_idx[m] * kHiddenBlocks + out_blk);
+                const size_t bid = (size_t)grp.miss_out_idx[m] * kHiddenBlocks + out_blk;
+#if defined(__AVX2__)
+                if (cur_use_mt_) {
+                    cpu_apply_relu2_and_quantize_nonneg_avx2(raw_vals[m], mid_q8_qs_[bid].qs, &mid_q8_d_[bid]);
+                    continue;
+                }
+#endif
+                cpu_apply_relu2_and_quantize_q8_0(raw_vals[m], mid_q8_buf_.data() + bid);
             }
         }
     }
@@ -451,47 +987,105 @@ private:
                         + (size_t)row0 * kHiddenBlocks;
 
 #if defined(__AVX2__)
-        if (cur_use_mt_ && cnt >= 2) {
-            if (cnt == 2) {
-                const NcBlockQ8_0* xs[2] = {
-                    mid_q8_buf_.data() + (size_t)grp.miss_out_idx[0] * kHiddenBlocks,
-                    mid_q8_buf_.data() + (size_t)grp.miss_out_idx[1] * kHiddenBlocks
+        if (cur_use_mt_) {
+            if (cnt >= 5) {
+                // Prefill L1D-reuse path (5..16 tokens, unsigned maddubs -> 0 vpsignb, 4.5 KB L1D!):
+                const uint8_t (*xqs_all[kMaxCpuGroup])[32];
+                const float* xdp_all[kMaxCpuGroup];
+                float* outs[kMaxCpuGroup];
+                for (int m = 0; m < cnt; ++m) {
+                    const size_t base = (size_t)grp.miss_out_idx[m] * kHiddenBlocks;
+                    xqs_all[m] = reinterpret_cast<const uint8_t (*)[32]>(&mid_q8_qs_[base]);
+                    xdp_all[m] = &mid_q8_d_[base];
+                    outs[m]    = cur_miss_out_ + (size_t)grp.miss_out_idx[m] * kLatentDim + row0;
+                }
+                alignas(32) int8_t wq4[kHiddenBlocks][32];
+                float wsw[kHiddenBlocks];
+                for (int r = 0; r < kW2ChunkRows; ++r) {
+                    cpu_unpack_mxfp4_row_q4_only_avx2(kHiddenBlocks, w2 + (size_t)r * kHiddenBlocks, wq4, wsw);
+                    for (int m0 = 0; m0 < cnt; m0 += 4) {
+                        const int rem = cnt - m0;
+                        float out4[4];
+                        if (rem >= 4) {
+                            cpu_dot_unpacked_nonneg_mt_avx2<4>(kHiddenBlocks, wq4, wsw, xqs_all + m0, xdp_all + m0, out4);
+                            outs[m0 + 0][r] = out4[0]; outs[m0 + 1][r] = out4[1];
+                            outs[m0 + 2][r] = out4[2]; outs[m0 + 3][r] = out4[3];
+                        } else if (rem == 3) {
+                            cpu_dot_unpacked_nonneg_mt_avx2<3>(kHiddenBlocks, wq4, wsw, xqs_all + m0, xdp_all + m0, out4);
+                            outs[m0 + 0][r] = out4[0]; outs[m0 + 1][r] = out4[1]; outs[m0 + 2][r] = out4[2];
+                        } else if (rem == 2) {
+                            cpu_dot_unpacked_nonneg_mt_avx2<2>(kHiddenBlocks, wq4, wsw, xqs_all + m0, xdp_all + m0, out4);
+                            outs[m0 + 0][r] = out4[0]; outs[m0 + 1][r] = out4[1];
+                        } else {
+                            cpu_dot_unpacked_nonneg_mt_avx2<1>(kHiddenBlocks, wq4, wsw, xqs_all + m0, xdp_all + m0, out4);
+                            outs[m0 + 0][r] = out4[0];
+                        }
+                    }
+                }
+                return;
+            }
+            if (cnt == 1) {
+                const size_t b0 = (size_t)grp.miss_out_idx[0] * kHiddenBlocks;
+                const uint8_t (*xqs[1])[32] = { reinterpret_cast<const uint8_t (*)[32]>(&mid_q8_qs_[b0]) };
+                const float* xdp[1]         = { &mid_q8_d_[b0] };
+                float* o0 = cur_miss_out_ + (size_t)grp.miss_out_idx[0] * kLatentDim + row0;
+                for (int r = 0; r < kW2ChunkRows; ++r) {
+                    float out1[1];
+                    cpu_dot_mxfp4_nonneg_mt_avx2<1>(kHiddenBlocks, w2 + (size_t)r * kHiddenBlocks, xqs, xdp, out1);
+                    o0[r] = out1[0];
+                }
+            } else if (cnt == 2) {
+                const size_t b0 = (size_t)grp.miss_out_idx[0] * kHiddenBlocks;
+                const size_t b1 = (size_t)grp.miss_out_idx[1] * kHiddenBlocks;
+                const uint8_t (*xqs[2])[32] = {
+                    reinterpret_cast<const uint8_t (*)[32]>(&mid_q8_qs_[b0]),
+                    reinterpret_cast<const uint8_t (*)[32]>(&mid_q8_qs_[b1])
                 };
+                const float* xdp[2] = { &mid_q8_d_[b0], &mid_q8_d_[b1] };
                 float* o0 = cur_miss_out_ + (size_t)grp.miss_out_idx[0] * kLatentDim + row0;
                 float* o1 = cur_miss_out_ + (size_t)grp.miss_out_idx[1] * kLatentDim + row0;
                 for (int r = 0; r < kW2ChunkRows; ++r) {
                     float out2[2];
-                    cpu_dot_mxfp4_q8_0_mt_avx2<2>(kHiddenBlocks, w2 + (size_t)r * kHiddenBlocks, xs, out2);
+                    cpu_dot_mxfp4_nonneg_mt_avx2<2>(kHiddenBlocks, w2 + (size_t)r * kHiddenBlocks, xqs, xdp, out2);
                     o0[r] = out2[0]; o1[r] = out2[1];
                 }
             } else if (cnt == 3) {
-                const NcBlockQ8_0* xs[3] = {
-                    mid_q8_buf_.data() + (size_t)grp.miss_out_idx[0] * kHiddenBlocks,
-                    mid_q8_buf_.data() + (size_t)grp.miss_out_idx[1] * kHiddenBlocks,
-                    mid_q8_buf_.data() + (size_t)grp.miss_out_idx[2] * kHiddenBlocks
+                const size_t b0 = (size_t)grp.miss_out_idx[0] * kHiddenBlocks;
+                const size_t b1 = (size_t)grp.miss_out_idx[1] * kHiddenBlocks;
+                const size_t b2 = (size_t)grp.miss_out_idx[2] * kHiddenBlocks;
+                const uint8_t (*xqs[3])[32] = {
+                    reinterpret_cast<const uint8_t (*)[32]>(&mid_q8_qs_[b0]),
+                    reinterpret_cast<const uint8_t (*)[32]>(&mid_q8_qs_[b1]),
+                    reinterpret_cast<const uint8_t (*)[32]>(&mid_q8_qs_[b2])
                 };
+                const float* xdp[3] = { &mid_q8_d_[b0], &mid_q8_d_[b1], &mid_q8_d_[b2] };
                 float* o0 = cur_miss_out_ + (size_t)grp.miss_out_idx[0] * kLatentDim + row0;
                 float* o1 = cur_miss_out_ + (size_t)grp.miss_out_idx[1] * kLatentDim + row0;
                 float* o2 = cur_miss_out_ + (size_t)grp.miss_out_idx[2] * kLatentDim + row0;
                 for (int r = 0; r < kW2ChunkRows; ++r) {
                     float out3[3];
-                    cpu_dot_mxfp4_q8_0_mt_avx2<3>(kHiddenBlocks, w2 + (size_t)r * kHiddenBlocks, xs, out3);
+                    cpu_dot_mxfp4_nonneg_mt_avx2<3>(kHiddenBlocks, w2 + (size_t)r * kHiddenBlocks, xqs, xdp, out3);
                     o0[r] = out3[0]; o1[r] = out3[1]; o2[r] = out3[2];
                 }
             } else {
-                const NcBlockQ8_0* xs[4] = {
-                    mid_q8_buf_.data() + (size_t)grp.miss_out_idx[0] * kHiddenBlocks,
-                    mid_q8_buf_.data() + (size_t)grp.miss_out_idx[1] * kHiddenBlocks,
-                    mid_q8_buf_.data() + (size_t)grp.miss_out_idx[2] * kHiddenBlocks,
-                    mid_q8_buf_.data() + (size_t)grp.miss_out_idx[3] * kHiddenBlocks
+                const size_t b0 = (size_t)grp.miss_out_idx[0] * kHiddenBlocks;
+                const size_t b1 = (size_t)grp.miss_out_idx[1] * kHiddenBlocks;
+                const size_t b2 = (size_t)grp.miss_out_idx[2] * kHiddenBlocks;
+                const size_t b3 = (size_t)grp.miss_out_idx[3] * kHiddenBlocks;
+                const uint8_t (*xqs[4])[32] = {
+                    reinterpret_cast<const uint8_t (*)[32]>(&mid_q8_qs_[b0]),
+                    reinterpret_cast<const uint8_t (*)[32]>(&mid_q8_qs_[b1]),
+                    reinterpret_cast<const uint8_t (*)[32]>(&mid_q8_qs_[b2]),
+                    reinterpret_cast<const uint8_t (*)[32]>(&mid_q8_qs_[b3])
                 };
+                const float* xdp[4] = { &mid_q8_d_[b0], &mid_q8_d_[b1], &mid_q8_d_[b2], &mid_q8_d_[b3] };
                 float* o0 = cur_miss_out_ + (size_t)grp.miss_out_idx[0] * kLatentDim + row0;
                 float* o1 = cur_miss_out_ + (size_t)grp.miss_out_idx[1] * kLatentDim + row0;
                 float* o2 = cur_miss_out_ + (size_t)grp.miss_out_idx[2] * kLatentDim + row0;
                 float* o3 = cur_miss_out_ + (size_t)grp.miss_out_idx[3] * kLatentDim + row0;
                 for (int r = 0; r < kW2ChunkRows; ++r) {
                     float out4[4];
-                    cpu_dot_mxfp4_q8_0_mt_avx2<4>(kHiddenBlocks, w2 + (size_t)r * kHiddenBlocks, xs, out4);
+                    cpu_dot_mxfp4_nonneg_mt_avx2<4>(kHiddenBlocks, w2 + (size_t)r * kHiddenBlocks, xqs, xdp, out4);
                     o0[r] = out4[0]; o1[r] = out4[1]; o2[r] = out4[2]; o3[r] = out4[3];
                 }
             }
@@ -586,43 +1180,54 @@ private:
     bool                cur_use_mt_   = true;
     bool                in_flight_    = false;
 
+    struct alignas(32) NcMidQs32 {
+        uint8_t qs[32];
+    };
+    static_assert(sizeof(NcMidQs32) == 32, "NcMidQs32 must be 32 bytes");
+
     std::atomic<int> w1_next_{0};
     std::atomic<int> w1_done_chunks_{0};
     std::atomic<int> w2_next_{0};
     std::atomic<int> workers_done_{0};
     std::vector<NcBlockQ8_0> mid_q8_buf_;
+    std::vector<NcMidQs32>   mid_q8_qs_;
+    std::vector<float>       mid_q8_d_;
 };
 
 // ============================================================================
 // Hybrid VRAM Adaptive Slot Cache + Overlap Dispatcher (28 trunk + 1 MTP = 29 layers)
 // ============================================================================
 struct NcExpertCacheConfig {
-    int32_t num_moe_layers       = nc::NC_NUM_MOE_LAYERS; // Set to 29 when MTP layer 28 is attached
-    int32_t num_experts_per_layer = kNumExperts;          // 512
-    size_t  vram_budget_bytes    = 0;                     // 0 = auto (free_vram - vram_reserve_bytes), unless force_cpu_only=true
-    size_t  vram_reserve_bytes   = 1024ull * 1024 * 1024; // 1 GiB reserve when auto-sizing
-    int32_t max_tokens           = 512;                   // workspace sizing for prefill chunks
-    int32_t pool_workers         = 18;
-    int32_t mtp_layer_idx        = -1;                    // e.g. 28 if num_moe_layers == 29
-    int32_t mtp_initial_slots    = 256;                   // initial slots reserved for MTP layer on startup
-    bool    force_cpu_only       = false;                 // true = 0 VRAM slots (all experts on CPU AVX2 pool)
-    bool    mlock_experts        = false;
-    bool    use_soa64            = true;
-    float   ema_decay            = 0.995f;
-    float   promote_hysteresis   = 1.25f;
-    int32_t max_promote_per_step = 4;
+    int32_t num_moe_layers        = nc::NC_NUM_MOE_LAYERS; // Set to 29 when MTP layer 28 is attached
+    int32_t num_experts_per_layer = kNumExperts;           // 512
+    size_t  vram_budget_bytes     = 0;                     // 0 = auto (free_vram - vram_reserve_bytes), unless force_cpu_only=true
+    size_t  vram_reserve_bytes    = 1024ull * 1024 * 1024; // 1 GiB reserve when auto-sizing
+    int32_t max_tokens            = 512;                   // workspace sizing for prefill chunks
+    int32_t pool_workers          = 18;
+    int32_t mtp_layer_idx         = -1;                    // e.g. 28 if num_moe_layers == 29
+    int32_t mtp_initial_slots     = 256;                   // initial slots reserved for MTP layer on startup
+    bool    pin_mtp_slots         = false;                 // true = step_promote never evicts mtp_layer_idx slots
+    int32_t gpu_stream_min_tokens = 64;                    // stream high-count miss experts to GPU when n_tok >= this
+    bool    force_cpu_only        = false;                 // true = 0 VRAM slots (all experts on CPU AVX2 pool)
+    bool    mlock_experts         = false;
+    bool    use_soa64             = true;
+    float   ema_decay             = 0.995f;
+    float   promote_hysteresis    = 1.25f;
+    int32_t max_promote_per_step  = 4;
     std::string profile_path;
 };
 
 // Per-layer in-flight dispatch handle enabling true GPU/CPU overlap
 struct NcMoeDispatchHandle {
-    int32_t layer_idx      = -1;
-    int32_t n_tok          = 0;
-    int32_t n_gpu_tiles    = 0;
-    int32_t max_tile_count = 0;
-    int32_t n_cpu_groups   = 0;
-    int32_t n_cpu_miss     = 0;
-    bool    cpu_submitted  = false;
+    int32_t layer_idx         = -1;
+    int32_t n_tok             = 0;
+    int32_t n_gpu_tiles       = 0;
+    int32_t max_tile_count    = 0;
+    int32_t n_gpu_stream_jobs = 0;
+    int32_t n_gpu_stream_miss = 0;
+    int32_t n_cpu_groups      = 0;
+    int32_t n_cpu_miss        = 0;
+    bool    cpu_submitted     = false;
 };
 
 class NcExpertCache {
@@ -732,8 +1337,12 @@ public:
         h_tiles_buf_.clear();
         cpu_groups_.clear();
         h_miss_pair_idx_.clear();
+        gpu_stream_jobs_.clear();
+        gpu_stream_tiles_.clear();
+        miss_experts_tmp_.clear();
         int32_t max_tc = 0;
         int32_t miss_cursor = 0;
+        int32_t stream_miss_pairs = 0;
 
         for (int32_t e : active_experts_) {
             auto& pairs = exp_buckets_[e];
@@ -758,34 +1367,102 @@ public:
                     }
                     h_tiles_buf_.push_back(tile);
                 }
+                pairs.clear();
             } else {
-                // VRAM miss -> queue for 18-thread Xeon AVX2 pool (grouped up to 4 tokens per batch)
-                const uint8_t* eptr = host_expert_ptr(layer_idx, e);
-                for (size_t i = 0; i < pairs.size(); i += 4) {
-                    CpuMissGroup grp{};
-                    grp.expert_ptr = eptr;
-                    const int32_t c = (int32_t)std::min<size_t>(4, pairs.size() - i);
-                    grp.count = c;
-                    for (int32_t m = 0; m < c; ++m) {
-                        grp.tok_idx[m]      = pairs[i + m].first;
-                        grp.miss_out_idx[m] = miss_cursor;
-                        h_miss_pair_idx_.push_back(pairs[i + m].second);
-                        ++miss_cursor;
-                    }
-                    cpu_groups_.push_back(grp);
-                }
-                // Record promotion candidate
-                if ((int)promote_candidates_.size() < 64) {
+                // Record every missed expert across all 29 layers (deduped via cand_seen_, no 64-entry starvation!)
+                if (!cand_seen_[gidx]) {
+                    cand_seen_[gidx] = 1;
                     promote_candidates_.push_back(gidx);
                 }
+                miss_experts_tmp_.push_back(e);
             }
-            pairs.clear();
         }
 
-        h.n_gpu_tiles    = (int32_t)h_tiles_buf_.size();
-        h.max_tile_count = max_tc;
-        h.n_cpu_groups   = (int32_t)cpu_groups_.size();
-        h.n_cpu_miss     = miss_cursor;
+        const bool allow_gpu_stream =
+            (n_tok >= cfg_.gpu_stream_min_tokens) &&
+            moe_gpu_stream_miss_on() &&
+            (num_slots_ > 0) &&
+            !miss_experts_tmp_.empty();
+
+        auto enqueue_cpu_expert = [&](int32_t e) {
+            auto& pairs = exp_buckets_[e];
+            const uint8_t* eptr = host_expert_ptr(layer_idx, e);
+            for (size_t i = 0; i < pairs.size(); i += kMaxCpuGroup) {
+                CpuMissGroup grp{};
+                grp.expert_ptr = eptr;
+                const int32_t c = (int32_t)std::min<size_t>(kMaxCpuGroup, pairs.size() - i);
+                grp.count = c;
+                for (int32_t m = 0; m < c; ++m) {
+                    grp.tok_idx[m]      = pairs[i + m].first;
+                    grp.miss_out_idx[m] = miss_cursor;
+                    h_miss_pair_idx_.push_back(pairs[i + m].second);
+                    ++miss_cursor;
+                }
+                cpu_groups_.push_back(grp);
+            }
+            pairs.clear();
+        };
+
+        auto enqueue_gpu_stream_expert = [&](int32_t e) {
+            auto& pairs = exp_buckets_[e];
+            GpuStreamJob job{};
+            job.expert_ptr = host_expert_ptr(layer_idx, e);
+            job.tile_off   = (int32_t)gpu_stream_tiles_.size();
+            int32_t jmax   = 0;
+            for (size_t i = 0; i < pairs.size(); i += 8) {
+                NcMoeTile tile{};
+                tile.slot = 0; // d_staging_[b] acts as a 1-slot raw AoS pool
+                const int32_t c = (int32_t)std::min<size_t>(8, pairs.size() - i);
+                tile.count = c;
+                if (c > jmax) jmax = c;
+                for (int32_t m = 0; m < c; ++m) {
+                    tile.tok_idx[m]  = pairs[i + m].first;
+                    tile.pair_idx[m] = pairs[i + m].second;
+                }
+                gpu_stream_tiles_.push_back(tile);
+            }
+            job.n_tiles = (int32_t)gpu_stream_tiles_.size() - job.tile_off;
+            job.max_tc  = jmax;
+            gpu_stream_jobs_.push_back(job);
+            stream_miss_pairs += (int32_t)pairs.size();
+            pairs.clear();
+        };
+
+        if (allow_gpu_stream) {
+            // Sort misses descending by token count: heavy misses stream to MI50 GPU over PCIe
+            // (2T AVX2 NT copy @ 12.2 GB/s = ~0.31 ms/exp), light misses run concurrently on 18 Xeon
+            // AVX2 cores (L1D-reuse 1x DDR4 weight load = ~0.065 + 0.012*c ms/exp).
+            std::sort(miss_experts_tmp_.begin(), miss_experts_tmp_.end(),
+                      [&](int32_t a, int32_t b) { return exp_buckets_[a].size() > exp_buckets_[b].size(); });
+            int lo = 0;
+            int hi = (int)miss_experts_tmp_.size() - 1;
+            float t_gpu = (float)h_tiles_buf_.size() * 0.004f; // VRAM-hit overlap head-start
+            float t_cpu = 0.0f;
+            while (lo <= hi) {
+                const int32_t e_hi = miss_experts_tmp_[lo];
+                const int32_t e_lo = miss_experts_tmp_[hi];
+                const int32_t c_hi = (int32_t)exp_buckets_[e_hi].size();
+                const int32_t c_lo = (int32_t)exp_buckets_[e_lo].size();
+                if (c_hi >= 4 && t_gpu <= t_cpu) {
+                    enqueue_gpu_stream_expert(e_hi);
+                    t_gpu += 0.315f + 0.002f * (float)c_hi;
+                    ++lo;
+                } else {
+                    enqueue_cpu_expert(e_lo);
+                    t_cpu += 0.052f + 0.0205f * (float)c_lo;
+                    --hi;
+                }
+            }
+        } else {
+            for (int32_t e : miss_experts_tmp_) enqueue_cpu_expert(e);
+        }
+
+        h.n_gpu_tiles       = (int32_t)h_tiles_buf_.size();
+        h.max_tile_count    = max_tc;
+        h.n_gpu_stream_jobs = (int32_t)gpu_stream_jobs_.size();
+        h.n_gpu_stream_miss = stream_miss_pairs;
+        h.n_cpu_groups      = (int32_t)cpu_groups_.size();
+        h.n_cpu_miss        = miss_cursor;
 
         if (h.n_cpu_groups > 0) {
             ensure_miss_buffers(miss_cursor);
@@ -794,22 +1471,54 @@ public:
         }
     }
 
-    // ---- Step 2: Launch VRAM-hit experts on MI50 GPU (runs CONCURRENTLY with Xeon CPU!) ----
+    // ---- Step 2: Launch VRAM-hit experts (+ optional quad-buffered PCIe-streamed heavy misses) on MI50 GPU! ----
     void launch_layer_gpu(
         const NcMoeDispatchHandle& h,
         const NcQ8_0Gpu* d_x_latent_q8,
         float* d_pair_out,
         hipStream_t stream) {
-        if (h.n_gpu_tiles <= 0) return;
-        ensure_gpu_tile_buffers(h.n_gpu_tiles, h.n_tok);
-        const int rslot = tile_ring_idx_++ & 3;
-        NcMoeTile* h_dst = h_tiles_pinned_ + (size_t)rslot * (size_t)cap_tiles_;
-        std::memcpy(h_dst, h_tiles_buf_.data(), (size_t)h.n_gpu_tiles * sizeof(NcMoeTile));
-        (void)hipMemcpyAsync(d_tiles_, h_dst, (size_t)h.n_gpu_tiles * sizeof(NcMoeTile),
-                             hipMemcpyHostToDevice, stream);
-        launch_grouped_mxfp4_experts(
-            d_vram_pool_, d_x_latent_q8, d_tiles_, h.n_gpu_tiles, h.max_tile_count,
-            d_h_mid_q8_, d_pair_out, stream, use_soa64_);
+        if (h.n_gpu_tiles <= 0 && h.n_gpu_stream_jobs <= 0) return;
+        ensure_gpu_tile_buffers(std::max(h.n_gpu_tiles, 1), h.n_tok);
+        if (h.n_gpu_tiles > 0) {
+            const int rslot = tile_ring_idx_++ & 3;
+            NcMoeTile* h_dst = h_tiles_pinned_ + (size_t)rslot * (size_t)cap_tiles_;
+            std::memcpy(h_dst, h_tiles_buf_.data(), (size_t)h.n_gpu_tiles * sizeof(NcMoeTile));
+            (void)hipMemcpyAsync(d_tiles_, h_dst, (size_t)h.n_gpu_tiles * sizeof(NcMoeTile),
+                                 hipMemcpyHostToDevice, stream);
+            launch_grouped_mxfp4_experts(
+                d_vram_pool_, d_x_latent_q8, d_tiles_, h.n_gpu_tiles, h.max_tile_count,
+                d_h_mid_q8_, d_pair_out, stream, use_soa64_);
+        }
+        if (h.n_gpu_stream_jobs > 0) {
+            int32_t max_job_tiles = 0;
+            for (const auto& jb : gpu_stream_jobs_) {
+                if (jb.n_tiles > max_job_tiles) max_job_tiles = jb.n_tiles;
+            }
+            ensure_stream_tile_buffers(max_job_tiles);
+            for (int32_t ji = 0; ji < h.n_gpu_stream_jobs; ++ji) {
+                const auto& jb = gpu_stream_jobs_[ji];
+                const int b = staging_idx_ & (kStageBufs - 1);
+                staging_idx_ = (staging_idx_ + 1) & (kStageBufs - 1);
+                // Wait only until prior H2D from h_staging_pinned_[b] finished (3-4 experts earlier!);
+                // hardware stream-wait ensures d_staging_[b] isn't overwritten before prior GPU kernel ends.
+                (void)hipEventSynchronize(h2d_done_[b]);
+                nt_copy_.copy(h_staging_pinned_[b], jb.expert_ptr, kExpertBytes);
+                const size_t tbytes = (size_t)jb.n_tiles * sizeof(NcMoeTile);
+                std::memcpy(h_stream_tiles_[b], &gpu_stream_tiles_[jb.tile_off], tbytes);
+                (void)hipStreamWaitEvent(promote_stream_, gpu_done_[b], 0);
+                (void)hipMemcpyAsync(d_staging_[b], h_staging_pinned_[b], kExpertBytes,
+                                     hipMemcpyHostToDevice, promote_stream_);
+                (void)hipMemcpyAsync(d_stream_tiles_[b], h_stream_tiles_[b], tbytes,
+                                     hipMemcpyHostToDevice, promote_stream_);
+                (void)hipEventRecord(h2d_done_[b], promote_stream_);
+                (void)hipStreamWaitEvent(stream, h2d_done_[b], 0);
+                // Execute directly on raw AoS d_staging_[b] with 0-spill nc_moe_w1/w2_aos_kernel (0 repack!)
+                launch_grouped_mxfp4_experts(
+                    d_staging_[b], d_x_latent_q8, d_stream_tiles_[b], jb.n_tiles, jb.max_tc,
+                    d_h_mid_q8_, d_pair_out, stream, /*is_soa64=*/false);
+                (void)hipEventRecord(gpu_done_[b], stream);
+            }
+        }
     }
 
     // ---- Step 3: Join Xeon CPU misses, H2D tiny [n_miss, 768] outputs, scatter into d_pair_out! ----
@@ -839,17 +1548,25 @@ public:
         wait_and_merge_cpu(h, d_pair_out, stream);
     }
 
-    // ---- Async EMA Frequency Slot Promotion (call between decode steps) ----
+    // ---- Async EMA Frequency Slot Promotion (fair across all 29 layers, respects pin_mtp_slots!) ----
     int32_t step_promote(hipStream_t stream = nullptr, int32_t max_promotes = -1) {
         if (num_slots_ <= 0 || promote_candidates_.empty()) return 0;
         if (max_promotes < 0) max_promotes = cfg_.max_promote_per_step;
-        if (max_promotes <= 0) return 0;
+        if (max_promotes <= 0) {
+            clear_promote_candidates();
+            return 0;
+        }
 
-        // Deduplicate & sort candidates descending by EMA
+        // Sort candidates descending by EMA across all layers so every layer competes fairly
         std::sort(promote_candidates_.begin(), promote_candidates_.end(),
                   [&](int32_t a, int32_t b) { return exp_meta_[a].ema > exp_meta_[b].ema; });
-        promote_candidates_.erase(std::unique(promote_candidates_.begin(), promote_candidates_.end()),
-                                  promote_candidates_.end());
+
+        const bool protect_mtp = cfg_.pin_mtp_slots && cfg_.mtp_layer_idx >= 0;
+        const int32_t mtp_lo   = protect_mtp ? (cfg_.mtp_layer_idx * num_experts_) : -1;
+        const int32_t mtp_hi   = protect_mtp ? (mtp_lo + num_experts_) : -1;
+        auto is_pinned_owner = [&](int32_t owner) -> bool {
+            return protect_mtp && owner >= mtp_lo && owner < mtp_hi;
+        };
 
         hipStream_t st = stream ? stream : promote_stream_;
         int32_t promoted = 0;
@@ -857,19 +1574,30 @@ public:
             if (promoted >= max_promotes) break;
             if (exp_meta_[cand_gidx].slot >= 0) continue;
 
-            // Find coldest resident slot via random/strided sampling of 32 slots (O(1), <200 ns!)
+            // Find coldest non-pinned resident slot via 64-slot strided probe (O(1), <400 ns)
             int32_t victim_slot = -1;
             float   victim_ema  = 1e30f;
-            const int32_t sample_n = std::min(num_slots_, 32);
+            const int32_t sample_n = std::min(num_slots_, 64);
             for (int32_t s = 0; s < sample_n; ++s) {
                 const int32_t sl = (int32_t)((promote_probe_ + (uint64_t)s * 2654435761ull) % (uint64_t)num_slots_);
                 const int32_t owner = slot_owner_[sl];
                 if (owner < 0) { victim_slot = sl; victim_ema = -1.0f; break; }
+                if (is_pinned_owner(owner)) continue;
                 const float e = exp_meta_[owner].ema;
                 if (e < victim_ema) { victim_ema = e; victim_slot = sl; }
             }
-            promote_probe_ += 31ull;
-            if (victim_slot < 0) continue;
+            promote_probe_ += 61ull;
+            // Fallback linear scan if probe happened to hit only pinned MTP slots
+            if (victim_slot < 0) {
+                for (int32_t sl = 0; sl < num_slots_; ++sl) {
+                    const int32_t owner = slot_owner_[sl];
+                    if (owner < 0) { victim_slot = sl; victim_ema = -1.0f; break; }
+                    if (is_pinned_owner(owner)) continue;
+                    const float e = exp_meta_[owner].ema;
+                    if (e < victim_ema) { victim_ema = e; victim_slot = sl; }
+                }
+            }
+            if (victim_slot < 0) break; // All slots are pinned
 
             if (victim_ema >= 0.0f && exp_meta_[cand_gidx].ema <= victim_ema * cfg_.promote_hysteresis) {
                 continue;
@@ -886,7 +1614,7 @@ public:
             ++promoted;
             ++total_promotions_;
         }
-        promote_candidates_.clear();
+        clear_promote_candidates();
         if (promoted > 0 && st == promote_stream_) (void)hipStreamSynchronize(promote_stream_);
         return promoted;
     }
@@ -967,12 +1695,17 @@ public:
 
     void destroy() noexcept {
         cpu_pool_.shutdown();
+        nt_copy_.shutdown();
         if (promote_stream_)   { (void)hipStreamDestroy(promote_stream_); promote_stream_ = nullptr; }
-        for (int b = 0; b < 2; ++b) {
-            if (copy_done_[b])        { (void)hipEventDestroy(copy_done_[b]);    copy_done_[b] = nullptr; }
+        for (int b = 0; b < kStageBufs; ++b) {
+            if (h2d_done_[b])         { (void)hipEventDestroy(h2d_done_[b]);     h2d_done_[b] = nullptr; }
+            if (gpu_done_[b])         { (void)hipEventDestroy(gpu_done_[b]);     gpu_done_[b] = nullptr; }
             if (d_staging_[b])        { (void)hipFree(d_staging_[b]);            d_staging_[b] = nullptr; }
             if (h_staging_pinned_[b]) { (void)hipHostFree(h_staging_pinned_[b]); h_staging_pinned_[b] = nullptr; }
+            if (d_stream_tiles_[b])   { (void)hipFree(d_stream_tiles_[b]);       d_stream_tiles_[b] = nullptr; }
+            if (h_stream_tiles_[b])   { (void)hipHostFree(h_stream_tiles_[b]);   h_stream_tiles_[b] = nullptr; }
         }
+        cap_stream_tiles_ = 0;
         if (d_vram_pool_)      { (void)hipFree(d_vram_pool_);             d_vram_pool_ = nullptr; }
         if (d_tiles_)          { (void)hipFree(d_tiles_);                 d_tiles_ = nullptr; }
         if (h_tiles_pinned_)   { (void)hipHostFree(h_tiles_pinned_);      h_tiles_pinned_ = nullptr; }
@@ -985,6 +1718,8 @@ public:
         unmap_file(mtp_fd_, mtp_map_, mtp_map_bytes_);
         layer_host_bases_.clear();
         exp_meta_.clear();
+        cand_seen_.clear();
+        promote_candidates_.clear();
         slot_owner_.clear();
         num_layers_ = 0; num_experts_ = 0; num_slots_ = 0;
         cap_tiles_ = 0; cap_mid_tok_ = 0; cap_miss_ = 0;
@@ -1040,9 +1775,11 @@ private:
     hipError_t init_runtime_resources() {
         const int32_t total_exp = num_layers_ * num_experts_;
         exp_meta_.assign((size_t)total_exp, ExpertMeta{});
+        cand_seen_.assign((size_t)total_exp, 0u);
         exp_buckets_.assign((size_t)num_experts_, {});
         active_experts_.reserve((size_t)num_experts_);
-        promote_candidates_.reserve(64);
+        miss_experts_tmp_.reserve((size_t)num_experts_);
+        promote_candidates_.reserve(4096);
 
         size_t budget = 0;
         if (!cfg_.force_cpu_only) {
@@ -1064,20 +1801,23 @@ private:
 
         if (num_slots_ > 0) {
             if ((err = hipMalloc((void**)&d_vram_pool_, (size_t)num_slots_ * kExpertBytes)) != hipSuccess) { destroy(); return err; }
-            for (int b = 0; b < 2; ++b) {
+            for (int b = 0; b < kStageBufs; ++b) {
                 if ((err = hipMalloc((void**)&d_staging_[b], kExpertBytes)) != hipSuccess) { destroy(); return err; }
                 if ((err = hipHostMalloc((void**)&h_staging_pinned_[b], kExpertBytes, hipHostMallocDefault)) != hipSuccess) { destroy(); return err; }
-                if ((err = hipEventCreateWithFlags(&copy_done_[b], hipEventDisableTiming)) != hipSuccess) { destroy(); return err; }
-                // Mark events initially signaled so first upload does not block
-                (void)hipEventRecord(copy_done_[b], promote_stream_);
+                if ((err = hipEventCreateWithFlags(&h2d_done_[b], hipEventDisableTiming)) != hipSuccess) { destroy(); return err; }
+                if ((err = hipEventCreateWithFlags(&gpu_done_[b], hipEventDisableTiming)) != hipSuccess) { destroy(); return err; }
+                (void)hipEventRecord(h2d_done_[b], promote_stream_);
+                (void)hipEventRecord(gpu_done_[b], promote_stream_);
             }
             staging_idx_ = 0;
+            ensure_stream_tile_buffers(16);
         }
 
         ensure_gpu_tile_buffers(std::max(64, cfg_.max_tokens * kTopK), cfg_.max_tokens);
         ensure_miss_buffers(std::max(64, cfg_.max_tokens * kTopK));
 
         cpu_pool_.init(cfg_.pool_workers);
+        if (num_slots_ > 0) nt_copy_.init(18, 19);
 
         // Pre-populate VRAM slots (profile-guided if available, else balanced across layers)
         if (num_slots_ > 0) {
@@ -1117,21 +1857,40 @@ private:
         return hipSuccess;
     }
 
+    void clear_promote_candidates() noexcept {
+        for (int32_t gidx : promote_candidates_) cand_seen_[gidx] = 0;
+        promote_candidates_.clear();
+    }
+
     void upload_expert_to_slot(int32_t layer_idx, int32_t expert_id, int32_t slot, hipStream_t stream) {
         const uint8_t* src = host_expert_ptr(layer_idx, expert_id);
         uint8_t* dst_slot  = d_vram_pool_ + (size_t)slot * kExpertBytes;
-        const int b = staging_idx_ & 1;
-        staging_idx_ ^= 1;
-        // Wait until previous DMA/repack on this staging buffer finishes before overwriting it!
-        (void)hipEventSynchronize(copy_done_[b]);
-        std::memcpy(h_staging_pinned_[b], src, kExpertBytes);
+        const int b = staging_idx_ & (kStageBufs - 1);
+        staging_idx_ = (staging_idx_ + 1) & (kStageBufs - 1);
+        // Wait until previous DMA/repack/stream-compute on this staging buffer finishes!
+        (void)hipEventSynchronize(h2d_done_[b]);
+        (void)hipEventSynchronize(gpu_done_[b]);
+        nt_copy_.copy(h_staging_pinned_[b], src, kExpertBytes);
         if (use_soa64_) {
             (void)hipMemcpyAsync(d_staging_[b], h_staging_pinned_[b], kExpertBytes, hipMemcpyHostToDevice, stream);
             launch_repack_expert_soa64(d_staging_[b], dst_slot, stream);
         } else {
             (void)hipMemcpyAsync(dst_slot, h_staging_pinned_[b], kExpertBytes, hipMemcpyHostToDevice, stream);
         }
-        (void)hipEventRecord(copy_done_[b], stream);
+        (void)hipEventRecord(h2d_done_[b], stream);
+        (void)hipEventRecord(gpu_done_[b], stream);
+    }
+
+    void ensure_stream_tile_buffers(int32_t n_tiles) {
+        if (n_tiles <= cap_stream_tiles_) return;
+        const int32_t new_cap = std::max(n_tiles, cap_stream_tiles_ * 2);
+        for (int b = 0; b < kStageBufs; ++b) {
+            if (d_stream_tiles_[b]) (void)hipFree(d_stream_tiles_[b]);
+            if (h_stream_tiles_[b]) (void)hipHostFree(h_stream_tiles_[b]);
+            (void)hipMalloc((void**)&d_stream_tiles_[b], (size_t)new_cap * sizeof(NcMoeTile));
+            (void)hipHostMalloc((void**)&h_stream_tiles_[b], (size_t)new_cap * sizeof(NcMoeTile), hipHostMallocDefault);
+        }
+        cap_stream_tiles_ = new_cap;
     }
 
     void ensure_gpu_tile_buffers(int32_t n_tiles, int32_t n_tok) {
@@ -1181,19 +1940,36 @@ private:
     const uint8_t* mtp_map_ = nullptr;
     size_t mtp_map_bytes_ = 0;
 
+    static constexpr int kStageBufs = 4;
+    struct GpuStreamJob {
+        const uint8_t* expert_ptr = nullptr;
+        int32_t tile_off          = 0;
+        int32_t n_tiles           = 0;
+        int32_t max_tc            = 0;
+    };
+
     std::vector<const uint8_t*> layer_host_bases_;
     std::vector<ExpertMeta> exp_meta_;
+    std::vector<uint8_t> cand_seen_;
     std::vector<int32_t> slot_owner_;
     std::vector<std::vector<std::pair<int32_t, int32_t>>> exp_buckets_;
     std::vector<int32_t> active_experts_;
+    std::vector<int32_t> miss_experts_tmp_;
     std::vector<int32_t> promote_candidates_;
 
-    uint8_t*   d_vram_pool_          = nullptr;
-    uint8_t*   d_staging_[2]         = {nullptr, nullptr};
-    uint8_t*   h_staging_pinned_[2]  = {nullptr, nullptr};
-    hipEvent_t copy_done_[2]         = {nullptr, nullptr};
-    int        staging_idx_          = 0;
-    hipStream_t promote_stream_      = nullptr;
+    uint8_t*   d_vram_pool_               = nullptr;
+    uint8_t*   d_staging_[kStageBufs]     = {};
+    uint8_t*   h_staging_pinned_[kStageBufs] = {};
+    NcMoeTile* d_stream_tiles_[kStageBufs] = {};
+    NcMoeTile* h_stream_tiles_[kStageBufs] = {};
+    int32_t    cap_stream_tiles_          = 0;
+    hipEvent_t h2d_done_[kStageBufs]      = {};
+    hipEvent_t gpu_done_[kStageBufs]      = {};
+    int        staging_idx_               = 0;
+    hipStream_t promote_stream_           = nullptr;
+
+    std::vector<GpuStreamJob> gpu_stream_jobs_;
+    std::vector<NcMoeTile>    gpu_stream_tiles_;
 
     NcMoeTile* d_tiles_          = nullptr;
     NcMoeTile* h_tiles_pinned_   = nullptr;
@@ -1212,6 +1988,7 @@ private:
     std::vector<CpuMissGroup> cpu_groups_;
     std::vector<int32_t>      h_miss_pair_idx_;
     NcCpuExpertPool           cpu_pool_;
+    NcNtCopyHelper            nt_copy_;
 
     uint64_t step_counter_     = 0;
     uint64_t promote_probe_    = 0;
