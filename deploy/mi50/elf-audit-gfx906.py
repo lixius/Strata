@@ -51,6 +51,12 @@ AUDIT_RULES: list[tuple[str, str, str, int]] = [
     ("verify_kernels.cu.o", "Q4-10 GDN AB W64 1-Read", r"gfx906_gdn_ab_w64_kernel", 0),
     ("kv_stream.cu.o", "Q4-10 KV Stream Resolve W64", r"gfx906_kv_resolve(_groups)?_kernel", 0),
     ("sampler.cu.o", "Q4-12 Block Verify (Dist+BV)", r"spec_(verify_dist|block_verify)_kernel", 0),
+    ("kernels.cu.o", "Q4-13 DF2 Tap 16-bit", r"df2_tap_rows_(bf16|f16)_kernel", 0),
+    ("kernels.cu.o", "Q4-13 Prefill HC Fused", r"gfx906_gr_(write_norm_rs_inject|norm_rs_inject|norm_down_silu)_kernel", 0),
+    ("qsa_dec_fused.cu.o", "Q4-13 QSA Dec Q/KV Post", r"gfx906_qsa_dec_(q|kv)_post_kernel", 0),
+    ("qsa_decode_attn.cu.o", "Q4-13 QSA Merge Gated Q8", r"gfx906_attn_merge_v2_gated_q8_kernel", 0),
+    ("kv_stream.cu.o", "Q4-13 Early KV Prefetch W64", r"gfx906_kv_(prefetch|pf_qproj|pf_norm_rope_mean)_kernel", 0),
+    ("kv_stream.cu.o", "Q4-13 Early KV Prefetch Aux", r"kv_pf_(prep|mean_rows)_kernel", 0),
 ]
 
 

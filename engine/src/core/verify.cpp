@@ -1257,8 +1257,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     // [Q4-13 P1: Early KV Prefetch]
     // Graph-capturable speculative async KV prefetch for streamed QSA layers (kv_mode == 1).
-    // Opt-out: STRATA_KV_EARLY_PF=0. On MI50 (gfx906), defaults to HC=0 + MEAN=1 (1-row mean of q_idx across T rows)
-    // with device-side fast-exit at pos0 < n_slots * page_size (0 penalty <=32K, low HBM2 overhead >32K).
+    // On MI50 (gfx906, PCIe Gen3 x16), Stage Q4-13 measured ROCm multi-stream HIP Graph fork/join overhead
+    // (+1.40 ms/rnd even at <=32K with 0 prefetched blocks) plus 2.2-2.6x speculative PCIe traffic amplification
+    // (+9.1%..+20.1% ms/rnd across 79K/169K/245K), so default is opt-in (=0) on STRATA_HIP_GFX906.
     kv_pf_on_ = false;
     kv_pf_lead_ = 1;
 #if defined(STRATA_HIP_GFX906)
@@ -1275,7 +1276,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 #if !defined(STRATA_GPU_METAL)
     {
         const char* v = std::getenv("STRATA_KV_EARLY_PF");
+#if defined(STRATA_HIP_GFX906)
+        const bool enabled = (v != nullptr && v[0] != '\0') ? (std::atoi(v) != 0) : false;
+#else
         const bool enabled = (v == nullptr || v[0] == '\0') ? true : (std::atoi(v) != 0);
+#endif
         if (enabled && g.qsa_interval >= 2) {
             int64_t qi_scan = 0;
             bool any_streamed_qsa = false;
