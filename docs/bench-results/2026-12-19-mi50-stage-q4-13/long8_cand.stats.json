@@ -1,0 +1,129 @@
+{
+  "n_reqs": 8,
+  "tot_tok": 2048,
+  "tot_ms": 9578,
+  "tot_acc": 1350,
+  "tot_att": 2160,
+  "tot_rnd": 698,
+  "agg_tok_s": 213.823,
+  "ms_rnd": 13.722,
+  "tok_rnd": 2.9341,
+  "acc_pct": 62.5,
+  "tot_prompt_tok": 142746,
+  "tot_prompt_ms": 34942,
+  "vram_free_mib": 5015,
+  "major_faults_lines": [
+    "strata serve: file tier I/O this request: the OS read 0.0 MB from storage (0 major faults) for 0.0 MB of expert reads",
+    "strata serve: file tier I/O this request: the OS read 0.0 MB from storage (0 major faults) for 0.0 MB of expert reads",
+    "strata serve: file tier I/O this request: the OS read 0.0 MB from storage (0 major faults) for 0.0 MB of expert reads",
+    "strata serve: file tier I/O this request: the OS read 0.0 MB from storage (0 major faults) for 0.0 MB of expert reads",
+    "strata serve: file tier I/O this request: the OS read 0.0 MB from storage (0 major faults) for 0.0 MB of expert reads"
+  ],
+  "kv_stream_lines": [
+    "strata generate: KV streaming: 32768 of 524288 cells per QSA layer in VRAM, the K/V in 10.00 GiB of pinned RAM",
+    "strata serve: KV streaming: 100.00% of 1360 block reads hit VRAM, 0 misses (0.0 MiB read from RAM)",
+    "strata serve: KV streaming: 100.00% of 1836540 block reads hit VRAM, 0 misses (0.0 MiB read from RAM)",
+    "strata serve: KV streaming: 100.00% of 1923750 block reads hit VRAM, 0 misses (0.0 MiB read from RAM)",
+    "strata serve: KV streaming: 100.00% of 1964790 block reads hit VRAM, 0 misses (0.0 MiB read from RAM)",
+    "strata serve: KV streaming: 100.00% of 1672380 block reads hit VRAM, 0 misses (0.0 MiB read from RAM)",
+    "strata serve: KV streaming: 100.00% of 1877580 block reads hit VRAM, 0 misses (0.0 MiB read from RAM)",
+    "strata serve: KV streaming: 100.00% of 2098170 block reads hit VRAM, 0 misses (0.0 MiB read from RAM)",
+    "strata serve: KV streaming: 100.00% of 1759590 block reads hit VRAM, 0 misses (0.0 MiB read from RAM)",
+    "strata serve: KV streaming: 100.00% of 1651860 block reads hit VRAM, 0 misses (0.0 MiB read from RAM)"
+  ],
+  "dinkelbach_lines": [],
+  "defer_lines": [],
+  "error_lines": [],
+  "reqs": [
+    {
+      "prompt_tok": 17839,
+      "prompt_ms": 8520,
+      "gen_tok": 256,
+      "gen_ms": 1242,
+      "tok_s": 206.1,
+      "acc": 165,
+      "att": 264,
+      "rnd": 91,
+      "ms_rnd": 13.648351648351648
+    },
+    {
+      "prompt_tok": 17844,
+      "prompt_ms": 8584,
+      "gen_tok": 256,
+      "gen_ms": 1427,
+      "tok_s": 179.4,
+      "acc": 144,
+      "att": 260,
+      "rnd": 112,
+      "ms_rnd": 12.741071428571429
+    },
+    {
+      "prompt_tok": 17849,
+      "prompt_ms": 8599,
+      "gen_tok": 256,
+      "gen_ms": 1419,
+      "tok_s": 180.4,
+      "acc": 146,
+      "att": 270,
+      "rnd": 110,
+      "ms_rnd": 12.9
+    },
+    {
+      "prompt_tok": 17841,
+      "prompt_ms": 8627,
+      "gen_tok": 256,
+      "gen_ms": 891,
+      "tok_s": 287.4,
+      "acc": 199,
+      "att": 266,
+      "rnd": 57,
+      "ms_rnd": 15.631578947368421
+    },
+    {
+      "prompt_tok": 17839,
+      "prompt_ms": 169,
+      "gen_tok": 256,
+      "gen_ms": 1126,
+      "tok_s": 227.3,
+      "acc": 177,
+      "att": 284,
+      "rnd": 79,
+      "ms_rnd": 14.253164556962025
+    },
+    {
+      "prompt_tok": 17844,
+      "prompt_ms": 145,
+      "gen_tok": 256,
+      "gen_ms": 1371,
+      "tok_s": 186.7,
+      "acc": 156,
+      "att": 306,
+      "rnd": 100,
+      "ms_rnd": 13.71
+    },
+    {
+      "prompt_tok": 17849,
+      "prompt_ms": 148,
+      "gen_tok": 256,
+      "gen_ms": 1275,
+      "tok_s": 200.8,
+      "acc": 157,
+      "att": 241,
+      "rnd": 99,
+      "ms_rnd": 12.878787878787879
+    },
+    {
+      "prompt_tok": 17841,
+      "prompt_ms": 150,
+      "gen_tok": 256,
+      "gen_ms": 827,
+      "tok_s": 309.5,
+      "acc": 206,
+      "att": 269,
+      "rnd": 50,
+      "ms_rnd": 16.54
+    }
+  ],
+  "tag": "long8_cand",
+  "rc": 0
+}

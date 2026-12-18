@@ -1,0 +1,63 @@
+{
+  "short_greedy": {
+    "wall_s": 1.0727854538708925,
+    "prompt_tokens": 35,
+    "completion_tokens": 192,
+    "text_head": "The user wants a concise explanation of quicksort in 4 bullet points. Let me make it accurate and tight.\n\nQuicksort: divide and conquer. Pick a pivot, partition array so elements less than pivot come before, greater after (pivot in final po"
+  },
+  "short_greedy_text": "The user wants a concise explanation of quicksort in 4 bullet points. Let me make it accurate and tight.\n\nQuicksort: divide and conquer. Pick a pivot, partition array so elements less than pivot come before, greater after (pivot in final position), then recursively sort the two partitions. No merging needed (in-place). Complexity: average O(n log n), worst O(n²) with bad pivots; randomized/median-of-three pivot selection mitigates.\n\nFour bullets:\n1. Choose a pivot element.\n2. Partition: rearrange so smaller elements go left, larger go right, pivot lands in its final sorted position.\n3. Recursively apply to the left and right subarrays; no merge step needed since partitioning is in-place.\n4. Complexity: O(n log n) average, O(n²) worst case if pivots are consistently bad (e.g., already-sorted input with first",
+  "short_t10": {
+    "wall_s": 2.3897705511189997,
+    "prompt_tokens": 34,
+    "completion_tokens": 384,
+    "text_head": "The user wants a detailed comparison of TCP and QUIC congestion control. This is a technical topic. I should write a thorough, well-organized comparison. Let me think about what I know.\n\nKey areas to cover:\n\n1. Architectural differences: wh"
+  },
+  "ctx18k_g0": {
+    "wall_s": 10.737601773114875,
+    "prompt_tokens": 19760,
+    "completion_tokens": 256,
+    "text_head": "The user wants a summary of the five architectural themes. The document repeats five distinct sections (DOC18K-A through E) many times. I should summarize the five themes in bullet points.\n\nLet me note the themes:\nA: GPU microarchitecture —"
+  },
+  "ctx18k_g1": {
+    "wall_s": 10.919710756046697,
+    "prompt_tokens": 19761,
+    "completion_tokens": 256,
+    "text_head": "The user asks to explain how Vega20 wavefront scheduling interacts with sparse attention top-k gathering. I should ground in the provided sections (DOC18K-A and DOC18K-B), and be careful about what's actually stated vs. inferred. Note the d"
+  },
+  "ctx18k_g2": {
+    "wall_s": 10.874504799954593,
+    "prompt_tokens": 19760,
+    "completion_tokens": 256,
+    "text_head": "The user asks to explain how speculative decoding and MoE routing affect HBM2 bandwidth utilization, drawing on the provided sections (DOC18K-C and DOC18K-D, plus context from A, B, E). This is a technical explanation task. Let me give a so"
+  },
+  "ctx18k_g3": {
+    "wall_s": 10.764808397972956,
+    "prompt_tokens": 19760,
+    "completion_tokens": 210,
+    "text_head": "The user asks to summarize the persistent conversation cache tiering strategy (DOC18K-E) in 4 concise sentences. Just answer based on the repeated content.**Persistent conversation cache tiering (DOC18K-E), summarized:**\n\n1. The strategy or"
+  },
+  "ctx72k_t1": {
+    "wall_s": 39.31307615689002,
+    "prompt_tokens": 79015,
+    "completion_tokens": 320,
+    "text_head": "The user wants a summary of the five technical themes. The document repeats 5 unique content blocks (DOC72K-A through E) across 1065 sections with incrementing checkpoint IDs. I should summarize the five themes in detail, and note the redun"
+  },
+  "ctx72k_t2": {
+    "wall_s": 2.5514385388232768,
+    "prompt_tokens": 79359,
+    "completion_tokens": 320,
+    "text_head": "The user wants me to explain how the five mechanisms interact under memory bandwidth constraints. But wait — I notice in my previous turn I apparently gave a summary... Actually looking at the conversation, the last assistant message appear"
+  },
+  "ctx150k_t1": {
+    "wall_s": 85.82133377995342,
+    "prompt_tokens": 168764,
+    "completion_tokens": 320,
+    "text_head": "The user wants the key architectural tradeoffs described across all sections. The document is highly repetitive — 2200 sections but only 5 unique documents (A through E), cycling. So there are exactly 5 distinct tradeoffs.\n\nLet me list them"
+  },
+  "ctx150k_t2": {
+    "wall_s": 2.8230826291255653,
+    "prompt_tokens": 169110,
+    "completion_tokens": 320,
+    "text_head": "The user asks: \"Which bottleneck dominates at 150K context length and why?\" They want an analysis grounded in the document sections. The document is mostly repeated boilerplate about five topics. I should synthesize: at 150K context, the do"
+  }
+}
