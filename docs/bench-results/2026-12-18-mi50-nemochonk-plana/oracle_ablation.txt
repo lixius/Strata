@@ -1,0 +1,42 @@
+=== Confounder-Free Fixed-VRAM (--vram-experts-gib 18) Real-Weight Oracle Ablation ===
+Reference: /work/nemochonk-dev/oracle/real_golden.bin (40 blocks + 3-step MTP, 16 tokens)
+
+Config          | lm_head | idx.wq_b | KV            | Act     | b00_cos  | h_cos_all | h_cos_last | trunk_cos / max_abs   | mtp0_cos (top1)          | mtp1_cos | mtp2_cos (top1)
+----------------+---------+----------+---------------+---------+----------+-----------+------------+-----------------------+--------------------------+----------+------------------------
+BASE_Q8         | Q8_0    | Q8_0     | FP16(clamped) | I7+F16d | 0.999982 | 0.999296  | 0.999720   | 0.999622 / 0.3726 OK  | 0.999645 (7498 MISMATCH) | 0.999743 | 0.999746 (1327 MATCH)
+STEP2_U8        | Q8_0    | Q8_0     | FP16(clamped) | U8+F32d | 0.999986 | 0.999337  | 0.999672   | 0.999614 / 0.3624 OK  | 0.999759 (9056 MATCH)    | 0.999698 | 0.999750 (1327 MATCH)
+STEP4_PACK_ONLY | BF16    | BF16     | FP16(clamped) | I7+F16d | 0.999982 | 0.999296  | 0.999720   | 0.999713 / 0.3746 OK  | 0.999686 (7498 MISMATCH) | 0.999777 | 0.999759 (1327 MATCH)
+PLANA_FP16KV    | BF16    | BF16     | FP16(clamped) | U8+F32d | 0.999986 | 0.999337  | 0.999672   | 0.999619 / 0.3636 OK  | 0.999798 (9056 MATCH)    | 0.999710 | 0.999774 (1327 MATCH)
+STEP23_KVBF16   | Q8_0    | Q8_0     | BF16          | U8+F32d | 0.999986 | 0.999227  | 0.999351   | 0.999023 / 0.5641 OK  | 0.999588 (9056 MATCH)    | 0.999675 | 0.999616 (1327 MATCH)
+PLANA_BF16KV    | BF16    | BF16     | BF16          | U8+F32d | 0.999986 | 0.999227  | 0.999351   | 0.999215 / 0.5500 OK  | 0.999627 (9056 MATCH)    | 0.999699 | 0.999639 (13125 MISMATCH)
+
+=== Full-VRAM Auto-Sized Oracle Verification ===
+PLANA_BF16KV (auto VRAM 8052/14848):
+  block 00: cos=0.999986 max_abs=0.02487 | block 15: cos=0.999899 max_abs=0.06001
+  final_hidden: cos_all=0.999479 cos_last=0.999369
+  trunk_logits_last: cos=0.999303 max_abs=0.5879 top1=1327 MATCH
+  mtp_logits_step_0: cos=0.999659 top1=9056 MATCH
+  mtp_logits_step_1: cos=0.999708 top1=1398 MATCH
+  mtp_logits_step_2: cos=0.999677 top1=1327 MATCH (4/4 MATCH, OVERALL: PASS)
+
+=== 256-Token Greedy Speculative Bit-Exactness (STRATA_NC_PROMOTE_PER_STEP=0, uniform 7067 trunk GPU slots) ===
+  BASE_FLAGS_AVX2_MT1   : 256/256 first_diff=-1 exact=True
+  PLANA_FP16KV_AVX2_MT1 : 256/256 first_diff=-1 exact=True
+  PLANA_BF16KV_AVX2_MT1 : 256/256 first_diff=-1 exact=True
+
+=== Key Kernel Microbenchmarks (MI50 gfx906 + 18T Xeon AVX2) ===
+  lm_head Q8_0 SoA64 [262144x3072]: T=1 1016.6 us (842.7 GB/s, 96.1% HBM2) | T=4 1066.0 us (806.6 GB/s, 92.0% HBM2)
+  lm_head BF16       [262144x3072]: T=1 1851.3 us (870.0 GB/s, 99.2% HBM2) | T=4 2106.5 us (764.6 GB/s, 87.2% HBM2)
+  DSA MQA 16:1 (64K)  FP16        : T=1 0.043 ms (8L=0.34 ms) | T=4 0.056 ms (8L=0.45 ms) | Prefill T=64 0.718 ms (8L=5.75 ms)
+  DSA MQA 16:1 (64K)  BF16        : T=1 0.051 ms (8L=0.41 ms) | T=4 0.080 ms (8L=0.64 ms) | Prefill T=64 1.018 ms (8L=8.14 ms)
+  MoE Unit Oracle (unit_moe.bin)  : Legacy I7+F16d vs F32 cos=0.9999755 (max=3.229e-2) -> Plan A U8+F32d vs F32 cos=0.9999809 (max=2.707e-2, -22% error)
+  MoE CPU 18T AVX2 (unified 2-way): T=1 (5 miss) 0.237 ms (70.4 GB/s DDR4) | T=4 (5 miss) 0.535 ms (31.2 GB/s DDR4)
+
+=== STRATA_VERIFY_PROFILE=1 Stage Breakdown (4096 pp, 128 tg, ctx=16384) ===
+  BASELINE spec=0      : pp=784.2 tok/s | tg=62.80 tok/s (15.15 ms/call: lm_head=1016us dsa_attn=453us dense=437us moe_exec=3959us)
+  PLANA_FP16KV spec=0  : pp=765.3 tok/s | tg=59.11 tok/s (16.11 ms/call: lm_head=1951us dsa_attn=458us dense=438us moe_exec=3813us)
+  PLANA_BF16KV spec=0  : pp=747.7 tok/s | tg=59.56 tok/s (15.96 ms/call: lm_head=1948us dsa_attn=508us dense=437us moe_exec=3766us)
+  BASELINE spec=3      : pp=741.8 tok/s | tg=116.46 tok/s (28.92 ms/rnd: lm_head=1050us mtp=3862us dsa_attn=531us moe_exec=10685us)
+  STEP2_U8 spec=3      : pp=739.0 tok/s | tg=123.65 tok/s (27.98 ms/rnd: lm_head=1049us mtp=3999us dsa_attn=520us moe_exec=9984us)
+  PLANA_FP16KV spec=3  : pp=724.0 tok/s | tg=104.81 tok/s (32.14 ms/rnd: lm_head=2157us mtp=6261us dsa_attn=530us moe_exec=10396us)
+  PLANA_BF16KV spec=3  : pp=706.0 tok/s | tg=106.75 tok/s (31.56 ms/rnd: lm_head=2145us mtp=6309us dsa_attn=675us moe_exec=10051us)

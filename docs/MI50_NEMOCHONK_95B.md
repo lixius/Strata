@@ -233,3 +233,68 @@ And to switch `:8082` back to NemoChonk-95B at any time:
 /home/ubuntu/mi50-rocm/Strata-mi50-q4/deploy/mi50/strata-qwen4-35b.sh stop && \
   /home/ubuntu/mi50-rocm/Strata-nemochonk/deploy/mi50/strata-nemochonk.sh --preset prod -d
 ```
+
+---
+
+## 9. Plan A Precision Upgrade & 4-Arm Paired Evaluation (`2026-12-18`, Stage `mi50-stage-nemochonk-plana`)
+
+To eliminate avoidable runtime and weight quantization losses while staying inside the single MI50 32 GiB HBM2 budget, four backwards-compatible, env-gated precision upgrades were implemented and evaluated end-to-end (archived under [`docs/bench-results/2026-12-18-mi50-nemochonk-plana/`](bench-results/2026-12-18-mi50-nemochonk-plana/README.md)):
+
+### 9.1 Implemented Precision Upgrades & Feature Flags
+
+1. **Full 8-bit Unsigned `[0, 255]` + FP32 Scale for Non-Negative `ClampedReLU2(16.0)` Activations & MoE `latent_in`** (`STRATA_NC_MOE_U8_ACT=1|0`, `STRATA_NC_FFN_U8_ACT=1|0`, both **default ON**):
+   - Uses exact shifted-int8 `sdot4` identity $\sum w_i u_i = \sum w_i (u_i - 128) + 128 \sum w_i$ on GPU (`gfx906_nc_moe.cuh`, `gfx906_nc_q8_mmvq.cuh`, `gfx906_nc_wide_res.cuh`) and native zero-`vpsignb` `_mm256_maddubs_epi16(u8, i8)` on 18-thread Xeon AVX2 (`nc_expert_cache.hpp`), eliminating both the wasted sign bit (`[0,127] -> [0,255]`) and FP16 scale underflow (`~6e-8` floor) across all 28 trunk + 1 MTP MoE layers, 4 Dense FFN layers, and 29 Shared Experts.
+   - Unified 2-way dual-accumulator AVX2 reduction across `MT=1..4` restores peak **70.4 GB/s** (`T=1`) / **31.2 GB/s** (`T=4`) DDR4 throughput AND guarantees **256/256 greedy speculative bit-exactness (`first_diff = -1`)** between `--spec 0` and `--spec 3`.
+2. **DSA KV Cache Precision Upgrade: Clamped FP16 (`[-65504, 65504]`, default) + Opt-In Native BF16 KV (`STRATA_NC_DSA_KV_BF16=0|1`)**:
+   - `nc_dsa_kv_write_f16_kernel` now clamps K/V to `[-65504.0f, 65504.0f]` before FP16 conversion (zero `±Inf` poisoning risk).
+   - Native BF16 KV kernels (`nc_dsa_kv_write_bf16_kernel`, `nc_dsa_mqa_decode_chunk_bf16_kernel`, `nc_dsa_mqa_prefill_bf16_kernel`) reuse the exact 2 B/elem paged layout (`+0 B` VRAM), keep exact FP32 `Q` and softmax probabilities (`max_abs = 7.45e-09` vs double-precision CPU ref), and mix `KV_BF16_V1` into `info.pack_fingerprint` so persistent SSD caches never collide.
+   - **Data-driven default (`STRATA_NC_DSA_KV_BF16=0`)**: On normal-range K/V (`<= 65504`), clamped FP16 has 10-bit mantissa vs BF16's 7-bit mantissa (**2× lower Oracle error vs FP32**, 4/4 top-1 exact match vs 3/4 with BF16 KV, and **2× faster prefill DSA attention** via `v_dot2_f32_f16`). Opt-in `STRATA_NC_DSA_KV_BF16=1` is available whenever exact `3.4e38` BF16 dynamic range is desired.
+3. **Lossless Native BF16 `output.weight` (`lm_head`, `[262144, 3072]`) & `*.dsa.idx.wq_b` (`[512, 3072]`, 8 trunk + 1 MTP)**:
+   - Packable via `nemochonk_pack.py --precision plana` (or `--bf16-lm-head` / `--bf16-idx-wqb`) into an isolated pack (`/work/Strata-data/packs/nemochonk-nano-95b-plana`, symlinking `experts.bin`). Auto-detected at runtime from `NcTensorDesc::dtype` (100% backwards-compatible with existing Q8_0 packs), skipping intermediate `Q8Act` quantization on both `idx.q_input_norm` and `final_hidden` / `mtp_hidden`.
+   - Dedicated `gfx906` BF16 `lm_head` kernels (`gfx906_nc_q8_mmvq.cuh`):
+     - `T=1`: 0-LDS 0-barrier `nc_bf16_lm_head_t1_w64_kernel<4>` achieves **`1.85 ms` (`870.0 GB/s`, 99.2% MI50 HBM2 peak!)**.
+     - `T=2..8`: 32-row LDS-shared `nc_bf16_lm_head_lds_kernel` (`sX[NT][8][65]`, zero bank conflicts) eliminates 48 KB `x` L1D/L2 thrashing and cuts `T=4` from `3.82 ms` → **`2.11 ms` (`764.6 GB/s`, 87.2% HBM2 peak, 1.81× faster!)**.
+
+### 9.2 Strict ELF Audit, Fixed-VRAM Oracle Ablation, & Bit-Exactness
+
+- **Strict ELF Audit ([`elf_audit.json`](bench-results/2026-12-18-mi50-nemochonk-plana/elf_audit.json))**: **566 / 566 `gfx906` kernels PASS** (`0 B` VGPR spill, `0 B` SGPR spill, `0 B` private scratch; max VGPR=82, max SGPR=88, max LDS=37,012 B).
+- **256-Token Greedy Speculative Bit-Exactness (`STRATA_NC_PROMOTE_PER_STEP=0`, uniform 7,067 trunk GPU slots)**: **256 / 256 PASS (`first_diff = -1`)** on `BASE`, `PLANA_FP16KV`, and `PLANA_BF16KV` with full 18-thread AVX2 MT enabled.
+- **Confounder-Free Fixed-VRAM (`--vram-experts-gib 18`) Real-Weight Oracle Ablation ([`oracle_ablation.txt`](bench-results/2026-12-18-mi50-nemochonk-plana/oracle_ablation.txt))**:
+
+| Config | `lm_head` / `idx.wq_b` | KV Cache | MoE/FFN Act | `block 00` cos | `final_hidden` `cos_all` / `cos_last` | `trunk_logits` cos / `max_abs` | `mtp_step_0` (top1) | `mtp_step_1` | `mtp_step_2` (top1) | Top-1 Exact |
+|---|---|---|---|---|---|---|---|---|---|---|
+| **`BASE_Q8`** | Q8_0 / Q8_0 | FP16 | I7+F16d | `0.999982` | `0.999296` / `0.999720` | `0.999622` / `0.3726` | `0.999645` (`7498` ✗) | `0.999743` | `0.999746` (`1327` ✓) | 3 / 4 |
+| **`STEP2_U8`** | Q8_0 / Q8_0 | FP16(clamp) | **U8+F32d** | **`0.999986`** | **`0.999337`** / `0.999672` | `0.999614` / **`0.3624`** | **`0.999759`** (`9056` ✓) | `0.999698` | `0.999750` (`1327` ✓) | **4 / 4** |
+| **`STEP4_PACK_ONLY`** | **BF16 / BF16** | FP16(clamp) | I7+F16d | `0.999982` | `0.999296` / `0.999720` | **`0.999713`** / `0.3746` | `0.999686` (`7498` ✗) | **`0.999777`** | `0.999759` (`1327` ✓) | 3 / 4 |
+| **`PLANA_FP16KV`** ★ | **BF16 / BF16** | **FP16(clamp)** | **U8+F32d** | **`0.999986`** | **`0.999337`** / `0.999672` | `0.999619` / **`0.3636`** | **`0.999798`** (`9056` ✓) | `0.999710` | **`0.999774`** (`1327` ✓) | **4 / 4** |
+| **`PLANA_BF16KV`** | **BF16 / BF16** | **BF16** | **U8+F32d** | **`0.999986`** | `0.999227` / `0.999351` | `0.999215` / `0.5500` | `0.999627` (`9056` ✓) | `0.999699` | `0.999639` (`13125` ✗) | 3 / 4 |
+
+### 9.3 4-Arm Isolated `:8089` Paired Production HTTP Benchmarks (`prod` preset, `256K` ctx, `spec=3`, `conf=0.25`, `CONV_SPILL_MIB=0`)
+
+| Metric | `baseline_prod` (old `last_good` + Q8_0 pack) | `plana_u8_basepack` (Step 2 `U8+F32d` + Q8_0 pack) | `plana_fp16kv` ★ (Plan A pack + Clamped FP16 KV) | `plana_bf16kv` (Plan A pack + Native BF16 KV) |
+|---|---|---|---|---|
+| **HBM2 Expert Slots** | `8,100 / 14,848` | `8,100 / 14,848` (`+0`) | `7,870 / 14,848` (`-230`) | `7,870 / 14,848` (`-230`) |
+| **Prefill `4K` / `16K` / `32K` (`tok/s`)** | `1,039.8` / `1,015.5` / `973.2` | `1,013.6` / `994.8` / `954.6` (`-2.0%`) | `1,010.5` / `989.5` / `950.1` (`-2.5%`) | `972.3` / `945.5` / `907.6` (`-6.7%`) |
+| **Greedy 6-Task Mean (`tok/s`, `ms/rnd`, `acc`)** | `93.66` (`26.80 ms`, `59.1%`) | **`97.27` (`+3.9%`, `25.00 ms`, `55.8%`)** | `81.17` (`-13.3%`, `29.45 ms`, `54.4%`) | `82.29` (`-12.2%`, `29.44 ms`, `56.0%`) |
+| **Daily 7-Task Mean (`t=1.0, min_p=0.005`)** | `72.45` (`33.39 ms`, `51.8%`) | **`78.40` (`+8.2%`, `32.77 ms`, `55.5%`)** | `66.66` (`-8.0%`, `36.36 ms`, `51.2%`) | `68.06` (`-6.1%`, `36.20 ms`, `51.9%`) |
+| **Turn-2 RESUME `12.3K` TTFT (`cache_n`)** | `112.6 ms` (`12,354/12,370`) | **`111.9 ms`** (`12,357/12,373`) | `115.3 ms` (`12,358/12,374`) | `116.0 ms` (`12,357/12,373`) |
+| **`32K` NIAH (`NC95B-7419-ZEPHYR`)** | PASS (`97.7 tok/s`) | **PASS (`103.3 tok/s`)** | PASS (`94.1 tok/s`) | PASS (`93.2 tok/s`) |
+| **Native 2-Tool Calling (`tool_call_s107`)** | PASS (`80.4 tok/s`, 2 tools) | **PASS (`92.8 tok/s`, 2 tools)** | PASS (`75.6 tok/s`, 2 tools) | PASS (`82.5 tok/s`, 2 tools) |
+
+### 9.4 Engineering Takeaways & Pitfalls Avoided
+
+- **Zero-cost precision win (`plana_u8_basepack`)**: Step 2 (`U8+F32d` `ClampedReLU2` + MoE FP32 latent scale + unified 2-way AVX2) plus clamped FP16 KV uses `+0 B` VRAM, fixes the baseline `mtp_step_0` top-1 mismatch (4/4 exact), AND runs **+3.9% faster on greedy (`97.27 tok/s`) / +8.2% faster on daily sampling (`78.40 tok/s`)** than the original baseline.
+- **Full Plan A (`plana_fp16kv`)**: Restoring lossless BF16 `output.weight` + BF16 `idx.wq_b` cuts `lm_head` cosine error by 7.4× and yields the highest overall Oracle fidelity (`mtp_step_0 = 0.999798`, `mtp_step_2 = 0.999774`, 4/4 top-1 match) at a measured cost of `-2.5%` prefill and `-8.0%` daily decode (`66.7 tok/s`, `+2.97 ms/rnd` across 4 `lm_head` calls per MTP round + 230 fewer VRAM expert slots).
+- **Pitfall 1 — `T=4` BF16 `lm_head` L1D/L2 thrashing**: A naive 1-Wave64 `RPB=4` kernel saturated 98.7% HBM2 at `T=1` (`12 KB` `x` fits inside MI50's 16 KB L1D) but stalled to 48% HBM2 (`3.82 ms`) at `T=4` because `48 KB` `x` thrashed L1D across 65K CTAs (`3.1 TB` L2 traffic). Switching `T=2..8` to 512-thread (`NW=8`, 32 rows/CTA) LDS-shared `sX[NT][8][65]` recovered **87.2% HBM2 (`2.11 ms`)**.
+- **Pitfall 2 — AVX2 `MT=1,2` vs `MT=3,4` accumulation order**: Different FMA reduction order between dual-accumulator (`MT<=2`) and single-accumulator (`MT>=3`) CPU AVX2 loops caused occasional 1-LSB tie-flips in `spec=0` vs `spec=3`. Unifying ALL `MT=1..4` onto a single 2-way dual-accumulator loop restored **256/256 bit-exactness (`first_diff = -1`)** AND improved `T=4` DDR4 throughput (`29.3 -> 31.2 GB/s`).
+- **Switching Packs / KV Mode at Runtime**:
+  ```bash
+  # Live Plan A (BF16 lm_head + BF16 idx.wq_b + U8+F32d + Clamped FP16 KV)
+  /home/ubuntu/mi50-rocm/Strata-nemochonk/deploy/mi50/strata-nemochonk.sh --preset prod --pack /work/Strata-data/packs/nemochonk-nano-95b-plana -d
+
+  # Opt-in Native BF16 KV cache (exact 3.4e38 dynamic range, distinct SSD cache fingerprint)
+  STRATA_NC_DSA_KV_BF16=1 /home/ubuntu/mi50-rocm/Strata-nemochonk/deploy/mi50/strata-nemochonk.sh --preset prod --pack /work/Strata-data/packs/nemochonk-nano-95b-plana -d
+
+  # Max-speed Q8_0 lm_head pack (keeps Step 2 U8+F32d + Clamped FP16 KV -> 78.4 tok/s daily, 97.3 tok/s greedy!)
+  /home/ubuntu/mi50-rocm/Strata-nemochonk/deploy/mi50/strata-nemochonk.sh --preset prod --pack /work/Strata-data/packs/nemochonk-nano-95b -d
+  ```
