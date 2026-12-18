@@ -1190,6 +1190,10 @@ class StrataEngine:
                     "programs or choosing a smaller model will not help. Please report it at github.com/Niko1221/Strata/issues with the engine log"
                     + (" and the Application error entry of Windows Event Viewer (Windows Logs, Application: the faulting module and offset)."
                        if windows else "."))
+        if not windows and rc == -int(signal.SIGABRT) and not ram_in_log:  # an abort without memory evidence does not explain the cause
+            return ("The engine aborted (" + engine_exit_words(rc) + "). Check the engine log "
+                    "for the cause. If it repeats, please report it at "
+                    "github.com/Niko1221/Strata/issues with the engine log.")
         if windows and not ram_in_log:
             return ("The engine ended and Windows gave no exit status, so the cause is not known. It is not known to be a memory problem: "
                     "Windows slows down when it runs short of memory, it does not end programs. If it repeats, please report it at "
@@ -3568,16 +3572,24 @@ class Vision:
 
 
     @contextlib.contextmanager
-    def batch(self):
-        """Keep encoded files until a request has copied them.  Acquire the service FIFO before this lock."""
+    def retain_cache(self):
+        """Keep cached images across preparation phases without holding the encoder lock."""
         with self.lock:
             self.cache_batches += 1
-            try:
-                yield
-            finally:
+        try:
+            yield
+        finally:
+            with self.lock:
                 self.cache_batches -= 1
                 if not self.cache_batches:
                     self._trim_cache()
+
+
+    @contextlib.contextmanager
+    def batch(self):
+        """Keep encoded files until a request has copied them.  Acquire the service FIFO before this lock."""
+        with self.lock, self.retain_cache():
+            yield
 
 
     def encode_all(self, sources: list, cancel=None) -> list[tuple[Path, int]]:
@@ -3667,7 +3679,10 @@ class Vision:
                 pass
         for pipe in (proc.stdin, proc.stdout):
             if pipe is not None:
-                pipe.close()
+                try:
+                    pipe.close()
+                except OSError:                         # the reader died first: its pipe is already broken, and a stop is not a failure
+                    pass
         self.stopped = True
 
     def shutdown(self):
@@ -5904,12 +5919,12 @@ class Service:
         finally:
             self.fifo.release()
 
-    def _note_unreadable_tool_images(self, messages, cancel=None):
+    def _note_unreadable_tool_images(self, messages, cancel=None, retained=None):
         """A picture a tool returned (Claude Code's Read of an image file) that this server cannot read - it has no
         image encoder, or the encoder refuses that picture - becomes a short note in its place instead of a 400.
         Clients resend the whole history every turn, so one unreadable tool picture would fail every later request of
-        the conversation; a picture the user sends keeps the 400.  A picture that encodes stays in the cache, so the
-        prompt's own encode below finds it."""
+        the conversation; a picture the user sends keeps the 400. During prepare(), retained files carry the
+        successful encodes forward to the prompt's image pass."""
         fetched = {}                     # a URL's bytes, so prepare() does not download the same picture again
         for m in messages:
             content = m.get("content")
@@ -5930,6 +5945,10 @@ class Service:
                             src = fetched[item["source"]] = Vision.download(src)   # outside the FIFO, as in prepare()
                         if self.vision is not None:
                             with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
+                                if retained is not None and isinstance(self.vision, Vision):
+                                    # Begin retention in FIFO order without holding the encoder lock between phases.
+                                    retained.enter_context(self.vision.retain_cache())
+                                    retained = None
                                 self._vision_up()         # an elastic encoder is not running until a picture needs it
                                 self.vision.encode(src)
                         else:
@@ -5951,6 +5970,10 @@ class Service:
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
         prompt; with thinking, Service.run writes it once the thinking is over."""
+        with contextlib.ExitStack() as retained:
+            return self._prepare(messages, tools, kwargs, max_new, force, req, cancel, retained)
+
+    def _prepare(self, messages, tools, kwargs, max_new, force, req, cancel, retained):
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
         # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
@@ -5971,7 +5994,7 @@ class Service:
                         part.update(type="text", text=f"[image omitted: {why}]")
                     else:
                         part["source"] = str(image)
-        fetched = self._note_unreadable_tool_images(messages, cancel)
+        fetched = self._note_unreadable_tool_images(messages, cancel, retained)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and (not self._thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)

@@ -2834,6 +2834,48 @@ class LearnedProfile(unittest.TestCase):
         (d / "learned.bin").write_bytes((d / "learned.bin").read_bytes()[:30])   # truncated
         self.assertEqual(engine_args(cfg)[:2], ["--expert-profile", "base.bin"])
 
+    def test_save_flag_reloads_an_existing_compatible_profile(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.write(folder / "base.bin")
+            args = ["--expert-profile", "base.bin", "--expert-profile-save", "learned file.bin",
+                    "--expert-profile-save-every", "7"]
+            cfg = {"args": list(args), "cwd": name}
+            self.assertEqual(engine_args(cfg), args)
+            self.write(folder / "learned file.bin")
+            wanted = [args[0], args[3], *args[2:]]
+            self.assertEqual(engine_args(cfg), wanted)
+            self.assertEqual(engine_args({**cfg, "expert_profile_save": "other.bin", "expert_profile_save_every": 3}), wanted)
+            self.assertEqual(cfg["args"], args)
+            self.write(folder / "learned file.bin", ne=256)
+            self.assertEqual(engine_args(cfg), args)
+
+    def test_learned_profile_uses_the_effective_cli_options(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.write(folder / "first-base.bin", ne=256)
+            self.write(folder / "actual-base.bin")
+            self.write(folder / "learned.bin")
+            args = ["--expert-profile", "first-base.bin", "--expert-profile-save", "obsolete.bin",
+                    "--expert-profile", "actual-base.bin", "--expert-profile-save", "learned.bin"]
+            wanted = list(args)
+            wanted[5] = "learned.bin"
+            self.assertEqual(engine_args({"args": args, "cwd": name}), wanted)
+
+    def test_malformed_cli_save_does_not_fall_back_to_the_json_key(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.write(folder / "base.bin")
+            self.write(folder / "learned.bin")
+            args = ["--expert-profile", "base.bin", "--expert-profile-save", "learned.bin", "--expert-profile-save"]
+            cfg = {"args": list(args), "cwd": name, "expert_profile_save": "learned.bin"}
+            self.assertEqual(engine_args(cfg), args)
+
+    def test_save_cadence_remains_an_explicit_option(self):
+        args = ["--expert-profile-save-every", "7"]
+        cfg = {"args": list(args), "expert_profile_save": "learned.bin", "expert_profile_save_every": 3}
+        self.assertEqual(engine_args(cfg), [*args, "--expert-profile-save", "learned.bin"])
+
     def test_no_profile_in_the_args(self):
         cfg = {"args": ["--native", "x"], "expert_profile_save": "learned.bin"}
         self.assertEqual(engine_args(cfg), ["--native", "x", "--expert-profile-save", "learned.bin"])
@@ -6227,6 +6269,22 @@ class SilentEngine(unittest.TestCase):
                 f.write("cudaMalloc: out of memory\n")
             self.assertIn("running out of RAM", engine.death_note())
 
+    def test_death_note_reports_abort_on_posix_sigabrt_without_memory_evidence(self):
+        self._as_a_posix_pc()
+        # #9850: on POSIX, SIGABRT (-6) with no GPU/RAM/watchdog evidence in the log is an explicit abort, not an OOM kill
+        import tempfile
+        engine = self.bare(0.3)
+        with tempfile.TemporaryDirectory() as d:
+            engine.log_path = os.path.join(d, "e.log")
+            open(engine.log_path, "w").close()
+            engine.proc.poll.return_value = -6
+            note = engine.death_note()
+        self.assertIn("aborted", note)
+        self.assertIn("SIGABRT", note)
+        self.assertIn("engine log", note)
+        self.assertNotIn("running out of RAM", note)
+        self.assertNotIn("dmesg", note)
+
     def test_death_note_names_a_finite_rttime_limit_on_signal_9(self):
         # #3238: a hard RLIMIT_RTTIME of 0 (PipeWire without rtkit) kills with -9 and no OOM; say so, not "out of RAM"
         import sys
@@ -6281,6 +6339,22 @@ class SilentEngine(unittest.TestCase):
         from unittest import mock
         with mock.patch.object(sys, "platform", "win32"):
             return engine.death_note()
+
+    def _as_a_posix_pc(self):
+        """For the rest of the test the engine's exit status is read as a Linux / macOS PC reads it: a negative status is a signal (-11 SIGSEGV, -9 the kernel's kill)."""
+        from unittest import mock
+        from serve.server_parts import engines
+        real_os = engines.os
+
+        class PosixOs:
+            name = "posix"
+
+            def __getattr__(self, attr):
+                return getattr(real_os, attr)
+
+        for patch in (mock.patch.object(sys, "platform", "linux"), mock.patch.object(engines, "os", PosixOs())):
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def test_an_exit_nobody_can_read_is_not_called_ram_on_windows(self):
         # the reporter's text said "status unavailable": nothing points at memory, and Windows does not end programs for it
