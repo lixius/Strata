@@ -34,6 +34,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #if defined(__linux__)
@@ -210,12 +211,16 @@ static inline void cpu_apply_relu2_and_quantize_q8_0(const float* src32, NcBlock
     cpu_quantize_q8_0_block32(act, dst);
 }
 
-// Fused ClampedReLU2(16.0) + Q8_0 quantization directly into 32B-aligned uint8 qs[32] (guaranteed in [0, 127])
-// and pre-unpacked FP16-rounded scale d_f16 (bit-exact with NcBlockQ8_0, enables zero-vpsignb W2 maddubs!).
+// Fused ClampedReLU2(16.0) + non-negative quantization directly into 32B-aligned uint8 qs[32]
+// and FP32 scale `d_out`:
+//   u8_mode=true  (Plan A): full 8-bit [0, 255] + exact FP32 scale (2x finer, zero FP16 underflow!)
+//   u8_mode=false (legacy): [0, 127] + FP16-rounded scale (bit-exact with NcBlockQ8_0)
+// Both feed zero-vpsignb `_mm256_maddubs_epi16(u8_act, i8_w)` directly (max 255*12*2 = 6120 << 32767)!
 static inline void cpu_apply_relu2_and_quantize_nonneg_avx2(
     const float* __restrict__ src32,
     uint8_t* __restrict__ qs32_aligned,
-    float* __restrict__ d_out) noexcept {
+    float* __restrict__ d_out,
+    bool u8_mode = true) noexcept {
     const __m256 v0 = cpu_clamped_relu2_avx2(_mm256_loadu_ps(src32 + 0));
     const __m256 v1 = cpu_clamped_relu2_avx2(_mm256_loadu_ps(src32 + 8));
     const __m256 v2 = cpu_clamped_relu2_avx2(_mm256_loadu_ps(src32 + 16));
@@ -226,23 +231,40 @@ static inline void cpu_apply_relu2_and_quantize_nonneg_avx2(
     ml = _mm_max_ss(ml, _mm_shuffle_ps(ml, ml, 1));
     const float amax = _mm_cvtss_f32(ml);
 
-    const uint16_t dh = cpu_fp32_to_fp16(amax * (1.0f / 127.0f));
-    const float d_f16 = cpu_fp16_to_fp32(dh);
-    const float inv   = (d_f16 > 0.0f) ? (1.0f / d_f16) : 0.0f;
-    *d_out = d_f16;
-
-    const __m256  vinv = _mm256_set1_ps(inv);
     const __m256i vzero = _mm256_setzero_si256();
-    const __m256i vhi  = _mm256_set1_epi32(127);
-    __m256i q0 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(v0, vinv)), vzero), vhi);
-    __m256i q1 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(v1, vinv)), vzero), vhi);
-    __m256i q2 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(v2, vinv)), vzero), vhi);
-    __m256i q3 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(v3, vinv)), vzero), vhi);
+    if (u8_mode) {
+        const float d   = amax * (1.0f / 255.0f);
+        const float inv = (amax > 0.0f) ? (255.0f / amax) : 0.0f;
+        *d_out = d;
+        const __m256  vinv = _mm256_set1_ps(inv);
+        const __m256i vhi  = _mm256_set1_epi32(255);
+        __m256i q0 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(v0, vinv)), vzero), vhi);
+        __m256i q1 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(v1, vinv)), vzero), vhi);
+        __m256i q2 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(v2, vinv)), vzero), vhi);
+        __m256i q3 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(v3, vinv)), vzero), vhi);
 
-    __m256i p01 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q0, q1), 0xD8);
-    __m256i p23 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q2, q3), 0xD8);
-    __m256i b03 = _mm256_permute4x64_epi64(_mm256_packs_epi16(p01, p23), 0xD8);
-    _mm256_store_si256(reinterpret_cast<__m256i*>(qs32_aligned), b03);
+        __m256i p01 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q0, q1), 0xD8);
+        __m256i p23 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q2, q3), 0xD8);
+        __m256i b03 = _mm256_permute4x64_epi64(_mm256_packus_epi16(p01, p23), 0xD8);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(qs32_aligned), b03);
+    } else {
+        const uint16_t dh = cpu_fp32_to_fp16(amax * (1.0f / 127.0f));
+        const float d_f16 = cpu_fp16_to_fp32(dh);
+        const float inv   = (d_f16 > 0.0f) ? (1.0f / d_f16) : 0.0f;
+        *d_out = d_f16;
+
+        const __m256  vinv = _mm256_set1_ps(inv);
+        const __m256i vhi  = _mm256_set1_epi32(127);
+        __m256i q0 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(v0, vinv)), vzero), vhi);
+        __m256i q1 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(v1, vinv)), vzero), vhi);
+        __m256i q2 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(v2, vinv)), vzero), vhi);
+        __m256i q3 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(v3, vinv)), vzero), vhi);
+
+        __m256i p01 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q0, q1), 0xD8);
+        __m256i p23 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q2, q3), 0xD8);
+        __m256i b03 = _mm256_permute4x64_epi64(_mm256_packs_epi16(p01, p23), 0xD8);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(qs32_aligned), b03);
+    }
 }
 #else
 static inline void cpu_quantize_q8_0_block32(const float* src32, NcBlockQ8_0* dst) noexcept {
@@ -288,18 +310,45 @@ static inline float cpu_avx2_hsum8(__m256 v) noexcept {
 
 // Multi-token shared-weight AVX2 MXFP4 x Q8_0 dot product (zero YMM spill, hoisted abs(q4),
 // pre-unpacked FP32 activation scales x_d[MT][nb]):
-// Loads each weight row ONCE, unpacks E2M1 nibbles ONCE via vpshufb, dots against M = 2..4
-// L1-resident activation rows simultaneously (exact same arithmetic as strata::quant::dot_mxfp4_q8_0!).
-template <int MT>
+// Supports both NcBlockQ8_0 (legacy FP16 d) and NcQ8_0Gpu (Plan A FP32 d) via template XBlock!
+template <int MT, typename XBlock = NcBlockQ8_0>
 static inline void cpu_dot_mxfp4_q8_0_mt_avx2(
     int nb,
     const NcBlockMxfp4* __restrict__ wrow,
-    const NcBlockQ8_0* const (&xrows)[MT],
+    const XBlock* const (&xrows)[MT],
     const float (&x_d)[MT][kHiddenBlocks],
     float (&out)[MT]) noexcept {
     const __m128i lut128 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kCpuFp4Table));
     const __m128i m4b    = _mm_set1_epi8(0x0f);
     const __m256i mone   = _mm256_set1_epi16(1);
+
+    if constexpr (MT == 1) {
+        __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+        int ib = 0;
+        for (; ib + 1 < nb; ib += 2) {
+            if (ib + 6 < nb) _mm_prefetch(reinterpret_cast<const char*>(&wrow[ib + 6]), _MM_HINT_T0);
+            const __m128i q4a  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wrow[ib + 0].qs));
+            const __m128i q4b  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wrow[ib + 1].qs));
+            const __m256i q4v0 = _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_shuffle_epi8(lut128, _mm_and_si128(q4a, m4b))),
+                _mm_shuffle_epi8(lut128, _mm_and_si128(_mm_srli_epi16(q4a, 4), m4b)), 1);
+            const __m256i q4v1 = _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_shuffle_epi8(lut128, _mm_and_si128(q4b, m4b))),
+                _mm_shuffle_epi8(lut128, _mm_and_si128(_mm_srli_epi16(q4b, 4), m4b)), 1);
+            const __m256i ax0  = _mm256_sign_epi8(q4v0, q4v0);
+            const __m256i ax1  = _mm256_sign_epi8(q4v1, q4v1);
+            const float sw0    = cpu_e8m0_to_fp32_half(wrow[ib + 0].e);
+            const float sw1    = cpu_e8m0_to_fp32_half(wrow[ib + 1].e);
+            const __m256i q8_0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xrows[0][ib + 0].qs));
+            const __m256i q8_1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xrows[0][ib + 1].qs));
+            const __m256i p0   = _mm256_madd_epi16(_mm256_maddubs_epi16(ax0, _mm256_sign_epi8(q8_0, q4v0)), mone);
+            const __m256i p1   = _mm256_madd_epi16(_mm256_maddubs_epi16(ax1, _mm256_sign_epi8(q8_1, q4v1)), mone);
+            acc0 = _mm256_fmadd_ps(_mm256_set1_ps(x_d[0][ib + 0] * sw0), _mm256_cvtepi32_ps(p0), acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_set1_ps(x_d[0][ib + 1] * sw1), _mm256_cvtepi32_ps(p1), acc1);
+        }
+        out[0] = cpu_avx2_hsum8(_mm256_add_ps(acc0, acc1));
+        return;
+    }
 
     if constexpr (MT == 2) {
         // MT=2 fits 2x unrolled dual accumulators cleanly inside 16 YMM registers (0 stack spill)
@@ -393,13 +442,13 @@ static inline void cpu_unpack_mxfp4_row_avx2(
 }
 
 // Dot 1..4 tokens against an already-unpacked L1D weight row (zero nibble unpack, zero DDR4 traffic, 0 YMM spill!)
-template <int MT>
+template <int MT, typename XBlock = NcBlockQ8_0>
 static inline void cpu_dot_unpacked_mt_avx2(
     int nb,
     const int8_t (*__restrict__ wq4)[32],
     const uint8_t (*__restrict__ wax)[32],
     const float* __restrict__ wsw,
-    const NcBlockQ8_0* const* __restrict__ xrows,
+    const XBlock* const* __restrict__ xrows,
     const float* const* __restrict__ x_d,
     float* __restrict__ out) noexcept {
     const __m256i mone = _mm256_set1_epi16(1);
@@ -561,6 +610,66 @@ static inline void cpu_dot_mxfp4_q8_0_scalar(
             const uint8_t b = wrow[ib].qs[j];
             sumi += (int)xrow[ib].qs[j]      * (int)kCpuFp4Table[b & 0x0Fu];
             sumi += (int)xrow[ib].qs[j + 16] * (int)kCpuFp4Table[b >> 4];
+        }
+        sumf += d * (float)sumi;
+    }
+    *out = sumf;
+}
+
+static inline void cpu_dot_mxfp4_f32d_scalar(
+    int nb,
+    const NcBlockMxfp4* __restrict__ wrow,
+    const NcQ8_0Gpu* __restrict__ xrow,
+    float* out) noexcept {
+    float sumf = 0.0f;
+    for (int ib = 0; ib < nb; ++ib) {
+        const float d = xrow[ib].d * cpu_e8m0_to_fp32_half(wrow[ib].e);
+        int sumi = 0;
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t b = wrow[ib].qs[j];
+            sumi += (int)xrow[ib].qs[j]      * (int)kCpuFp4Table[b & 0x0Fu];
+            sumi += (int)xrow[ib].qs[j + 16] * (int)kCpuFp4Table[b >> 4];
+        }
+        sumf += d * (float)sumi;
+    }
+    *out = sumf;
+}
+
+static inline void cpu_apply_relu2_and_quantize_u8_scalar(
+    const float* __restrict__ src32,
+    uint8_t* __restrict__ qs32,
+    float* __restrict__ d_out) noexcept {
+    float act[32];
+    float amax = 0.0f;
+    for (int i = 0; i < 32; ++i) {
+        act[i] = cpu_clamped_relu2(src32[i]);
+        if (act[i] > amax) amax = act[i];
+    }
+    const float d   = amax * (1.0f / 255.0f);
+    const float inv = (amax > 0.0f) ? (255.0f / amax) : 0.0f;
+    *d_out = d;
+    for (int i = 0; i < 32; ++i) {
+        int q = (int)std::nearbyintf(act[i] * inv);
+        if (q < 0) q = 0;
+        else if (q > 255) q = 255;
+        qs32[i] = (uint8_t)q;
+    }
+}
+
+static inline void cpu_dot_mxfp4_u8_scalar(
+    int nb,
+    const NcBlockMxfp4* __restrict__ wrow,
+    const uint8_t (*__restrict__ xqs)[32],
+    const float* __restrict__ x_d,
+    float* out) noexcept {
+    float sumf = 0.0f;
+    for (int ib = 0; ib < nb; ++ib) {
+        const float d = x_d[ib] * cpu_e8m0_to_fp32_half(wrow[ib].e);
+        int sumi = 0;
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t b = wrow[ib].qs[j];
+            sumi += (int)xqs[ib][j]      * (int)kCpuFp4Table[b & 0x0Fu];
+            sumi += (int)xqs[ib][j + 16] * (int)kCpuFp4Table[b >> 4];
         }
         sumf += d * (float)sumi;
     }
@@ -768,37 +877,38 @@ public:
         n_workers_ = 0;
     }
 
-    // Asynchronous submission: returns immediately while 18 Xeon threads compute W1 + ClampedReLU2 + Q8_0 + W2!
+    // Asynchronous submission: returns immediately while 18 Xeon threads compute W1 + ClampedReLU2 + quant + W2!
     void submit(
         const CpuMissGroup* groups, int n_groups,
         const NcBlockQ8_0* x_latent_q8,
-        float* miss_out) {
+        float* miss_out,
+        const NcQ8_0Gpu* x_latent_f32d = nullptr,
+        bool u8_act = true) {
         if (n_groups <= 0) {
             in_flight_ = false;
             return;
         }
-        // Ensure scratch intermediate Q8_0 buffer for all active miss pairs
+        // Ensure scratch intermediate buffer for all active miss pairs
         int total_pairs = 0;
         for (int g = 0; g < n_groups; ++g) total_pairs += groups[g].count;
         cur_use_mt_ = moe_cpu_avx2_mt_on();
-#if defined(__AVX2__)
-        if (cur_use_mt_) {
+        cur_u8_act_ = u8_act;
+        if (cur_use_mt_ || cur_u8_act_) {
             if ((int)mid_q8_qs_.size() < total_pairs * kHiddenBlocks) {
                 mid_q8_qs_.resize((size_t)total_pairs * kHiddenBlocks);
                 mid_q8_d_.resize((size_t)total_pairs * kHiddenBlocks);
             }
-        } else
-#endif
-        {
+        } else {
             if ((int)mid_q8_buf_.size() < total_pairs * kHiddenBlocks) {
                 mid_q8_buf_.resize((size_t)total_pairs * kHiddenBlocks);
             }
         }
 
-        cur_groups_    = groups;
-        cur_n_groups_  = n_groups;
-        cur_x_q8_      = x_latent_q8;
-        cur_miss_out_  = miss_out;
+        cur_groups_     = groups;
+        cur_n_groups_   = n_groups;
+        cur_x_q8_       = x_latent_q8;
+        cur_x_q8_f32d_  = x_latent_f32d;
+        cur_miss_out_   = miss_out;
 
         w1_next_.store(0, std::memory_order_relaxed);
         w1_done_chunks_.store(0, std::memory_order_relaxed);
@@ -830,29 +940,26 @@ public:
     strata::quant::DotFn strata_dot_fn() const noexcept { return strata_dot_fn_; }
 
 private:
-    void run_w1_chunk(int chunk_global) noexcept {
-        const int g     = chunk_global / kW1Chunks;
-        const int c     = chunk_global - g * kW1Chunks;
-        const int row0  = c * kW1ChunkRows;
-        const auto& grp = cur_groups_[g];
-        const int cnt   = grp.count;
-        const auto* w1  = reinterpret_cast<const NcBlockMxfp4*>(grp.expert_ptr)
-                        + (size_t)row0 * kLatentBlocks;
+    template <typename XBlock>
+    void run_w1_chunk_typed(const CpuMissGroup& grp, const NcBlockMxfp4* w1, int row0, const XBlock* x_base) noexcept {
+        const int cnt = grp.count;
+        auto get_xd = [](const XBlock& b) -> float {
+            if constexpr (std::is_same_v<XBlock, NcQ8_0Gpu>) return b.d;
+            else return cpu_fp16_to_fp32(b.d);
+        };
 
         alignas(32) float raw_vals[kMaxCpuGroup][32];
 #if defined(__AVX2__)
-        const bool use_mt = cur_use_mt_ && cnt >= 2;
+        const bool use_mt = cur_use_mt_ && (cnt >= 2 || std::is_same_v<XBlock, NcQ8_0Gpu>);
         if (use_mt && cnt >= 5) {
-            // Prefill L1D-reuse path (5..16 tokens): unpack each MXFP4 row ONCE into L1D,
-            // dot against all `cnt` tokens in groups of 4 -> 1x DDR4 load & 1x nibble unpack!
-            const NcBlockQ8_0* xs_all[kMaxCpuGroup];
+            const XBlock* xs_all[kMaxCpuGroup];
             float x_d_all[kMaxCpuGroup][kLatentBlocks];
             const float* xdp_all[kMaxCpuGroup];
             for (int m = 0; m < cnt; ++m) {
-                const NcBlockQ8_0* xr = cur_x_q8_ + (size_t)grp.tok_idx[m] * kLatentBlocks;
+                const XBlock* xr = x_base + (size_t)grp.tok_idx[m] * kLatentBlocks;
                 xs_all[m]  = xr;
                 xdp_all[m] = x_d_all[m];
-                for (int ib = 0; ib < kLatentBlocks; ++ib) x_d_all[m][ib] = cpu_fp16_to_fp32(xr[ib].d);
+                for (int ib = 0; ib < kLatentBlocks; ++ib) x_d_all[m][ib] = get_xd(xr[ib]);
             }
             alignas(32) int8_t  wq4[kLatentBlocks][32];
             alignas(32) uint8_t wax[kLatentBlocks][32];
@@ -866,45 +973,48 @@ private:
                         const int rem = cnt - m0;
                         float out4[4];
                         if (rem >= 4) {
-                            cpu_dot_unpacked_mt_avx2<4>(kLatentBlocks, wq4, wax, wsw, xs_all + m0, xdp_all + m0, out4);
+                            cpu_dot_unpacked_mt_avx2<4, XBlock>(kLatentBlocks, wq4, wax, wsw, xs_all + m0, xdp_all + m0, out4);
                             raw_vals[m0 + 0][r] = out4[0]; raw_vals[m0 + 1][r] = out4[1];
                             raw_vals[m0 + 2][r] = out4[2]; raw_vals[m0 + 3][r] = out4[3];
                         } else if (rem == 3) {
-                            cpu_dot_unpacked_mt_avx2<3>(kLatentBlocks, wq4, wax, wsw, xs_all + m0, xdp_all + m0, out4);
+                            cpu_dot_unpacked_mt_avx2<3, XBlock>(kLatentBlocks, wq4, wax, wsw, xs_all + m0, xdp_all + m0, out4);
                             raw_vals[m0 + 0][r] = out4[0]; raw_vals[m0 + 1][r] = out4[1]; raw_vals[m0 + 2][r] = out4[2];
                         } else if (rem == 2) {
-                            cpu_dot_unpacked_mt_avx2<2>(kLatentBlocks, wq4, wax, wsw, xs_all + m0, xdp_all + m0, out4);
+                            cpu_dot_unpacked_mt_avx2<2, XBlock>(kLatentBlocks, wq4, wax, wsw, xs_all + m0, xdp_all + m0, out4);
                             raw_vals[m0 + 0][r] = out4[0]; raw_vals[m0 + 1][r] = out4[1];
                         } else {
-                            cpu_dot_unpacked_mt_avx2<1>(kLatentBlocks, wq4, wax, wsw, xs_all + m0, xdp_all + m0, out4);
+                            cpu_dot_unpacked_mt_avx2<1, XBlock>(kLatentBlocks, wq4, wax, wsw, xs_all + m0, xdp_all + m0, out4);
                             raw_vals[m0 + 0][r] = out4[0];
                         }
                     }
                 }
                 for (int m = 0; m < cnt; ++m) {
                     const size_t bid = (size_t)grp.miss_out_idx[m] * kHiddenBlocks + out_blk;
-                    cpu_apply_relu2_and_quantize_nonneg_avx2(raw_vals[m], mid_q8_qs_[bid].qs, &mid_q8_d_[bid]);
+                    cpu_apply_relu2_and_quantize_nonneg_avx2(raw_vals[m], mid_q8_qs_[bid].qs, &mid_q8_d_[bid], cur_u8_act_);
                 }
             }
             return;
         }
 
-        float x_d2[2][kHiddenBlocks], x_d3[3][kHiddenBlocks], x_d4[4][kHiddenBlocks];
+        float x_d1[1][kHiddenBlocks], x_d2[2][kHiddenBlocks], x_d3[3][kHiddenBlocks], x_d4[4][kHiddenBlocks];
         if (use_mt) {
-            if (cnt == 2) {
+            if (cnt == 1) {
+                const XBlock* xr = x_base + (size_t)grp.tok_idx[0] * kLatentBlocks;
+                for (int ib = 0; ib < kLatentBlocks; ++ib) x_d1[0][ib] = get_xd(xr[ib]);
+            } else if (cnt == 2) {
                 for (int m = 0; m < 2; ++m) {
-                    const NcBlockQ8_0* xr = cur_x_q8_ + (size_t)grp.tok_idx[m] * kLatentBlocks;
-                    for (int ib = 0; ib < kLatentBlocks; ++ib) x_d2[m][ib] = cpu_fp16_to_fp32(xr[ib].d);
+                    const XBlock* xr = x_base + (size_t)grp.tok_idx[m] * kLatentBlocks;
+                    for (int ib = 0; ib < kLatentBlocks; ++ib) x_d2[m][ib] = get_xd(xr[ib]);
                 }
             } else if (cnt == 3) {
                 for (int m = 0; m < 3; ++m) {
-                    const NcBlockQ8_0* xr = cur_x_q8_ + (size_t)grp.tok_idx[m] * kLatentBlocks;
-                    for (int ib = 0; ib < kLatentBlocks; ++ib) x_d3[m][ib] = cpu_fp16_to_fp32(xr[ib].d);
+                    const XBlock* xr = x_base + (size_t)grp.tok_idx[m] * kLatentBlocks;
+                    for (int ib = 0; ib < kLatentBlocks; ++ib) x_d3[m][ib] = get_xd(xr[ib]);
                 }
             } else {
                 for (int m = 0; m < 4; ++m) {
-                    const NcBlockQ8_0* xr = cur_x_q8_ + (size_t)grp.tok_idx[m] * kLatentBlocks;
-                    for (int ib = 0; ib < kLatentBlocks; ++ib) x_d4[m][ib] = cpu_fp16_to_fp32(xr[ib].d);
+                    const XBlock* xr = x_base + (size_t)grp.tok_idx[m] * kLatentBlocks;
+                    for (int ib = 0; ib < kLatentBlocks; ++ib) x_d4[m][ib] = get_xd(xr[ib]);
                 }
             }
         }
@@ -914,37 +1024,44 @@ private:
             const int out_blk = (row0 >> 5) + blk2;
 #if defined(__AVX2__)
             if (use_mt) {
-                if (cnt == 2) {
-                    const NcBlockQ8_0* xs[2] = {
-                        cur_x_q8_ + (size_t)grp.tok_idx[0] * kLatentBlocks,
-                        cur_x_q8_ + (size_t)grp.tok_idx[1] * kLatentBlocks
+                if (cnt == 1) {
+                    const XBlock* xs[1] = { x_base + (size_t)grp.tok_idx[0] * kLatentBlocks };
+                    for (int r = 0; r < 32; ++r) {
+                        float out1[1];
+                        cpu_dot_mxfp4_q8_0_mt_avx2<1, XBlock>(kLatentBlocks, w1 + (size_t)(rbase + r) * kLatentBlocks, xs, x_d1, out1);
+                        raw_vals[0][r] = out1[0];
+                    }
+                } else if (cnt == 2) {
+                    const XBlock* xs[2] = {
+                        x_base + (size_t)grp.tok_idx[0] * kLatentBlocks,
+                        x_base + (size_t)grp.tok_idx[1] * kLatentBlocks
                     };
                     for (int r = 0; r < 32; ++r) {
                         float out2[2];
-                        cpu_dot_mxfp4_q8_0_mt_avx2<2>(kLatentBlocks, w1 + (size_t)(rbase + r) * kLatentBlocks, xs, x_d2, out2);
+                        cpu_dot_mxfp4_q8_0_mt_avx2<2, XBlock>(kLatentBlocks, w1 + (size_t)(rbase + r) * kLatentBlocks, xs, x_d2, out2);
                         raw_vals[0][r] = out2[0]; raw_vals[1][r] = out2[1];
                     }
                 } else if (cnt == 3) {
-                    const NcBlockQ8_0* xs[3] = {
-                        cur_x_q8_ + (size_t)grp.tok_idx[0] * kLatentBlocks,
-                        cur_x_q8_ + (size_t)grp.tok_idx[1] * kLatentBlocks,
-                        cur_x_q8_ + (size_t)grp.tok_idx[2] * kLatentBlocks
+                    const XBlock* xs[3] = {
+                        x_base + (size_t)grp.tok_idx[0] * kLatentBlocks,
+                        x_base + (size_t)grp.tok_idx[1] * kLatentBlocks,
+                        x_base + (size_t)grp.tok_idx[2] * kLatentBlocks
                     };
                     for (int r = 0; r < 32; ++r) {
                         float out3[3];
-                        cpu_dot_mxfp4_q8_0_mt_avx2<3>(kLatentBlocks, w1 + (size_t)(rbase + r) * kLatentBlocks, xs, x_d3, out3);
+                        cpu_dot_mxfp4_q8_0_mt_avx2<3, XBlock>(kLatentBlocks, w1 + (size_t)(rbase + r) * kLatentBlocks, xs, x_d3, out3);
                         raw_vals[0][r] = out3[0]; raw_vals[1][r] = out3[1]; raw_vals[2][r] = out3[2];
                     }
                 } else {
-                    const NcBlockQ8_0* xs[4] = {
-                        cur_x_q8_ + (size_t)grp.tok_idx[0] * kLatentBlocks,
-                        cur_x_q8_ + (size_t)grp.tok_idx[1] * kLatentBlocks,
-                        cur_x_q8_ + (size_t)grp.tok_idx[2] * kLatentBlocks,
-                        cur_x_q8_ + (size_t)grp.tok_idx[3] * kLatentBlocks
+                    const XBlock* xs[4] = {
+                        x_base + (size_t)grp.tok_idx[0] * kLatentBlocks,
+                        x_base + (size_t)grp.tok_idx[1] * kLatentBlocks,
+                        x_base + (size_t)grp.tok_idx[2] * kLatentBlocks,
+                        x_base + (size_t)grp.tok_idx[3] * kLatentBlocks
                     };
                     for (int r = 0; r < 32; ++r) {
                         float out4[4];
-                        cpu_dot_mxfp4_q8_0_mt_avx2<4>(kLatentBlocks, w1 + (size_t)(rbase + r) * kLatentBlocks, xs, x_d4, out4);
+                        cpu_dot_mxfp4_q8_0_mt_avx2<4, XBlock>(kLatentBlocks, w1 + (size_t)(rbase + r) * kLatentBlocks, xs, x_d4, out4);
                         raw_vals[0][r] = out4[0]; raw_vals[1][r] = out4[1];
                         raw_vals[2][r] = out4[2]; raw_vals[3][r] = out4[3];
                     }
@@ -956,9 +1073,13 @@ private:
                     const NcBlockMxfp4* wr = w1 + (size_t)(rbase + r) * kLatentBlocks;
                     for (int m = 0; m < cnt; ++m) {
                         float dot = 0.0f;
-                        const NcBlockQ8_0* xr = cur_x_q8_ + (size_t)grp.tok_idx[m] * kLatentBlocks;
-                        if (strata_dot_fn_) strata_dot_fn_(kLatentDim, &dot, wr, xr);
-                        else cpu_dot_mxfp4_q8_0_scalar(kLatentBlocks, wr, xr, &dot);
+                        const XBlock* xr = x_base + (size_t)grp.tok_idx[m] * kLatentBlocks;
+                        if constexpr (std::is_same_v<XBlock, NcQ8_0Gpu>) {
+                            cpu_dot_mxfp4_f32d_scalar(kLatentBlocks, wr, xr, &dot);
+                        } else {
+                            if (strata_dot_fn_) strata_dot_fn_(kLatentDim, &dot, wr, xr);
+                            else cpu_dot_mxfp4_q8_0_scalar(kLatentBlocks, wr, xr, &dot);
+                        }
                         raw_vals[m][r] = dot;
                     }
                 }
@@ -968,12 +1089,30 @@ private:
                 const size_t bid = (size_t)grp.miss_out_idx[m] * kHiddenBlocks + out_blk;
 #if defined(__AVX2__)
                 if (cur_use_mt_) {
-                    cpu_apply_relu2_and_quantize_nonneg_avx2(raw_vals[m], mid_q8_qs_[bid].qs, &mid_q8_d_[bid]);
+                    cpu_apply_relu2_and_quantize_nonneg_avx2(raw_vals[m], mid_q8_qs_[bid].qs, &mid_q8_d_[bid], cur_u8_act_);
                     continue;
                 }
 #endif
-                cpu_apply_relu2_and_quantize_q8_0(raw_vals[m], mid_q8_buf_.data() + bid);
+                if (cur_u8_act_) {
+                    cpu_apply_relu2_and_quantize_u8_scalar(raw_vals[m], mid_q8_qs_[bid].qs, &mid_q8_d_[bid]);
+                } else {
+                    cpu_apply_relu2_and_quantize_q8_0(raw_vals[m], mid_q8_buf_.data() + bid);
+                }
             }
+        }
+    }
+
+    void run_w1_chunk(int chunk_global) noexcept {
+        const int g     = chunk_global / kW1Chunks;
+        const int c     = chunk_global - g * kW1Chunks;
+        const int row0  = c * kW1ChunkRows;
+        const auto& grp = cur_groups_[g];
+        const auto* w1  = reinterpret_cast<const NcBlockMxfp4*>(grp.expert_ptr)
+                        + (size_t)row0 * kLatentBlocks;
+        if (cur_x_q8_f32d_) {
+            run_w1_chunk_typed<NcQ8_0Gpu>(grp, w1, row0, cur_x_q8_f32d_);
+        } else {
+            run_w1_chunk_typed<NcBlockQ8_0>(grp, w1, row0, cur_x_q8_);
         }
     }
 
@@ -1096,9 +1235,16 @@ private:
             const NcBlockMxfp4* wr = w2 + (size_t)r * kHiddenBlocks;
             for (int m = 0; m < cnt; ++m) {
                 float dot = 0.0f;
-                const NcBlockQ8_0* xr = mid_q8_buf_.data() + (size_t)grp.miss_out_idx[m] * kHiddenBlocks;
-                if (strata_dot_fn_) strata_dot_fn_(kExpertHidden, &dot, wr, xr);
-                else cpu_dot_mxfp4_q8_0_scalar(kHiddenBlocks, wr, xr, &dot);
+                if (cur_u8_act_) {
+                    const size_t base = (size_t)grp.miss_out_idx[m] * kHiddenBlocks;
+                    cpu_dot_mxfp4_u8_scalar(kHiddenBlocks, wr,
+                                            reinterpret_cast<const uint8_t (*)[32]>(&mid_q8_qs_[base]),
+                                            &mid_q8_d_[base], &dot);
+                } else {
+                    const NcBlockQ8_0* xr = mid_q8_buf_.data() + (size_t)grp.miss_out_idx[m] * kHiddenBlocks;
+                    if (strata_dot_fn_) strata_dot_fn_(kExpertHidden, &dot, wr, xr);
+                    else cpu_dot_mxfp4_q8_0_scalar(kHiddenBlocks, wr, xr, &dot);
+                }
                 cur_miss_out_[(size_t)grp.miss_out_idx[m] * kLatentDim + row0 + r] = dot;
             }
         }
@@ -1173,12 +1319,14 @@ private:
     std::atomic<uint64_t> gen_{0};
     std::atomic<int> sleeping_workers_{0};
 
-    const CpuMissGroup* cur_groups_   = nullptr;
-    int                 cur_n_groups_ = 0;
-    const NcBlockQ8_0*  cur_x_q8_     = nullptr;
-    float*              cur_miss_out_ = nullptr;
-    bool                cur_use_mt_   = true;
-    bool                in_flight_    = false;
+    const CpuMissGroup* cur_groups_    = nullptr;
+    int                 cur_n_groups_  = 0;
+    const NcBlockQ8_0*  cur_x_q8_      = nullptr;
+    const NcQ8_0Gpu*    cur_x_q8_f32d_ = nullptr;
+    float*              cur_miss_out_  = nullptr;
+    bool                cur_use_mt_    = true;
+    bool                cur_u8_act_    = true;
+    bool                in_flight_     = false;
 
     struct alignas(32) NcMidQs32 {
         uint8_t qs[32];
@@ -1211,6 +1359,7 @@ struct NcExpertCacheConfig {
     bool    force_cpu_only        = false;                 // true = 0 VRAM slots (all experts on CPU AVX2 pool)
     bool    mlock_experts         = false;
     bool    use_soa64             = true;
+    int     u8_act_override       = -1; // -1: obey STRATA_NC_MOE_U8_ACT (default 1), 0: legacy, 1: Plan A u8+FP32
     float   ema_decay             = 0.995f;
     float   promote_hysteresis    = 1.25f;
     int32_t max_promote_per_step  = 4;
@@ -1246,6 +1395,7 @@ public:
         destroy();
         cfg_ = cfg;
         use_soa64_ = cfg.use_soa64 && moe_soa64_on();
+        use_u8_act_ = (cfg.u8_act_override >= 0) ? (cfg.u8_act_override != 0) : moe_u8_act_on();
 
         // Map trunk experts.bin
         if (!mmap_file(experts_bin_path, trunk_fd_, trunk_map_, trunk_map_bytes_, cfg.mlock_experts)) {
@@ -1298,6 +1448,7 @@ public:
         destroy();
         cfg_ = cfg;
         use_soa64_ = cfg.use_soa64 && moe_soa64_on();
+        use_u8_act_ = (cfg.u8_act_override >= 0) ? (cfg.u8_act_override != 0) : moe_u8_act_on();
         num_layers_  = (int32_t)layer_host_ptrs.size();
         num_experts_ = cfg.num_experts_per_layer;
         layer_host_bases_ = layer_host_ptrs;
@@ -1311,6 +1462,26 @@ public:
         int32_t n_tok,
         const int32_t* h_topk_ids,      // [n_tok * 10]
         const NcBlockQ8_0* h_x_q8,      // [n_tok * 24]
+        NcMoeDispatchHandle& h) {
+        submit_layer_cpu_impl(layer_idx, n_tok, h_topk_ids, h_x_q8, nullptr, h);
+    }
+
+    // Plan A FP32-scale overload: CPU shares the exact NcQ8_0Gpu (float d + int8 qs[32]) buffer with GPU!
+    void submit_layer_cpu(
+        int32_t layer_idx,
+        int32_t n_tok,
+        const int32_t* h_topk_ids,      // [n_tok * 10]
+        const NcQ8_0Gpu* h_x_q8_f32d,   // [n_tok * 24]
+        NcMoeDispatchHandle& h) {
+        submit_layer_cpu_impl(layer_idx, n_tok, h_topk_ids, nullptr, h_x_q8_f32d, h);
+    }
+
+    void submit_layer_cpu_impl(
+        int32_t layer_idx,
+        int32_t n_tok,
+        const int32_t* h_topk_ids,      // [n_tok * 10]
+        const NcBlockQ8_0* h_x_q8,      // [n_tok * 24] (nullable if h_x_q8_f32d set)
+        const NcQ8_0Gpu* h_x_q8_f32d,   // [n_tok * 24] (nullable if h_x_q8 set)
         NcMoeDispatchHandle& h) {
         h = {};
         h.layer_idx = layer_idx;
@@ -1466,7 +1637,7 @@ public:
 
         if (h.n_cpu_groups > 0) {
             ensure_miss_buffers(miss_cursor);
-            cpu_pool_.submit(cpu_groups_.data(), h.n_cpu_groups, h_x_q8, h_miss_out_pinned_);
+            cpu_pool_.submit(cpu_groups_.data(), h.n_cpu_groups, h_x_q8, h_miss_out_pinned_, h_x_q8_f32d, use_u8_act_);
             h.cpu_submitted = true;
         }
     }
@@ -1479,6 +1650,7 @@ public:
         hipStream_t stream) {
         if (h.n_gpu_tiles <= 0 && h.n_gpu_stream_jobs <= 0) return;
         ensure_gpu_tile_buffers(std::max(h.n_gpu_tiles, 1), h.n_tok);
+        const int u8_flag = use_u8_act_ ? 1 : 0;
         if (h.n_gpu_tiles > 0) {
             const int rslot = tile_ring_idx_++ & 3;
             NcMoeTile* h_dst = h_tiles_pinned_ + (size_t)rslot * (size_t)cap_tiles_;
@@ -1487,7 +1659,7 @@ public:
                                  hipMemcpyHostToDevice, stream);
             launch_grouped_mxfp4_experts(
                 d_vram_pool_, d_x_latent_q8, d_tiles_, h.n_gpu_tiles, h.max_tile_count,
-                d_h_mid_q8_, d_pair_out, stream, use_soa64_);
+                d_h_mid_q8_, d_pair_out, stream, use_soa64_, u8_flag);
         }
         if (h.n_gpu_stream_jobs > 0) {
             int32_t max_job_tiles = 0;
@@ -1515,7 +1687,7 @@ public:
                 // Execute directly on raw AoS d_staging_[b] with 0-spill nc_moe_w1/w2_aos_kernel (0 repack!)
                 launch_grouped_mxfp4_experts(
                     d_staging_[b], d_x_latent_q8, d_stream_tiles_[b], jb.n_tiles, jb.max_tc,
-                    d_h_mid_q8_, d_pair_out, stream, /*is_soa64=*/false);
+                    d_h_mid_q8_, d_pair_out, stream, /*is_soa64=*/false, u8_flag);
                 (void)hipEventRecord(gpu_done_[b], stream);
             }
         }
@@ -1928,6 +2100,7 @@ private:
 
     NcExpertCacheConfig cfg_{};
     bool    use_soa64_   = true;
+    bool    use_u8_act_  = true;
     int32_t num_layers_  = 0;
     int32_t num_experts_ = 0;
     int32_t num_slots_   = 0;

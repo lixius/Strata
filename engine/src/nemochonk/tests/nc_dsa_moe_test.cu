@@ -487,7 +487,7 @@ static bool test_moe_oracle_and_hybrid(const std::string& oracle_dir, hipStream_
 
     nc_moe::launch_router_and_topk(d_shortcut, d_gate, d_biases, d_logits, d_ids, d_w, T, stream);
     nc_moe::launch_bf16_gemv(d_shortcut, 3072, d_down, d_lat, 768, 768, 3072, T, stream);
-    nc_moe::launch_quantize_latent_q8(d_lat, d_lat_q8_gpu, d_lat_q8_cpu, T, stream);
+    nc_moe::launch_quantize_latent_q8(d_lat, d_lat_q8_gpu, d_lat_q8_cpu, T, stream, /*fp32_scale_override=*/0);
     HIP_CHECK(hipStreamSynchronize(stream));
 
     std::vector<float> h_logits_got(T * 512), h_w_got(T * TOPK), h_lat_got(T * 768);
@@ -540,6 +540,7 @@ static bool test_moe_oracle_and_hybrid(const std::string& oracle_dir, hipStream_
         cfg.max_tokens            = 16;
         cfg.pool_workers          = 18;
         cfg.use_soa64             = md.soa64;
+        cfg.u8_act_override       = 0; // Legacy exact parity against unit_moe.bin routed_out_q8
         HIP_CHECK(cache.init_from_memory({h_bank.data()}, cfg));
 
         // Verify parameterized multi-layer & overlap split API
@@ -666,6 +667,7 @@ static bool test_moe_oracle_and_hybrid(const std::string& oracle_dir, hipStream_
             cfg_st.max_tokens            = TP;
             cfg_st.gpu_stream_min_tokens = smode ? 64 : 1000000;
             cfg_st.pool_workers          = 18;
+            cfg_st.u8_act_override       = 0;
             HIP_CHECK(cache_st.init_from_memory({h_bank.data()}, cfg_st));
 
             nc_moe::NcMoeDispatchHandle hs{};
@@ -693,6 +695,57 @@ static bool test_moe_oracle_and_hybrid(const std::string& oracle_dir, hipStream_
 
         HIP_CHECK(hipFree(d_xq64)); HIP_CHECK(hipFree(d_pout64)); HIP_CHECK(hipFree(d_w64));
         HIP_CHECK(hipFree(d_rlat64)); HIP_CHECK(hipFree(d_rout64));
+    }
+
+    // 3E. Plan A U8_ACT [0, 255] + FP32 Scale Parity across GPU SoA64 == GPU AoS == CPU AVX2 == Hybrid
+    //     and confirm strictly lower error vs exact FP32 oracle (`h_rout_f32_ref`)!
+    {
+        nc_moe::launch_quantize_latent_q8(d_lat, d_lat_q8_gpu, nullptr, T, stream, /*fp32_scale_override=*/1);
+        HIP_CHECK(hipStreamSynchronize(stream));
+        std::vector<nc_moe::NcQ8_0Gpu> h_lat_f32d(T * 24);
+        HIP_CHECK(hipMemcpy(h_lat_f32d.data(), d_lat_q8_gpu, T * 24 * sizeof(nc_moe::NcQ8_0Gpu), hipMemcpyDeviceToHost));
+
+        std::vector<float> ref_u8_soa64(T * 3072);
+        auto st_leg_f32 = compare_f32(ref_gpu_soa64_out.data(), h_rout_f32_ref, T * 3072);
+        for (int mi = 0; mi < 4; ++mi) {
+            const auto& md = modes[mi];
+            nc_moe::NcExpertCache cache_u8;
+            nc_moe::NcExpertCacheConfig cfg_u8{};
+            cfg_u8.num_moe_layers        = 1;
+            cfg_u8.num_experts_per_layer = E_SUB;
+            cfg_u8.vram_budget_bytes     = (size_t)md.vram_slots * nc_moe::kExpertBytes;
+            cfg_u8.force_cpu_only        = (md.vram_slots == 0);
+            cfg_u8.max_tokens            = 16;
+            cfg_u8.pool_workers          = 18;
+            cfg_u8.use_soa64             = md.soa64;
+            cfg_u8.u8_act_override       = 1;
+            HIP_CHECK(cache_u8.init_from_memory({h_bank.data()}, cfg_u8));
+
+            nc_moe::NcMoeDispatchHandle hu{};
+            cache_u8.submit_layer_cpu(0, T, h_ids_got.data(), h_lat_f32d.data(), hu);
+            cache_u8.launch_layer_gpu(hu, d_lat_q8_gpu, d_pair_out, stream);
+            cache_u8.wait_and_merge_cpu(hu, d_pair_out, stream);
+            nc_moe::launch_combine_rmsnorm(d_pair_out, d_w, d_lnorm, d_rlat_norm, T, stream);
+            nc_moe::launch_bf16_gemv(d_rlat_norm, 768, d_up, d_rout, 3072, 3072, 768, T, stream);
+            HIP_CHECK(hipStreamSynchronize(stream));
+
+            std::vector<float> h_rout_u8(T * 3072);
+            HIP_CHECK(hipMemcpy(h_rout_u8.data(), d_rout, T * 3072 * sizeof(float), hipMemcpyDeviceToHost));
+            auto st_f32 = compare_f32(h_rout_u8.data(), h_rout_f32_ref, T * 3072);
+            if (mi == 0) {
+                ref_u8_soa64 = h_rout_u8;
+                std::printf("  [PlanA U8 %-12s] vs_f32(max=%.3e cos=%.7f vs legacy max=%.3e cos=%.7f)\n",
+                            md.name, st_f32.max_abs, st_f32.cos_sim, st_leg_f32.max_abs, st_leg_f32.cos_sim);
+                if (st_f32.cos_sim < st_leg_f32.cos_sim) ok = false;
+            } else {
+                auto st_vs_g = compare_f32(h_rout_u8.data(), ref_u8_soa64.data(), T * 3072);
+                std::printf("  [PlanA U8 %-12s] vs_GPU_SoA64(max=%.2e cos=%.8f) vs_f32(cos=%.7f)\n",
+                            md.name, st_vs_g.max_abs, st_vs_g.cos_sim, st_f32.cos_sim);
+                // GPU AoS vs GPU SoA64 is bit-exact; CPU AVX2 vs GPU can flip ~1/163840 tie-break on 255-level rounding (cos=1.00000000).
+                const float tol_max = (mi == 1) ? 1e-6f : 5e-4f;
+                if (st_vs_g.max_abs > tol_max || st_vs_g.cos_sim < 0.999999) ok = false;
+            }
+        }
     }
 
     HIP_CHECK(hipFree(d_shortcut)); HIP_CHECK(hipFree(d_gate)); HIP_CHECK(hipFree(d_biases));

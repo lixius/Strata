@@ -100,6 +100,17 @@ inline bool moe_soa64_on() {
     return on;
 }
 
+// Plan A precision upgrade: full 8-bit unsigned [0, 255] + FP32 scale for ClampedReLU2(16.0)
+// and FP32 scale for latent_in (eliminates 7-bit waste & FP16 scale underflow).
+// Opt-out env flag: STRATA_NC_MOE_U8_ACT=0 restores legacy [0, 127] + FP16 scale.
+inline bool moe_u8_act_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_NC_MOE_U8_ACT");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    return on;
+}
+
 // ============================================================================
 // gfx906 Device Helpers (0-spill, self-contained)
 // ============================================================================
@@ -397,7 +408,8 @@ __global__ void __launch_bounds__(256, 4) nc_moe_quantize_latent_q8_kernel(
     const float* __restrict__ x_f32,          // [T, 768]
     NcQ8_0Gpu*   __restrict__ out_gpu_q8,     // [T, 24] (nullable)
     NcBlockQ8_0* __restrict__ out_cpu_q8,     // [T, 24] (nullable)
-    int n_tok) {
+    int n_tok,
+    int use_fp32_scale) {
     const int tok = (int)blockIdx.x;
     if (tok >= n_tok) return;
     const int tid    = (int)threadIdx.x;
@@ -415,18 +427,33 @@ __global__ void __launch_bounds__(256, 4) nc_moe_quantize_latent_q8_kernel(
         const float v = xrow[blk * 32 + lane32];
         const float amax = moe_w32_max_f32(fabsf(v), lane64);
         const float d_raw = amax * (1.0f / 127.0f);
-        const __half dh   = __float2half_rn(d_raw);
-        const float d_f16 = __half2float(dh);
-        const float inv   = (d_f16 > 0.0f) ? (1.0f / d_f16) : 0.0f;
-        int q = __float2int_rn(v * inv);
-        q = q < -127 ? -127 : (q > 127 ? 127 : q);
-        if (grow) {
-            grow[blk].qs[lane32] = (int8_t)q;
-            if (lane32 == 0) grow[blk].d = d_f16;
-        }
-        if (crow) {
-            crow[blk].qs[lane32] = (int8_t)q;
-            if (lane32 == 0) crow[blk].d = *reinterpret_cast<const uint16_t*>(&dh);
+        if (use_fp32_scale) {
+            const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            int q = __float2int_rn(v * inv);
+            q = q < -127 ? -127 : (q > 127 ? 127 : q);
+            if (grow) {
+                grow[blk].qs[lane32] = (int8_t)q;
+                if (lane32 == 0) grow[blk].d = d_raw;
+            }
+            if (crow) {
+                const __half dh = __float2half_rn(d_raw);
+                crow[blk].qs[lane32] = (int8_t)q;
+                if (lane32 == 0) crow[blk].d = *reinterpret_cast<const uint16_t*>(&dh);
+            }
+        } else {
+            const __half dh   = __float2half_rn(d_raw);
+            const float d_f16 = __half2float(dh);
+            const float inv   = (d_f16 > 0.0f) ? (1.0f / d_f16) : 0.0f;
+            int q = __float2int_rn(v * inv);
+            q = q < -127 ? -127 : (q > 127 ? 127 : q);
+            if (grow) {
+                grow[blk].qs[lane32] = (int8_t)q;
+                if (lane32 == 0) grow[blk].d = d_f16;
+            }
+            if (crow) {
+                crow[blk].qs[lane32] = (int8_t)q;
+                if (lane32 == 0) crow[blk].d = *reinterpret_cast<const uint16_t*>(&dh);
+            }
         }
     }
 }
@@ -495,7 +522,7 @@ __global__ void __launch_bounds__(256, 4) nc_moe_repack_expert_soa64_kernel(
 // Kernel 5: Wave64 0-Spill Grouped SoA64 MXFP4 W1 + ClampedReLU2(16.0) + Q8_0 Quant
 // Grid: (64 row_tiles, n_tiles), Block: 64 (1 Wave64, 0 B LDS, 0 B spill!)
 // ============================================================================
-template <int MT>
+template <int MT, bool U8_ACT = false>
 __device__ __forceinline__ void moe_mxfp4_dot_block_mt(
     const u32x4_a16& qs, float scale_w,
     const CPtr (&xptrs)[MT], int kb, int count, float (&acc)[MT]) {
@@ -504,6 +531,14 @@ __device__ __forceinline__ void moe_mxfp4_dot_block_mt(
     const int w1 = moe_mxfp4_unpack4(qs[1]);
     const int w2 = moe_mxfp4_unpack4(qs[2]);
     const int w3 = moe_mxfp4_unpack4(qs[3]);
+
+    int wsum = 0;
+    if constexpr (U8_ACT) {
+        wsum = moe_sdot4(w0, 0x01010101, 0);
+        wsum = moe_sdot4(w1, 0x01010101, wsum);
+        wsum = moe_sdot4(w2, 0x01010101, wsum);
+        wsum = moe_sdot4(w3, 0x01010101, wsum);
+    }
 
     int dot_lo[MT];
 #pragma unroll
@@ -526,11 +561,20 @@ __device__ __forceinline__ void moe_mxfp4_dot_block_mt(
     const int w6 = moe_mxfp4_unpack4(qs[2] >> 4);
     const int w7 = moe_mxfp4_unpack4(qs[3] >> 4);
 
+    int wbias = 0;
+    if constexpr (U8_ACT) {
+        wsum  = moe_sdot4(w4, 0x01010101, wsum);
+        wsum  = moe_sdot4(w5, 0x01010101, wsum);
+        wsum  = moe_sdot4(w6, 0x01010101, wsum);
+        wsum  = moe_sdot4(w7, 0x01010101, wsum);
+        wbias = wsum * 128;
+    }
+
 #pragma unroll
     for (int m = 0; m < MT; ++m) {
         if (m < count) {
             const NC_MOE_AS_CONST int* xq = reinterpret_cast<const NC_MOE_AS_CONST int*>(xptrs[m][kb].qs);
-            int d = moe_sdot4(w4, xq[4], dot_lo[m]);
+            int d = moe_sdot4(w4, xq[4], dot_lo[m] + wbias);
             d     = moe_sdot4(w5, xq[5], d);
             d     = moe_sdot4(w6, xq[6], d);
             d     = moe_sdot4(w7, xq[7], d);
@@ -540,7 +584,7 @@ __device__ __forceinline__ void moe_mxfp4_dot_block_mt(
     }
 }
 
-template <int MT>
+template <int MT, bool U8_ACT = false>
 __global__ void __launch_bounds__(64, 4) nc_moe_w1_act_q8_soa64_kernel(
     const uint8_t*    __restrict__ vram_pool,    // [num_slots, kExpertBytes] SoA64
     const NcQ8_0Gpu*  __restrict__ x_latent_q8,  // [T, 24]
@@ -581,12 +625,13 @@ __global__ void __launch_bounds__(64, 4) nc_moe_w1_act_q8_soa64_kernel(
             qs_nxt = moe_nt_u4(w_rt, noff + 64u + (uint32_t)(l << 4));
         }
         const float scale_w = moe_e8m0_to_fp32_half(e_cur);
-        moe_mxfp4_dot_block_mt<MT>(qs_cur, scale_w, xptrs, kb, count, acc);
+        // W1 input x_latent_q8 is always signed symmetric int8 [-127, 127] (only W2 input h_mid_q8 uses U8_ACT!)
+        moe_mxfp4_dot_block_mt<MT, false>(qs_cur, scale_w, xptrs, kb, count, acc);
         e_cur  = e_nxt;
         qs_cur = qs_nxt;
     }
 
-    // Fused ClampedReLU2(16.0) + 32-lane DPP Q8_0 quantize (lanes 0..31 -> blk 2*rt, 32..63 -> 2*rt+1)
+    // Fused ClampedReLU2(16.0) + 32-lane DPP quantize (lanes 0..31 -> blk 2*rt, 32..63 -> 2*rt+1)
     const int half_blk = (rt << 1) + (l >> 5);
     const int l32      = l & 31;
 #pragma unroll
@@ -594,14 +639,23 @@ __global__ void __launch_bounds__(64, 4) nc_moe_w1_act_q8_soa64_kernel(
         if (m < count) {
             const float a     = moe_clamped_relu2(acc[m]);
             const float amax  = moe_w32_max_f32(a, l);
-            const __half dh   = __float2half_rn(amax * (1.0f / 127.0f));
-            const float d_f16 = __half2float(dh);
-            const float inv   = (d_f16 > 0.0f) ? (1.0f / d_f16) : 0.0f;
-            int q = __float2int_rn(a * inv);
-            q = q < -127 ? -127 : (q > 127 ? 127 : q);
             NcQ8_0Gpu* dst = h_mid_q8 + (size_t)pidx[m] * kHiddenBlocks + half_blk;
-            dst->qs[l32] = (int8_t)q;
-            if (l32 == 0) dst->d = d_f16;
+            if constexpr (U8_ACT) {
+                const float d   = amax * (1.0f / 255.0f);
+                const float inv = (amax > 0.0f) ? (255.0f / amax) : 0.0f;
+                int q = __float2int_rn(a * inv);
+                q = q < 0 ? 0 : (q > 255 ? 255 : q);
+                dst->qs[l32] = (int8_t)(q - 128);
+                if (l32 == 0) dst->d = d;
+            } else {
+                const __half dh   = __float2half_rn(amax * (1.0f / 127.0f));
+                const float d_f16 = __half2float(dh);
+                const float inv   = (d_f16 > 0.0f) ? (1.0f / d_f16) : 0.0f;
+                int q = __float2int_rn(a * inv);
+                q = q < -127 ? -127 : (q > 127 ? 127 : q);
+                dst->qs[l32] = (int8_t)q;
+                if (l32 == 0) dst->d = d_f16;
+            }
         }
     }
 }
@@ -610,7 +664,7 @@ __global__ void __launch_bounds__(64, 4) nc_moe_w1_act_q8_soa64_kernel(
 // Kernel 6: Wave64 0-Spill Grouped SoA64 MXFP4 W2 (Split-K NW=4, 256 threads)
 // Grid: (12 row_tiles, n_tiles), Block: 256 (4 Wave64s along K=4096 -> 32 blocks/wave)
 // ============================================================================
-template <int MT>
+template <int MT, bool U8_ACT = false>
 __global__ void __launch_bounds__(256, 2) nc_moe_w2_soa64_kernel(
     const uint8_t*    __restrict__ vram_pool,    // [num_slots, kExpertBytes] SoA64
     const NcQ8_0Gpu*  __restrict__ h_mid_q8,     // [T*10, 128]
@@ -656,7 +710,7 @@ __global__ void __launch_bounds__(256, 2) nc_moe_w2_soa64_kernel(
             qs_nxt = moe_nt_u4(w_rt, noff + 64u + (uint32_t)(l << 4));
         }
         const float scale_w = moe_e8m0_to_fp32_half(e_cur);
-        moe_mxfp4_dot_block_mt<MT>(qs_cur, scale_w, xptrs, kb, count, acc);
+        moe_mxfp4_dot_block_mt<MT, U8_ACT>(qs_cur, scale_w, xptrs, kb, count, acc);
         e_cur  = e_nxt;
         qs_cur = qs_nxt;
     }
@@ -681,7 +735,7 @@ __global__ void __launch_bounds__(256, 2) nc_moe_w2_soa64_kernel(
 // ============================================================================
 // Kernel 7: Raw AoS MXFP4 Fallback Kernels (STRATA_NC_MOE_SOA64=0 or unit parity)
 // ============================================================================
-template <int MT>
+template <int MT, bool U8_ACT = false>
 __global__ void __launch_bounds__(64, 4) nc_moe_w1_act_q8_aos_kernel(
     const uint8_t*    __restrict__ vram_pool,    // [num_slots, kExpertBytes] Raw AoS
     const NcQ8_0Gpu*  __restrict__ x_latent_q8,  // [T, 24]
@@ -731,19 +785,28 @@ __global__ void __launch_bounds__(64, 4) nc_moe_w1_act_q8_aos_kernel(
         if (m < count) {
             const float a     = moe_clamped_relu2(acc[m]);
             const float amax  = moe_w32_max_f32(a, l);
-            const __half dh   = __float2half_rn(amax * (1.0f / 127.0f));
-            const float d_f16 = __half2float(dh);
-            const float inv   = (d_f16 > 0.0f) ? (1.0f / d_f16) : 0.0f;
-            int q = __float2int_rn(a * inv);
-            q = q < -127 ? -127 : (q > 127 ? 127 : q);
             NcQ8_0Gpu* dst = h_mid_q8 + (size_t)pidx[m] * kHiddenBlocks + half_blk;
-            dst->qs[l32] = (int8_t)q;
-            if (l32 == 0) dst->d = d_f16;
+            if constexpr (U8_ACT) {
+                const float d   = amax * (1.0f / 255.0f);
+                const float inv = (amax > 0.0f) ? (255.0f / amax) : 0.0f;
+                int q = __float2int_rn(a * inv);
+                q = q < 0 ? 0 : (q > 255 ? 255 : q);
+                dst->qs[l32] = (int8_t)(q - 128);
+                if (l32 == 0) dst->d = d;
+            } else {
+                const __half dh   = __float2half_rn(amax * (1.0f / 127.0f));
+                const float d_f16 = __half2float(dh);
+                const float inv   = (d_f16 > 0.0f) ? (1.0f / d_f16) : 0.0f;
+                int q = __float2int_rn(a * inv);
+                q = q < -127 ? -127 : (q > 127 ? 127 : q);
+                dst->qs[l32] = (int8_t)q;
+                if (l32 == 0) dst->d = d_f16;
+            }
         }
     }
 }
 
-template <int MT>
+template <int MT, bool U8_ACT = false>
 __global__ void __launch_bounds__(256, 2) nc_moe_w2_aos_kernel(
     const uint8_t*    __restrict__ vram_pool,    // [num_slots, kExpertBytes] Raw AoS
     const NcQ8_0Gpu*  __restrict__ h_mid_q8,     // [T*10, 128]
@@ -787,7 +850,7 @@ __global__ void __launch_bounds__(256, 2) nc_moe_w2_aos_kernel(
         __builtin_memcpy(&q2, bp + 9,  4);
         __builtin_memcpy(&q3, bp + 13, 4);
         qs[0] = q0; qs[1] = q1; qs[2] = q2; qs[3] = q3;
-        moe_mxfp4_dot_block_mt<MT>(qs, scale_w, xptrs, kb, count, acc);
+        moe_mxfp4_dot_block_mt<MT, U8_ACT>(qs, scale_w, xptrs, kb, count, acc);
     }
 
     __shared__ float s_part[NW][MT][64];
@@ -948,11 +1011,13 @@ inline void launch_sigmoid_bias_topk(
 
 inline void launch_quantize_latent_q8(
     const float* x_f32, NcQ8_0Gpu* out_gpu_q8, NcBlockQ8_0* out_cpu_q8,
-    int n_tok, hipStream_t stream) {
+    int n_tok, hipStream_t stream, int fp32_scale_override = -1) {
     if (n_tok <= 0) return;
+    const int use_fp32 = (fp32_scale_override >= 0) ? (fp32_scale_override != 0 ? 1 : 0)
+                                                    : (moe_u8_act_on() ? 1 : 0);
     hipLaunchKernelGGL(nc_moe_quantize_latent_q8_kernel,
                        dim3((unsigned)n_tok), dim3(256), 0, stream,
-                       x_f32, out_gpu_q8, out_cpu_q8, n_tok);
+                       x_f32, out_gpu_q8, out_cpu_q8, n_tok, use_fp32);
 }
 
 inline void launch_repack_expert_soa64(
@@ -974,25 +1039,41 @@ inline void launch_grouped_mxfp4_experts(
     NcQ8_0Gpu* h_mid_q8,
     float* pair_out,
     hipStream_t stream,
-    bool is_soa64 = true) {
+    bool is_soa64 = true,
+    int u8_act_override = -1) {
     if (n_tiles <= 0) return;
     const bool use_soa = is_soa64 && moe_soa64_on();
+    const bool use_u8  = (u8_act_override >= 0) ? (u8_act_override != 0) : moe_u8_act_on();
     const dim3 g_w1(64u, (unsigned)n_tiles);
     const dim3 g_w2(12u, (unsigned)n_tiles);
 
     auto run_soa = [&](auto mt_tag) {
         constexpr int MT = decltype(mt_tag)::value;
-        hipLaunchKernelGGL((nc_moe_w1_act_q8_soa64_kernel<MT>), g_w1, dim3(64),  0, stream,
-                           vram_pool, x_latent_q8, d_tiles, h_mid_q8, n_tiles);
-        hipLaunchKernelGGL((nc_moe_w2_soa64_kernel<MT>),        g_w2, dim3(256), 0, stream,
-                           vram_pool, h_mid_q8, d_tiles, pair_out, n_tiles);
+        if (use_u8) {
+            hipLaunchKernelGGL((nc_moe_w1_act_q8_soa64_kernel<MT, true>), g_w1, dim3(64),  0, stream,
+                               vram_pool, x_latent_q8, d_tiles, h_mid_q8, n_tiles);
+            hipLaunchKernelGGL((nc_moe_w2_soa64_kernel<MT, true>),        g_w2, dim3(256), 0, stream,
+                               vram_pool, h_mid_q8, d_tiles, pair_out, n_tiles);
+        } else {
+            hipLaunchKernelGGL((nc_moe_w1_act_q8_soa64_kernel<MT, false>), g_w1, dim3(64),  0, stream,
+                               vram_pool, x_latent_q8, d_tiles, h_mid_q8, n_tiles);
+            hipLaunchKernelGGL((nc_moe_w2_soa64_kernel<MT, false>),        g_w2, dim3(256), 0, stream,
+                               vram_pool, h_mid_q8, d_tiles, pair_out, n_tiles);
+        }
     };
     auto run_aos = [&](auto mt_tag) {
         constexpr int MT = decltype(mt_tag)::value;
-        hipLaunchKernelGGL((nc_moe_w1_act_q8_aos_kernel<MT>), g_w1, dim3(64),  0, stream,
-                           vram_pool, x_latent_q8, d_tiles, h_mid_q8, n_tiles);
-        hipLaunchKernelGGL((nc_moe_w2_aos_kernel<MT>),        g_w2, dim3(256), 0, stream,
-                           vram_pool, h_mid_q8, d_tiles, pair_out, n_tiles);
+        if (use_u8) {
+            hipLaunchKernelGGL((nc_moe_w1_act_q8_aos_kernel<MT, true>), g_w1, dim3(64),  0, stream,
+                               vram_pool, x_latent_q8, d_tiles, h_mid_q8, n_tiles);
+            hipLaunchKernelGGL((nc_moe_w2_aos_kernel<MT, true>),        g_w2, dim3(256), 0, stream,
+                               vram_pool, h_mid_q8, d_tiles, pair_out, n_tiles);
+        } else {
+            hipLaunchKernelGGL((nc_moe_w1_act_q8_aos_kernel<MT, false>), g_w1, dim3(64),  0, stream,
+                               vram_pool, x_latent_q8, d_tiles, h_mid_q8, n_tiles);
+            hipLaunchKernelGGL((nc_moe_w2_aos_kernel<MT, false>),        g_w2, dim3(256), 0, stream,
+                               vram_pool, h_mid_q8, d_tiles, pair_out, n_tiles);
+        }
     };
 
     if (use_soa) {

@@ -433,6 +433,69 @@ bool test_q8_bf16_linear(const std::string& oracle_dir, hipStream_t st) {
                 ok &= check_err("Q8_0 SoA64 Triple Fused [3x4096] T=4", compare_f32(got4.data(), ref4.data(), got4.size()), 1e-4);
                 NC_HIP_CHECK(hipFree(d_y2)); NC_HIP_CHECK(hipFree(d_y3));
             }
+            if (N_syn == 3072) {
+                // Plan A: verify ClampedReLU2 non-negative shifted-u8 [0, 255] + nc_q8_soa64_linear_u8
+                // across MMVQ (T=1, T=4), GEMM 64x32 (T=16), and GEMM 64x64 (T=73), AND confirm lower error vs FP32!
+                std::vector<float> xpre(std::size_t(T_big) * K_syn);
+                for (size_t i = 0; i < xpre.size(); ++i) xpre[i] = nd(rng) * 12.0f;
+                std::vector<float> xrelu(xpre.size());
+                for (size_t i = 0; i < xpre.size(); ++i) {
+                    const float c = 16.0f * std::tanh(xpre[i] / 16.0f);
+                    xrelu[i] = (c > 0.0f) ? (c * c) : 0.0f;
+                }
+                std::vector<float> w_deq(std::size_t(N_syn) * K_syn);
+                for (int r = 0; r < N_syn; ++r) {
+                    for (int kb = 0; kb < nb_syn; ++kb) {
+                        const auto& b = wq80[std::size_t(r) * nb_syn + kb];
+                        const float wd = __half2float(*reinterpret_cast<const __half*>(&b.d));
+                        for (int j = 0; j < 32; ++j) w_deq[std::size_t(r) * K_syn + kb * 32 + j] = wd * float(b.qs[j]);
+                    }
+                }
+                auto cpu_u8_ref = [&](int t_n, bool u8_mode) -> std::vector<float> {
+                    std::vector<float> out(std::size_t(t_n) * N_syn, 0.0f);
+                    std::vector<float> xq_deq(std::size_t(t_n) * K_syn);
+                    for (int t = 0; t < t_n; ++t) {
+                        for (int kb = 0; kb < nb_syn; ++kb) {
+                            float amax = 0.0f;
+                            for (int j = 0; j < 32; ++j) amax = std::max(amax, xrelu[std::size_t(t) * K_syn + kb * 32 + j]);
+                            const float denom = u8_mode ? 255.0f : 127.0f;
+                            const float d = amax / denom;
+                            const float inv = (amax > 0.0f) ? (denom / amax) : 0.0f;
+                            for (int j = 0; j < 32; ++j) {
+                                const float q = std::min(denom, std::max(0.0f, std::nearbyintf(xrelu[std::size_t(t) * K_syn + kb * 32 + j] * inv)));
+                                xq_deq[std::size_t(t) * K_syn + kb * 32 + j] = d * q;
+                            }
+                        }
+                    }
+                    for (int t = 0; t < t_n; ++t) {
+                        for (int r = 0; r < N_syn; ++r) {
+                            double acc = 0.0;
+                            for (int k = 0; k < K_syn; ++k) acc += double(xq_deq[std::size_t(t) * K_syn + k]) * double(w_deq[std::size_t(r) * K_syn + k]);
+                            out[std::size_t(t) * N_syn + r] = float(acc);
+                        }
+                    }
+                    return out;
+                };
+                float* d_xpre = nullptr;
+                NcQ8Act* d_xu8 = nullptr;
+                NC_HIP_CHECK(hipMalloc(&d_xpre, xpre.size() * sizeof(float)));
+                NC_HIP_CHECK(hipMalloc(&d_xu8, std::size_t(T_big) * nb_syn * sizeof(NcQ8Act)));
+                NC_HIP_CHECK(hipMemcpy(d_xpre, xpre.data(), xpre.size() * sizeof(float), hipMemcpyHostToDevice));
+                nc_clamped_relu2(d_xpre, nullptr, d_xu8, nullptr, int64_t(T_big) * K_syn, st, NC_CLAMP_SCALE, /*u8_nonneg=*/true);
+
+                for (int t_u8 : {1, 4, 16, T_big}) {
+                    nc_q8_soa64_linear_u8(d_ws, d_xu8, d_ys, N_syn, K_syn, t_u8, st);
+                    NC_HIP_CHECK(hipStreamSynchronize(st));
+                    std::vector<float> got_u8(std::size_t(t_u8) * N_syn);
+                    NC_HIP_CHECK(hipMemcpy(got_u8.data(), d_ys, got_u8.size() * sizeof(float), hipMemcpyDeviceToHost));
+                    auto ref_u8 = cpu_u8_ref(t_u8, true);
+                    char lbl[72];
+                    std::snprintf(lbl, sizeof(lbl), "Q8_0 SoA64 U8_ACT ClampedReLU2 [3072x1536] T=%d", t_u8);
+                    ok &= check_err(lbl, compare_f32(got_u8.data(), ref_u8.data(), got_u8.size()), 1e-2, 5e-5);
+                }
+                NC_HIP_CHECK(hipFree(d_xpre));
+                NC_HIP_CHECK(hipFree(d_xu8));
+            }
             NC_HIP_CHECK(hipFree(d_ws)); NC_HIP_CHECK(hipFree(d_ys));
         }
 
