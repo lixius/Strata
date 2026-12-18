@@ -10,7 +10,7 @@
 #    built-in 1-layer depth=3 MTP (mtp_layers.0).
 #
 #  Usage:
-#    ./strata-nemochonk.sh --preset prod -d        # Production 0.0.0.0:8082 (1M streaming KV, 64K resident, --spec 3, conf=0.25, 32G/64-slot RAM + 150G SSD, Plan A pack)
+#    ./strata-nemochonk.sh --preset prod -d        # Production 0.0.0.0:8082 (1M streaming KV, 64K resident, --spec 3, conf=0.25, mlock experts, 32G/64-slot RAM + 150G SSD, Plan A pack)
 #    ./strata-nemochonk.sh --preset mtp -d         # 64K all-VRAM FP16 KV + --spec 3 MTP
 #    ./strata-nemochonk.sh --preset solo -d        # 64K all-VRAM FP16 KV, pure T=1 (--spec 0)
 #    ./strata-nemochonk.sh --preset 256k -d        # 256K streaming FP16 KV (64K resident) + --spec 3
@@ -33,7 +33,7 @@
 #    --vram-experts-gib <F>            Override VRAM expert cache GiB (VRAM_EXPERTS_GIB, 0=auto)
 #    --vram-reserve-mib <N>            Free HBM2 reserve MiB (VRAM_RESERVE_MIB, default 1024)
 #    --pool-workers <N>                Xeon AVX2 CPU expert worker threads (POOL_WORKERS, default 18)
-#    --mlock-experts <0|1>             mlock2(MLOCK_ONFAULT) for 44.6 GiB host expert pool (MLOCK_EXPERTS, default 0)
+#    --mlock-experts <0|1>             mlock2(MLOCK_ONFAULT) for 44.6 GiB host expert pool (MLOCK_EXPERTS, prod default 1, others 0)
 #    --expert-profile <path>           Hot expert frequency profile file (EXPERT_PROFILE)
 #    --pack-dir, --pack <dir>          Pack directory inside container (PACK_DIR)
 #    --nr-hugepages <auto|keep|N>      2 MiB static hugepages adjustment (NR_HUGEPAGES, default auto)
@@ -79,6 +79,7 @@ CONV_SPILL_MIB_SET=0; [[ -n "${CONV_SPILL_MIB:-}" ]] && CONV_SPILL_MIB_SET=1
 CONV_SPILL_PERSIST_SET=0; [[ -n "${CONV_SPILL_PERSIST:-}" ]] && CONV_SPILL_PERSIST_SET=1
 CONV_SPILL_DIR_SET=0; [[ -n "${CONV_SPILL_DIR:-}" ]] && CONV_SPILL_DIR_SET=1
 CONV_CACHE_MIN_TOKENS_SET=0; [[ -n "${CONV_CACHE_MIN_TOKENS:-}" ]] && CONV_CACHE_MIN_TOKENS_SET=1
+MLOCK_EXPERTS_SET=0; [[ -n "${MLOCK_EXPERTS:-}" ]] && MLOCK_EXPERTS_SET=1
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -117,8 +118,8 @@ while [[ $# -gt 0 ]]; do
     --vram-reserve-mib=*) VRAM_RESERVE_MIB="${1#*=}"; shift ;;
     --pool-workers) POOL_WORKERS="$2"; shift 2 ;;
     --pool-workers=*) POOL_WORKERS="${1#*=}"; shift ;;
-    --mlock-experts) MLOCK_EXPERTS="$2"; shift 2 ;;
-    --mlock-experts=*) MLOCK_EXPERTS="${1#*=}"; shift ;;
+    --mlock-experts) MLOCK_EXPERTS="$2"; MLOCK_EXPERTS_SET=1; shift 2 ;;
+    --mlock-experts=*) MLOCK_EXPERTS="${1#*=}"; MLOCK_EXPERTS_SET=1; shift ;;
     --expert-profile) EXPERT_PROFILE="$2"; shift 2 ;;
     --expert-profile=*) EXPERT_PROFILE="${1#*=}"; shift ;;
     --pack-dir|--pack) PACK_DIR="$2"; PACK_DIR_SET=1; shift 2 ;;
@@ -167,6 +168,7 @@ case "$PRESET" in
     [[ "$CONV_SPILL_MIB_SET" == "0" ]] && CONV_SPILL_MIB=153600
     [[ "$CONV_SPILL_PERSIST_SET" == "0" ]] && CONV_SPILL_PERSIST=1
     [[ "$CONV_CACHE_MIN_TOKENS_SET" == "0" ]] && CONV_CACHE_MIN_TOKENS=512
+    [[ "$MLOCK_EXPERTS_SET" == "0" ]] && MLOCK_EXPERTS=1
     if [[ "$PACK_DIR_SET" == "0" ]] && docker exec "$CTR_NAME" test -r "/work/Strata-data/packs/nemochonk-nano-95b-plana/trunk.bin" 2>/dev/null; then
       PACK_DIR="/work/Strata-data/packs/nemochonk-nano-95b-plana"
     fi
