@@ -553,6 +553,31 @@ bool test_q8_bf16_linear(const std::string& oracle_dir, hipStream_t st) {
             ok &= check_err(lbl, compare_f32(got.data(), ref_ybf, got.size()), 1e-4);
         }
 
+        // Dedicated 0-LDS BF16 LM Head kernel parity (T=1, 2, 3, 4, 8)
+        for (int t_test : {1, 2, 3, 4}) {
+            nc_lm_head_bf16(d_wbf, d_xbf, d_ybf, t_test, N_bf, K_q8, st);
+            NC_HIP_CHECK(hipStreamSynchronize(st));
+            std::vector<float> got(std::size_t(t_test) * N_bf);
+            NC_HIP_CHECK(hipMemcpy(got.data(), d_ybf, got.size() * sizeof(float), hipMemcpyDeviceToHost));
+            char lbl[64];
+            std::snprintf(lbl, sizeof(lbl), "BF16 LM Head W64 NW=1 [768x3072] T=%d", t_test);
+            ok &= check_err(lbl, compare_f32(got.data(), ref_ybf, got.size()), 1e-4);
+        }
+        {
+            // Also test T=8 (RPB=2 path) vs tiled BF16 GEMM (T=16) reference
+            NC_HIP_CHECK(hipMemcpy(d_xbf, h_xf, 8u * K_q8 * sizeof(float), hipMemcpyHostToDevice));
+            nc_bf16_linear(d_wbf, d_xbf, d_ybf, N_bf, K_q8, 8, st);
+            NC_HIP_CHECK(hipStreamSynchronize(st));
+            std::vector<float> ref8(8u * N_bf);
+            NC_HIP_CHECK(hipMemcpy(ref8.data(), d_ybf, ref8.size() * sizeof(float), hipMemcpyDeviceToHost));
+            nc_lm_head_bf16(d_wbf, d_xbf, d_ybf, 8, N_bf, K_q8, st);
+            NC_HIP_CHECK(hipStreamSynchronize(st));
+            std::vector<float> got8(8u * N_bf);
+            NC_HIP_CHECK(hipMemcpy(got8.data(), d_ybf, got8.size() * sizeof(float), hipMemcpyDeviceToHost));
+            ok &= check_err("BF16 LM Head W64 NW=1 [768x3072] T=8", compare_f32(got8.data(), ref8.data(), got8.size()), 1e-4);
+            NC_HIP_CHECK(hipMemcpy(d_xbf, h_xbf16, 4u * K_q8 * sizeof(float), hipMemcpyHostToDevice));
+        }
+
         // Test BF16 Pair Fused (e.g. w_decay[24] + w_beta[72] -> 96 rows)
         nc_bf16_linear_pair(d_wbf, d_ybf, 24, d_wbf + 24u * K_q8, d_ybf + 4u * 24, 72, d_xbf, K_q8, 4, st);
         NC_HIP_CHECK(hipStreamSynchronize(st));
@@ -1004,6 +1029,23 @@ void run_microbenchmarks(hipStream_t st) {
             const double gb1 = double(w_bytes) / (us1 * 1e3);
             const double gb4 = double(w_bytes) / (us4 * 1e3);
             std::printf("  %-24s : T=1 %6.1f us (%5.1f GB/s) | T=4 %6.1f us (%5.1f GB/s)\n", s.name, us1, gb1, us4, gb4);
+            NC_HIP_CHECK(hipFree(d_w)); NC_HIP_CHECK(hipFree(d_x)); NC_HIP_CHECK(hipFree(d_y));
+        }
+        // Dedicated BF16 LM Head [262144x3072] benchmark (T=1 & T=4)
+        {
+            uint16_t* d_w = nullptr; float *d_x = nullptr, *d_y = nullptr;
+            const std::size_t w_bytes = std::size_t(NC_VOCAB_SIZE) * NC_DIM * 2u;
+            NC_HIP_CHECK(hipMalloc(&d_w, w_bytes));
+            NC_HIP_CHECK(hipMalloc(&d_x, 4u * NC_DIM * sizeof(float)));
+            NC_HIP_CHECK(hipMalloc(&d_y, 4u * NC_VOCAB_SIZE * sizeof(float)));
+            NC_HIP_CHECK(hipMemset(d_w, 0, w_bytes));
+            NC_HIP_CHECK(hipMemset(d_x, 0, 4u * NC_DIM * sizeof(float)));
+            const double us1 = bench_us([&]() { nc_lm_head_bf16(d_w, d_x, d_y, 1, NC_VOCAB_SIZE, NC_DIM, st); }, st, 3, 15);
+            const double us4 = bench_us([&]() { nc_lm_head_bf16(d_w, d_x, d_y, 4, NC_VOCAB_SIZE, NC_DIM, st); }, st, 3, 15);
+            const double gb1 = double(w_bytes) / (us1 * 1e3);
+            const double gb4 = double(w_bytes) / (us4 * 1e3);
+            std::printf("  %-24s : T=1 %6.1f us (%5.1f GB/s, %.1f%% HBM2) | T=4 %6.1f us (%5.1f GB/s, %.1f%% HBM2)\n",
+                        "lm_head BF16 [262Kx3072]", us1, gb1, 100.0 * gb1 / 876.7, us4, gb4, 100.0 * gb4 / 876.7);
             NC_HIP_CHECK(hipFree(d_w)); NC_HIP_CHECK(hipFree(d_x)); NC_HIP_CHECK(hipFree(d_y));
         }
     }

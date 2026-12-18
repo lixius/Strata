@@ -257,7 +257,8 @@ struct NcBlockWeights {
     const void*     dsa_wo = nullptr;            // Q8_0 SoA64 [3072, 4096]
     const float*    dsa_idx_q_norm_w = nullptr;  // F32  [3072]
     const float*    dsa_idx_q_norm_b = nullptr;  // F32  [3072]
-    const void*     dsa_idx_wq_b = nullptr;      // Q8_0 SoA64 [512, 3072]
+    const void*     dsa_idx_wq_b = nullptr;      // Q8_0 SoA64 OR BF16 [512, 3072]
+    bool            dsa_idx_wq_b_is_bf16 = false;
     const uint16_t* dsa_idx_wk = nullptr;        // BF16 [128, 3072]
     const uint16_t* dsa_idx_wproj = nullptr;     // BF16 [4, 3072]
     const float*    dsa_idx_k_norm_w = nullptr;  // F32  [128]
@@ -295,7 +296,8 @@ struct NcMtpWeights {
     const void*     dsa_wo = nullptr;           // Q8_0 SoA64 [3072, 4096]
     const float*    dsa_idx_q_norm_w = nullptr; // F32  [3072]
     const float*    dsa_idx_q_norm_b = nullptr; // F32  [3072]
-    const void*     dsa_idx_wq_b = nullptr;     // Q8_0 SoA64 [512, 3072]
+    const void*     dsa_idx_wq_b = nullptr;     // Q8_0 SoA64 OR BF16 [512, 3072]
+    bool            dsa_idx_wq_b_is_bf16 = false;
     const uint16_t* dsa_idx_wk = nullptr;       // BF16 [128, 3072]
     const uint16_t* dsa_idx_wproj = nullptr;    // BF16 [4, 3072]
     const float*    dsa_idx_k_norm_w = nullptr; // F32  [128]
@@ -340,7 +342,8 @@ struct NcRunner::Impl {
     // Resolved global & per-block pointers
     const float* w_readout_logit = nullptr;
     const float* w_final_norm = nullptr;
-    const void*  w_lm_head = nullptr; // Q8_0 SoA64 [262144, 3072]
+    const void*  w_lm_head = nullptr; // Q8_0 SoA64 OR BF16 [262144, 3072]
+    bool         w_lm_head_is_bf16 = false;
     NcBlockWeights blocks[NC_NUM_BLOCKS]{};
     NcMtpWeights   mtp{};
 
@@ -622,6 +625,8 @@ struct NcRunner::Impl {
         w_final_norm    = static_cast<const float*>(gptr("norm.weight"));
         w_lm_head       = gptr("output.weight");
         if (!w_readout_logit || !w_final_norm || !w_lm_head) return false;
+        w_lm_head_is_bf16 = (trunk_idx.find("output.weight")->dtype == NC_DTYPE_BF16);
+        int trunk_idx_wqb_bf16 = 0;
 
         for (int b = 0; b < NC_NUM_BLOCKS; ++b) {
             char pfx[16];
@@ -653,6 +658,10 @@ struct NcRunner::Impl {
                 bw.dsa_idx_q_norm_w = static_cast<const float*>(gptr(p + "dsa.idx.q_input_norm.w"));
                 bw.dsa_idx_q_norm_b = static_cast<const float*>(gptr(p + "dsa.idx.q_input_norm.b"));
                 bw.dsa_idx_wq_b     = gptr(p + "dsa.idx.wq_b");
+                if (bw.dsa_idx_wq_b) {
+                    bw.dsa_idx_wq_b_is_bf16 = (trunk_idx.find(p + "dsa.idx.wq_b")->dtype == NC_DTYPE_BF16);
+                    if (bw.dsa_idx_wq_b_is_bf16) ++trunk_idx_wqb_bf16;
+                }
                 bw.dsa_idx_wk       = static_cast<const uint16_t*>(gptr(p + "dsa.idx.wk"));
                 bw.dsa_idx_wproj    = static_cast<const uint16_t*>(gptr(p + "dsa.idx.weights_proj"));
                 bw.dsa_idx_k_norm_w = static_cast<const float*>(gptr(p + "dsa.idx.k_norm.w"));
@@ -719,6 +728,9 @@ struct NcRunner::Impl {
             mtp.dsa_idx_q_norm_w  = static_cast<const float*>(mptr("mtp.l0.dsa.idx.q_input_norm.w"));
             mtp.dsa_idx_q_norm_b  = static_cast<const float*>(mptr("mtp.l0.dsa.idx.q_input_norm.b"));
             mtp.dsa_idx_wq_b      = mptr("mtp.l0.dsa.idx.wq_b");
+            if (mtp.dsa_idx_wq_b) {
+                mtp.dsa_idx_wq_b_is_bf16 = (mtp_idx.find("mtp.l0.dsa.idx.wq_b")->dtype == NC_DTYPE_BF16);
+            }
             mtp.dsa_idx_wk        = static_cast<const uint16_t*>(mptr("mtp.l0.dsa.idx.wk"));
             mtp.dsa_idx_wproj     = static_cast<const uint16_t*>(mptr("mtp.l0.dsa.idx.weights_proj"));
             mtp.dsa_idx_k_norm_w  = static_cast<const float*>(mptr("mtp.l0.dsa.idx.k_norm.w"));
@@ -748,6 +760,13 @@ struct NcRunner::Impl {
             std::fprintf(stderr, "[load] mtp.bin GPU %.1f MiB uploaded (%d Q8_0 SoA64) + 512 MXFP4 experts attached\n",
                          mtp_gpu_bytes / (1024.0 * 1024.0), repacked_mtp);
         }
+        std::fprintf(stderr, "[load] precision: lm_head=%s idx_wq_b=%s(%d/8+mtp:%d) kv=%s moe_act=%s ffn_act=%s\n",
+                     w_lm_head_is_bf16 ? "BF16" : "Q8_0",
+                     trunk_idx_wqb_bf16 == NC_NUM_DSA_LAYERS ? "BF16" : (trunk_idx_wqb_bf16 > 0 ? "MIXED" : "Q8_0"),
+                     trunk_idx_wqb_bf16, mtp.dsa_idx_wq_b_is_bf16 ? 1 : 0,
+                     nc_dsa::dsa_kv_bf16_on() ? "BF16" : "FP16(clamped)",
+                     nc_moe::moe_u8_act_on() ? "U8+F32d" : "I7+F16d",
+                     nc_ffn_u8_act_on() ? "U8+F32d" : "I7+F16d");
 
         // Compute pack identity fingerprint for conversation cache safety
         {
@@ -1003,7 +1022,7 @@ struct NcRunner::Impl {
     void run_dsa_mixer(const void* w_qkv,
                        const void* w_wo,
                        const float* idx_q_norm_w, const float* idx_q_norm_b,
-                       const void* idx_wq_b,
+                       const void* idx_wq_b, bool idx_wq_b_is_bf16,
                        const uint16_t* idx_wk, const uint16_t* idx_wproj,
                        const float* idx_k_norm_w, const float* idx_k_norm_b,
                        nc_dsa::NcDsaLayerCache& cache,
@@ -1012,7 +1031,7 @@ struct NcRunner::Impl {
         const bool do_p = (prof != nullptr);
         double ts = do_p ? (NC_HIP_CHECK(hipStreamSynchronize(st)), now_us()) : 0.0;
 
-        // 1. QKV projection (Q8_0 SoA64 [4608, 3072]) + FP16 KV cache write
+        // 1. QKV projection (Q8_0 SoA64 [4608, 3072]) + KV cache write (BF16 or clamped FP16)
         nc_q8_soa64_linear(w_qkv, d_x_q8, d_dsa_qkv, 4608, NC_DIM, T, st);
         nc_dsa::launch_kv_write(d_dsa_qkv + NC_DSA_Q_DIM,
                                 d_dsa_qkv + NC_DSA_Q_DIM + NC_DSA_KV_DIM,
@@ -1022,8 +1041,12 @@ struct NcRunner::Impl {
         // 2. Lightning Indexer: q_input_norm -> wq_b [512,3072], wk [128,3072] + weights_proj [4,3072] -> Top-2048
         nc_dsa::launch_layernorm_3072_q8(d_x_f32, idx_q_norm_w, idx_q_norm_b,
                                          d_idx_ln_f32, nullptr, T, st, info.cfg.dsa_idx_norm_eps);
-        nc_quantize_f32_to_q8(d_idx_ln_f32, d_idx_ln_q8, nullptr, int64_t(T) * NC_DIM, st);
-        nc_q8_soa64_linear(idx_wq_b, d_idx_ln_q8, d_idx_q_raw, 512, NC_DIM, T, st);
+        if (idx_wq_b_is_bf16) {
+            nc_bf16_linear(static_cast<const uint16_t*>(idx_wq_b), d_idx_ln_f32, d_idx_q_raw, 512, NC_DIM, T, st);
+        } else {
+            nc_quantize_f32_to_q8(d_idx_ln_f32, d_idx_ln_q8, nullptr, int64_t(T) * NC_DIM, st);
+            nc_q8_soa64_linear(idx_wq_b, d_idx_ln_q8, d_idx_q_raw, 512, NC_DIM, T, st);
+        }
         nc_bf16_linear_pair(idx_wk, d_idx_k_raw, 128,
                             idx_wproj, d_idx_w_raw, 4,
                             d_x_f32, NC_DIM, T, st);
@@ -1115,12 +1138,12 @@ struct NcRunner::Impl {
                     rd2_ptr        = &rd2;
                 }
             } else {
-                // Fuse block 39 final write with wide_residual_readout + final RMSNorm + Q8Act!
+                // Fuse block 39 final write with wide_residual_readout + final RMSNorm (+ Q8Act if Q8 lm_head)
                 rd1.read_logit = w_readout_logit;
                 rd1.norm_w     = w_final_norm;
                 rd1.eps        = info.cfg.norm_eps;
                 rd1.out_f32    = d_h_final;
-                rd1.out_q8act  = d_h_final_q8;
+                rd1.out_q8act  = w_lm_head_is_bf16 ? nullptr : d_h_final_q8;
             }
         };
 
@@ -1193,7 +1216,8 @@ struct NcRunner::Impl {
             } else {
                 const int di = sp.dsa_idx;
                 run_dsa_mixer(bw.dsa_qkv, bw.dsa_wo,
-                              bw.dsa_idx_q_norm_w, bw.dsa_idx_q_norm_b, bw.dsa_idx_wq_b,
+                              bw.dsa_idx_q_norm_w, bw.dsa_idx_q_norm_b,
+                              bw.dsa_idx_wq_b, bw.dsa_idx_wq_b_is_bf16,
                               bw.dsa_idx_wk, bw.dsa_idx_wproj,
                               bw.dsa_idx_k_norm_w, bw.dsa_idx_k_norm_b,
                               dsa_caches[di], pos0, T, prof);
@@ -1352,14 +1376,24 @@ struct NcRunner::Impl {
             }
         }
 
-        // 4. LM Head logits (output.weight Q8_0 SoA64 [262144, 3072] -> FP32)
+        // 4. LM Head logits (output.weight BF16 OR Q8_0 SoA64 [262144, 3072] -> FP32)
         if (compute_all_logits || compute_last_logits) {
             if (do_p) { NC_HIP_CHECK(hipStreamSynchronize(st)); ts = now_us(); }
-            if (compute_all_logits) {
-                nc_lm_head_q8_soa64(w_lm_head, d_h_final_q8, d_logits, T, NC_VOCAB_SIZE, NC_DIM, st);
+            if (w_lm_head_is_bf16) {
+                const auto* w_bf16 = static_cast<const uint16_t*>(w_lm_head);
+                if (compute_all_logits) {
+                    nc_lm_head_bf16(w_bf16, d_h_final, d_logits, T, NC_VOCAB_SIZE, NC_DIM, st);
+                } else {
+                    const float* last_f32 = d_h_final + size_t(T - 1) * NC_DIM;
+                    nc_lm_head_bf16(w_bf16, last_f32, d_logits, 1, NC_VOCAB_SIZE, NC_DIM, st);
+                }
             } else {
-                const NcQ8Act* last_q8 = d_h_final_q8 + size_t(T - 1) * (NC_DIM / 32);
-                nc_lm_head_q8_soa64(w_lm_head, last_q8, d_logits, 1, NC_VOCAB_SIZE, NC_DIM, st);
+                if (compute_all_logits) {
+                    nc_lm_head_q8_soa64(w_lm_head, d_h_final_q8, d_logits, T, NC_VOCAB_SIZE, NC_DIM, st);
+                } else {
+                    const NcQ8Act* last_q8 = d_h_final_q8 + size_t(T - 1) * (NC_DIM / 32);
+                    nc_lm_head_q8_soa64(w_lm_head, last_q8, d_logits, 1, NC_VOCAB_SIZE, NC_DIM, st);
+                }
             }
             if (do_p) { NC_HIP_CHECK(hipStreamSynchronize(st)); prof->lm_head_us += (now_us() - ts); }
         }
@@ -1442,7 +1476,8 @@ struct NcRunner::Impl {
 
         // 5. MTP DSA Sparse MQA (9th cache: dsa_caches[NC_NUM_DSA_LAYERS])
         run_dsa_mixer(mtp.dsa_qkv, mtp.dsa_wo,
-                      mtp.dsa_idx_q_norm_w, mtp.dsa_idx_q_norm_b, mtp.dsa_idx_wq_b,
+                      mtp.dsa_idx_q_norm_w, mtp.dsa_idx_q_norm_b,
+                      mtp.dsa_idx_wq_b, mtp.dsa_idx_wq_b_is_bf16,
                       mtp.dsa_idx_wk, mtp.dsa_idx_wproj,
                       mtp.dsa_idx_k_norm_w, mtp.dsa_idx_k_norm_b,
                       dsa_caches[NC_NUM_DSA_LAYERS], pos0, count, nullptr);
@@ -1488,8 +1523,13 @@ struct NcRunner::Impl {
 
         // 9. Shared output.weight lm_head on LAST row only (skipped during prompt prefill!)
         if (compute_last_logits) {
-            nc_quantize_f32_to_q8(d_h_mtp_cur, d_mtp_h_last_q8, nullptr, NC_DIM, st);
-            nc_lm_head_q8_soa64(w_lm_head, d_mtp_h_last_q8, d_mtp_logits, 1, NC_VOCAB_SIZE, NC_DIM, st);
+            if (w_lm_head_is_bf16) {
+                nc_lm_head_bf16(static_cast<const uint16_t*>(w_lm_head), d_h_mtp_cur, d_mtp_logits,
+                                1, NC_VOCAB_SIZE, NC_DIM, st);
+            } else {
+                nc_quantize_f32_to_q8(d_h_mtp_cur, d_mtp_h_last_q8, nullptr, NC_DIM, st);
+                nc_lm_head_q8_soa64(w_lm_head, d_mtp_h_last_q8, d_mtp_logits, 1, NC_VOCAB_SIZE, NC_DIM, st);
+            }
         }
 
         if (do_p) {

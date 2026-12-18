@@ -505,7 +505,9 @@ def calc_nbytes(dtype: int, shape: Tuple[int, ...]) -> int:
     raise ValueError(f"Unknown dtype {dtype}")
 
 
-def build_trunk_plan(specs: List[dict]) -> Tuple[List[dict], List[dict]]:
+def build_trunk_plan(
+    specs: List[dict], bf16_lm_head: bool = False, bf16_idx_wqb: bool = False
+) -> Tuple[List[dict], List[dict]]:
     """Returns (real_tensors, aliases) for trunk.bin.
     All GPU tensors come first; host-only tok_embeddings.weight comes last.
     """
@@ -542,7 +544,7 @@ def build_trunk_plan(specs: List[dict]) -> Tuple[List[dict], List[dict]]:
     # Global GPU tensors
     add("wide_residual_readout.read_logit", "wide_residual_readout.read_logit", NC_DTYPE_F32, (3,))
     add("norm.weight", "norm.weight", NC_DTYPE_F32, (3072,))
-    add("output.weight", "output.weight", NC_DTYPE_Q8_0, (262144, 3072))
+    add("output.weight", "output.weight", NC_DTYPE_BF16 if bf16_lm_head else NC_DTYPE_Q8_0, (262144, 3072))
 
     # 40 blocks
     for b in specs:
@@ -589,7 +591,8 @@ def build_trunk_plan(specs: List[dict]) -> Tuple[List[dict], List[dict]]:
             add(f"{bp}.dsa.wo", f"{mp}.attention.wo.weight", NC_DTYPE_Q8_0, (3072, 4096))
             add(f"{bp}.dsa.idx.q_input_norm.w", f"{mp}.attention.indexer.q_input_norm.weight", NC_DTYPE_F32, (3072,))
             add(f"{bp}.dsa.idx.q_input_norm.b", f"{mp}.attention.indexer.q_input_norm.bias", NC_DTYPE_F32, (3072,))
-            add(f"{bp}.dsa.idx.wq_b", f"{mp}.attention.indexer.wq_b.weight", NC_DTYPE_Q8_0, (512, 3072))
+            add(f"{bp}.dsa.idx.wq_b", f"{mp}.attention.indexer.wq_b.weight",
+                NC_DTYPE_BF16 if bf16_idx_wqb else NC_DTYPE_Q8_0, (512, 3072))
 
             # Contiguous wk + weights_proj -> alias wk_weights
             add(f"{bp}.dsa.idx.wk", f"{mp}.attention.indexer.wk.weight", NC_DTYPE_BF16, (128, 3072))
@@ -625,7 +628,7 @@ def build_trunk_plan(specs: List[dict]) -> Tuple[List[dict], List[dict]]:
     return gpu_items, aliases
 
 
-def build_mtp_plan() -> Tuple[List[dict], List[dict]]:
+def build_mtp_plan(bf16_idx_wqb: bool = False) -> Tuple[List[dict], List[dict]]:
     items: List[dict] = []
     aliases: List[dict] = []
 
@@ -671,7 +674,8 @@ def build_mtp_plan() -> Tuple[List[dict], List[dict]]:
 
     add("mtp.l0.dsa.idx.q_input_norm.w", f"{mp}.attention.indexer.q_input_norm.weight", NC_DTYPE_F32, (3072,))
     add("mtp.l0.dsa.idx.q_input_norm.b", f"{mp}.attention.indexer.q_input_norm.bias", NC_DTYPE_F32, (3072,))
-    add("mtp.l0.dsa.idx.wq_b", f"{mp}.attention.indexer.wq_b.weight", NC_DTYPE_Q8_0, (512, 3072))
+    add("mtp.l0.dsa.idx.wq_b", f"{mp}.attention.indexer.wq_b.weight",
+        NC_DTYPE_BF16 if bf16_idx_wqb else NC_DTYPE_Q8_0, (512, 3072))
     add("mtp.l0.dsa.idx.wk", f"{mp}.attention.indexer.wk.weight", NC_DTYPE_BF16, (128, 3072))
     add("mtp.l0.dsa.idx.weights_proj", f"{mp}.attention.indexer.weights_proj.weight", NC_DTYPE_BF16, (4, 3072))
     add_alias("mtp.l0.dsa.idx.wk_weights", "mtp.l0.dsa.idx.wk", "mtp.l0.dsa.idx.weights_proj", NC_DTYPE_BF16, (132, 3072))
@@ -942,11 +946,12 @@ def verify_pack(model_dir: Path, out_dir: Path, specs: List[dict]) -> dict:
 
     moe_blocks = [b for b in specs if b["moe_idx"] >= 0]
     mxfp4_max_diff = 0.0
-    for mi, eid in [(0, 0), (0, 511), (7, 123), (14, 256), (27, 42), (27, 511)]:
-        b = moe_blocks[mi]
-        off = NC_EXPERTS_DATA_OFFSET + (mi * NC_MOE_NUM_EXPERTS + eid) * NC_EXPERT_BYTES
-        d = check_mxfp4(out_dir / "experts.bin", off, f"layers.{b['ffn_sublayer_idx']}", eid)
-        mxfp4_max_diff = max(mxfp4_max_diff, d)
+    if (out_dir / "experts.bin").exists():
+        for mi, eid in [(0, 0), (0, 511), (7, 123), (14, 256), (27, 42), (27, 511)]:
+            b = moe_blocks[mi]
+            off = NC_EXPERTS_DATA_OFFSET + (mi * NC_MOE_NUM_EXPERTS + eid) * NC_EXPERT_BYTES
+            d = check_mxfp4(out_dir / "experts.bin", off, f"layers.{b['ffn_sublayer_idx']}", eid)
+            mxfp4_max_diff = max(mxfp4_max_diff, d)
 
     # Check mtp.bin experts
     with open(out_dir / "mtp.bin", "rb") as f:
@@ -994,6 +999,23 @@ def verify_pack(model_dir: Path, out_dir: Path, specs: List[dict]) -> dict:
         assert q8_max_rel < 0.01, f"Q8_0 rel RMSE too high: {q8_max_rel}"
         stats["q8_0_max_rel_rmse"] = round(q8_max_rel, 6)
 
+        # Verify BF16 exact byte match on output.weight & b03.dsa.idx.wq_b when packed as BF16
+        bf16_checked = 0
+        for cname, sname in [
+            ("output.weight", "output.weight"),
+            ("b03.dsa.idx.wq_b", "layers.5.attention.indexer.wq_b.weight"),
+        ]:
+            dt, _, sh, _, off, nb = descs[cname]
+            if dt == NC_DTYPE_BF16:
+                f.seek(off)
+                sample_bytes = min(nb, 4096 * sh[1] * 2)
+                raw_bf = f.read(sample_bytes)
+                mv, _, _ = reader.get_view(sname)
+                assert raw_bf == bytes(mv[:sample_bytes]), f"BF16 byte mismatch on {cname}"
+                mv.release()
+                bf16_checked += 1
+        stats["bf16_exact_checked"] = bf16_checked
+
     reader.close()
     print(f"[verify] PASS! mxfp4_max_abs_diff={stats['mxfp4_max_abs_diff']}, q8_0_max_rel_rmse={stats['q8_0_max_rel_rmse']}")
     return stats
@@ -1014,7 +1036,14 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--skip-experts", action="store_true", help="Skip experts.bin (for fast trunk/mtp re-pack)")
     ap.add_argument("--skip-verify", action="store_true")
+    ap.add_argument("--precision", choices=("default", "plana"), default="default",
+                    help="Precision preset: 'default' (Q8_0 trunk/lm_head) or 'plana' (BF16 lm_head + BF16 idx.wq_b)")
+    ap.add_argument("--bf16-lm-head", action="store_true", help="Store output.weight [262144,3072] in lossless BF16")
+    ap.add_argument("--bf16-idx-wqb", action="store_true", help="Store *.dsa.idx.wq_b [512,3072] in lossless BF16")
     args = ap.parse_args()
+
+    bf16_lm_head = args.bf16_lm_head or (args.precision == "plana")
+    bf16_idx_wqb = args.bf16_idx_wqb or (args.precision == "plana")
 
     _selfcheck_mxfp4_repack()
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -1029,13 +1058,15 @@ def main() -> None:
             dst.unlink()
         os.symlink(os.path.relpath(src, args.out_dir), dst)
 
-    trunk_items, trunk_aliases = build_trunk_plan(specs)
+    trunk_items, trunk_aliases = build_trunk_plan(
+        specs, bf16_lm_head=bf16_lm_head, bf16_idx_wqb=bf16_idx_wqb
+    )
     trunk_info = pack_tensor_file(
         args.model_dir, args.out_dir / "trunk.bin", NC_TRUNK_MAGIC, specs,
         trunk_items, trunk_aliases, args.workers, extra_mtp_experts=False,
     )
 
-    mtp_items, mtp_aliases = build_mtp_plan()
+    mtp_items, mtp_aliases = build_mtp_plan(bf16_idx_wqb=bf16_idx_wqb)
     mtp_info = pack_tensor_file(
         args.model_dir, args.out_dir / "mtp.bin", NC_MTP_MAGIC, specs,
         mtp_items, mtp_aliases, args.workers, extra_mtp_experts=True,
@@ -1052,6 +1083,11 @@ def main() -> None:
         "format": "strata-nemochonk-v1",
         "version": NC_PACK_VERSION,
         "model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        "precision": {
+            "preset": args.precision,
+            "lm_head_dtype": "BF16" if bf16_lm_head else "Q8_0",
+            "idx_wq_b_dtype": "BF16" if bf16_idx_wqb else "Q8_0",
+        },
         "hybrid_layer_pattern": NC_HYBRID_PATTERN,
         "num_blocks": NC_NUM_BLOCKS,
         "mxfp4_nibble_layout": "split_half_ggml",

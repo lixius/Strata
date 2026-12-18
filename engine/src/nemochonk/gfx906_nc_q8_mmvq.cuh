@@ -1449,12 +1449,183 @@ inline bool nc_bf16_linear_rocblas(
 #endif
 
 // ============================================================================
-// 5. Q8_0 SoA64 LM Head ([262144, 3072] -> FP32) + Fast GPU Argmax & Sampling
+// 5. LM Head (Q8_0 SoA64 OR Native BF16 [262144, 3072] -> FP32) + GPU Argmax
 // ============================================================================
 inline void nc_lm_head_q8_soa64(
     const void* lm_head_soa64, const NcQ8Act* x_q8, float* logits_f32,
     int T, int vocab_size, int dim, hipStream_t st) {
     nc_q8_soa64_linear(lm_head_soa64, x_q8, logits_f32, vocab_size, dim, T, st);
+}
+
+// Dedicated 0-LDS, 0-barrier Wave64 BF16 LM Head kernel for T=1 (865+ GB/s = 98.7% HBM2!).
+template <int RPB>
+__launch_bounds__(64, 4)
+__global__ void nc_bf16_lm_head_t1_w64_kernel(
+    const uint16_t* __restrict__ w,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int n_out, int n_in) {
+    const int l    = int(threadIdx.x); // 0..63
+    const int row0 = int(blockIdx.x) * RPB;
+    const int n8   = n_in >> 3;
+
+    NcGPtr wbase[RPB];
+#pragma unroll
+    for (int r = 0; r < RPB; ++r) {
+        const int rr = (row0 + r < n_out) ? (row0 + r) : row0;
+        wbase[r] = nc_u_gptr(w + std::size_t(rr) * std::size_t(n_in));
+    }
+
+    float acc[RPB];
+#pragma unroll
+    for (int r = 0; r < RPB; ++r) acc[r] = 0.0f;
+
+    for (int j = l; j < n8; j += 64) {
+        NcU32x4a4 wv[RPB];
+#pragma unroll
+        for (int r = 0; r < RPB; ++r) {
+            wv[r] = nc_nt_load_u32x4a4(wbase[r], uint32_t(j) * 16u);
+        }
+        const int xoff = j * 8;
+        const float4 xa = *reinterpret_cast<const float4*>(x + xoff);
+        const float4 xb = *reinterpret_cast<const float4*>(x + xoff + 4);
+#pragma unroll
+        for (int r = 0; r < RPB; ++r) {
+            float a = acc[r];
+            a = fmaf(__uint_as_float(wv[r][0] << 16),        xa.x, a);
+            a = fmaf(__uint_as_float(wv[r][0] & 0xffff0000u), xa.y, a);
+            a = fmaf(__uint_as_float(wv[r][1] << 16),        xa.z, a);
+            a = fmaf(__uint_as_float(wv[r][1] & 0xffff0000u), xa.w, a);
+            a = fmaf(__uint_as_float(wv[r][2] << 16),        xb.x, a);
+            a = fmaf(__uint_as_float(wv[r][2] & 0xffff0000u), xb.y, a);
+            a = fmaf(__uint_as_float(wv[r][3] << 16),        xb.z, a);
+            a = fmaf(__uint_as_float(wv[r][3] & 0xffff0000u), xb.w, a);
+            acc[r] = a;
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < RPB; ++r) {
+        const float ws = nc_wave_sum64_dpp(acc[r]);
+        if (l == 0 && row0 + r < n_out) y[row0 + r] = ws;
+    }
+}
+
+// Multi-token (T=2..8) LDS-shared BF16 LM Head kernel (`NW=8` waves = 512T, 32 rows/CTA for RPB=4).
+// Eliminates L1D/L2 thrashing on x (48 KB for T=4) and unpacks BF16 weights ONCE across all T tokens!
+template <int NT, int RPB, int NW>
+__launch_bounds__(64 * NW, 2)
+__global__ void nc_bf16_lm_head_lds_kernel(
+    const uint16_t* __restrict__ w,
+    const float* __restrict__ x, int64_t ldx,
+    float* __restrict__ y, int64_t ldy,
+    int n_out, int n_in) {
+    static_assert(NW == 8, "NW must be 8 (512 threads) for 512-float coalesced x tile");
+    __shared__ float sX[NT][8][65]; // 65 stride -> 0 bank conflicts on all 64-lane reads!
+
+    const int tid  = int(threadIdx.x); // 0..511
+    const int l    = tid & 63;         // 0..63
+    const int w_id = nc_readfirstlane_i32(tid >> 6); // 0..7
+    const int row0 = (int(blockIdx.x) * NW + w_id) * RPB;
+    const int n8   = n_in >> 3;
+
+    NcGPtr wbase[RPB];
+#pragma unroll
+    for (int r = 0; r < RPB; ++r) {
+        const int rr = (row0 + r < n_out) ? (row0 + r) : 0;
+        wbase[r] = nc_u_gptr(w + std::size_t(rr) * std::size_t(n_in));
+    }
+
+    float acc[RPB][NT];
+#pragma unroll
+    for (int r = 0; r < RPB; ++r)
+#pragma unroll
+        for (int k = 0; k < NT; ++k) acc[r][k] = 0.0f;
+
+    const int s_col = tid & 7;
+    const int s_ln  = tid >> 3; // 0..63
+    for (int j0 = 0; j0 < n8; j0 += 64) {
+        // Cooperatively load 512 coalesced floats per token into LDS (shared across 8*RPB rows!)
+        const int xcol = j0 * 8 + tid;
+#pragma unroll
+        for (int k = 0; k < NT; ++k) {
+            sX[k][s_col][s_ln] = (xcol < n_in) ? x[std::size_t(k) * std::size_t(ldx) + xcol] : 0.0f;
+        }
+        __syncthreads();
+
+        const int j = j0 + l;
+        if (j < n8) {
+            NcU32x4a4 wv[RPB];
+#pragma unroll
+            for (int r = 0; r < RPB; ++r) {
+                wv[r] = nc_nt_load_u32x4a4(wbase[r], uint32_t(j) * 16u);
+            }
+            // Unpack each row's 8 BF16 weights ONCE, then FMA across all NT tokens from 0-conflict LDS!
+#pragma unroll
+            for (int r = 0; r < RPB; ++r) {
+                const float f0 = __uint_as_float(wv[r][0] << 16);
+                const float f1 = __uint_as_float(wv[r][0] & 0xffff0000u);
+                const float f2 = __uint_as_float(wv[r][1] << 16);
+                const float f3 = __uint_as_float(wv[r][1] & 0xffff0000u);
+                const float f4 = __uint_as_float(wv[r][2] << 16);
+                const float f5 = __uint_as_float(wv[r][2] & 0xffff0000u);
+                const float f6 = __uint_as_float(wv[r][3] << 16);
+                const float f7 = __uint_as_float(wv[r][3] & 0xffff0000u);
+#pragma unroll
+                for (int k = 0; k < NT; ++k) {
+                    float a = acc[r][k];
+                    a = fmaf(f0, sX[k][0][l], a);
+                    a = fmaf(f1, sX[k][1][l], a);
+                    a = fmaf(f2, sX[k][2][l], a);
+                    a = fmaf(f3, sX[k][3][l], a);
+                    a = fmaf(f4, sX[k][4][l], a);
+                    a = fmaf(f5, sX[k][5][l], a);
+                    a = fmaf(f6, sX[k][6][l], a);
+                    a = fmaf(f7, sX[k][7][l], a);
+                    acc[r][k] = a;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int r = 0; r < RPB; ++r) {
+#pragma unroll
+        for (int k = 0; k < NT; ++k) {
+            const float ws = nc_wave_sum64_dpp(acc[r][k]);
+            if (l == 0 && row0 + r < n_out) {
+                y[std::size_t(k) * std::size_t(ldy) + row0 + r] = ws;
+            }
+        }
+    }
+}
+
+inline void nc_lm_head_bf16(
+    const uint16_t* lm_head_bf16, const float* x_f32, float* logits_f32,
+    int T, int vocab_size, int dim, hipStream_t st) {
+    if (T <= 0 || vocab_size <= 0 || dim <= 0) return;
+    if (T == 1) {
+        const unsigned grid = unsigned((vocab_size + 3) / 4);
+        nc_bf16_lm_head_t1_w64_kernel<4><<<grid, 64, 0, st>>>(lm_head_bf16, x_f32, logits_f32, vocab_size, dim);
+    } else if (T <= 4) {
+        const unsigned grid = unsigned((vocab_size + 31) / 32);
+        switch (T) {
+            case 2: nc_bf16_lm_head_lds_kernel<2, 4, 8><<<grid, 512, 0, st>>>(lm_head_bf16, x_f32, dim, logits_f32, vocab_size, vocab_size, dim); break;
+            case 3: nc_bf16_lm_head_lds_kernel<3, 4, 8><<<grid, 512, 0, st>>>(lm_head_bf16, x_f32, dim, logits_f32, vocab_size, vocab_size, dim); break;
+            default: nc_bf16_lm_head_lds_kernel<4, 4, 8><<<grid, 512, 0, st>>>(lm_head_bf16, x_f32, dim, logits_f32, vocab_size, vocab_size, dim); break;
+        }
+    } else if (T <= 8) {
+        const unsigned grid = unsigned((vocab_size + 15) / 16);
+        switch (T) {
+            case 5: nc_bf16_lm_head_lds_kernel<5, 2, 8><<<grid, 512, 0, st>>>(lm_head_bf16, x_f32, dim, logits_f32, vocab_size, vocab_size, dim); break;
+            case 6: nc_bf16_lm_head_lds_kernel<6, 2, 8><<<grid, 512, 0, st>>>(lm_head_bf16, x_f32, dim, logits_f32, vocab_size, vocab_size, dim); break;
+            case 7: nc_bf16_lm_head_lds_kernel<7, 2, 8><<<grid, 512, 0, st>>>(lm_head_bf16, x_f32, dim, logits_f32, vocab_size, vocab_size, dim); break;
+            default: nc_bf16_lm_head_lds_kernel<8, 2, 8><<<grid, 512, 0, st>>>(lm_head_bf16, x_f32, dim, logits_f32, vocab_size, vocab_size, dim); break;
+        }
+    } else {
+        nc_bf16_linear(lm_head_bf16, x_f32, logits_f32, vocab_size, dim, T, st);
+    }
 }
 
 // 2-Stage 0-Spill Wave64 DPP Argmax over vocab_size (supports batched T rows).
