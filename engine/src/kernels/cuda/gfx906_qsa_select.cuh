@@ -78,13 +78,14 @@ __device__ __forceinline__ void gfx906_qsa_block_scores_multi_body(
         s_nbid[tid] = steps[tid * kStepCount + kStepNBid];
     }
     __syncthreads();
-    int64_t top = 0;
+    int64_t top = -1;
     int64_t bot = s_nbid[0];
     for (int q = 0; q < nq; ++q) {
         const int64_t nb = s_nbid[q];
         if (nb > top) top = nb;
         if (nb < bot) bot = nb;
     }
+    if (top < 0) return;
     if (early_exit) {
         if ((int64_t) blockIdx.x * QSA906_SC_WARPS > top) return;
         const float4* q_src = reinterpret_cast<const float4*>(q_idx);

@@ -486,7 +486,7 @@ __global__ void __launch_bounds__(32) block_scores_tail_kernel(const float* __re
     const int64_t qi = blockIdx.x;
     const int32_t* st = steps + qi * kStepCount;
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid];
-    if (n_bid >= max_blocks) return;
+    if (n_bid < 0 || n_bid >= max_blocks) return;
     const int lane = threadIdx.x & 31;
     const float4 k4 = *reinterpret_cast<const float4*>(dead + lane * 4);
     const float* q = q_idx + qi * IDX_HEADS * IDX_DIM + lane * 4;
@@ -991,8 +991,9 @@ __device__ __forceinline__ void block_scores_multi_body(const float* __restrict_
         s_nbid[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNBid];
     }
     __syncthreads();
-    int64_t top = 0;
+    int64_t top = -1;
     for (int q = 0; q < nq; ++q) top = s_nbid[q] > top ? s_nbid[q] : top;
+    if (top < 0) return;
     if (early_exit) {
         // (#783, stuchapin909) a CTA whose first block is past the batch's largest n_bid has no work: the grid is a
         // fixed 256 CTAs and a decode window reaches only a few of them, so those return before staging the queries.
@@ -1086,9 +1087,9 @@ __device__ __forceinline__ void block_scores_rows_body(const float* __restrict__
         s_nbid[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNBid];
     }
     __syncthreads();
-    int64_t top = 0;
+    int64_t top = -1;
     for (int q = 0; q < nq; ++q) top = s_nbid[q] > top ? s_nbid[q] : top;
-    if ((int64_t) blockIdx.x * SCORE_WARPS > top) return;   // the multi kernel's early exit (CTA-uniform)
+    if (top < 0 || (int64_t) blockIdx.x * SCORE_WARPS > top) return;   // the multi kernel's early exit (CTA-uniform)
     const int lane = threadIdx.x & 31;
     float4 qr[NQ][IDX_HEADS];
 #pragma unroll
@@ -2094,9 +2095,9 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_halve_kernel(co
         s_nbid[threadIdx.x] = threadIdx.x < nq ? steps[threadIdx.x * kStepCount + kStepNBid] : -1;
     }
     __syncthreads();
-    int64_t top = 0;
+    int64_t top = -1;
     for (int q = 0; q < nq; ++q) top = s_nbid[q] > top ? s_nbid[q] : top;
-    if ((int64_t) blockIdx.x * SCORE_WARPS > top) return;   // CTA-uniform (as block_scores_multi_kernel's early exit)
+    if (top < 0 || (int64_t) blockIdx.x * SCORE_WARPS > top) return;   // CTA-uniform (as block_scores_multi_kernel's early exit)
     for (int i = threadIdx.x; i < NQ * IDX_HEADS * IDX_DIM; i += blockDim.x)
         qs[i] = i < nq * IDX_HEADS * IDX_DIM ? q_idx[i] : 0.0f;
     __syncthreads();

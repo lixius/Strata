@@ -88,6 +88,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/fused_gr.cu
                           src/kernels/cuda/cvec.cu
                           src/kernels/cuda/qsa_decode_attn.cu
+                          src/kernels/cuda/qsa_dec_fused.cu
                           src/kernels/cuda/qsa_prompt_attn.cu
                           src/kernels/cuda/fused_gdn.cu
                           src/kernels/cuda/dequant_bf16.cu
@@ -269,6 +270,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       src/kernels/cuda/native_flash_attn.cu
       src/kernels/cuda/native_qsa_indexer.cu
       src/kernels/cuda/native_qsa_score.cu
+      src/kernels/cuda/qsa_dec_fused.cu
       PROPERTIES COMPILE_OPTIONS "$<IF:$<BOOL:${STRATA_HIP_GFX906}>,,--use_fast_math>")
   elseif(STRATA_ENABLE_HIP)
     # Keep Q8_K's multiply and magic-bias rounding as separate FP32 operations on HIP; contraction to an
@@ -991,6 +993,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME gfx906_gdn_chunked_off COMMAND gfx906_gdn_chunked --off)
     add_test(NAME gfx906_gdn_chunked_default COMMAND gfx906_gdn_chunked --default)
     set_tests_properties(gfx906_gdn_chunked gfx906_gdn_chunked_off gfx906_gdn_chunked_default PROPERTIES TIMEOUT 180)
+    add_executable(hip_gr_upmix_parity src/prefill/gr_upmix_parity.cu)
+    target_include_directories(hip_gr_upmix_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(hip_gr_upmix_parity PRIVATE strata_prefill ${_strata_gpu_runtime_target})
+    add_test(NAME hip_gr_upmix_parity COMMAND hip_gr_upmix_parity --max-t 8192)
+    set_tests_properties(hip_gr_upmix_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
   if(STRATA_ENABLE_CUDA)
     # the Volta prompt experts (gemm_iq_f16_grouped, STRATA_PF_WMMA) against a double reference; skipped below sm_70
@@ -1297,6 +1304,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(stage12_multislot_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(stage12_multislot_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME stage12_multislot_parity COMMAND stage12_multislot_parity)
+
+  # Stage Q4-13 P2: strictly 0-ULP fused QSA decode pre/post & gated merge+Q8_1 parity (GPU, synthetic)
+  add_executable(qsa_dec_fused_parity src/kernels/qsa_dec_fused_parity.cpp)
+  target_include_directories(qsa_dec_fused_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(qsa_dec_fused_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME qsa_dec_fused_parity COMMAND qsa_dec_fused_parity)
   add_executable(cvec_parity src/kernels/cvec_parity.cpp)
   target_include_directories(cvec_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(cvec_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})

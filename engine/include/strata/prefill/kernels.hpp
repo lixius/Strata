@@ -33,6 +33,21 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
 /// in a single L2-shared pass over xn16 using v_dot2_f32_f16; false (nothing launched) elsewhere.
 bool gr_down_silu_inj(const uint16_t* xn16, const uint16_t* w_down, const uint16_t* w_inj,
                       uint16_t* lo16, float* inj, int64_t T, void* stream);
+#if defined(STRATA_HIP_GFX906)
+/// Stage Q4-13 (gfx906): true when the current device and compiled geometry support the fused HC prefill kernels.
+bool gr_norm_down_silu_gfx906_available();
+/// Stage Q4-13 (gfx906): compute RMSNorm scales rs[T, HC] and inject logits inj[T, HC] in one pass over R without
+/// writing dead xn16[T, D].
+bool gr_norm_rs_inject_gfx906(const float* R, const float* w_norm, const uint16_t* w_inj, float eps,
+                              float* rs, float* inj, int64_t T, void* stream);
+/// Stage Q4-13 (gfx906): fused gr_write + next-half RMSNorm rs + next-half inject logits inj_next without writing xn16.
+bool gr_write_norm_rs_inject_gfx906(float* R, const float* bo, const float* inj_cur, int64_t inj_ld,
+                                    const float* w_norm_next, const uint16_t* w_inj_next, float eps,
+                                    float* rs, float* inj_next, int64_t T, void* stream);
+/// Stage Q4-13 (gfx906): fused on-the-fly RMSNorm + HC down (Q8_0 SoA64 or BF16) + SiLU -> lo16.
+bool gr_norm_down_silu_gfx906(const float* R, const float* rs, const float* w_norm, const void* w_down,
+                              bool is_q8_soa64, uint16_t* lo16, int64_t T, void* stream);
+#endif
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr,
                       int64_t ldx = 0, bool f16img = false);
@@ -183,5 +198,12 @@ void to_bf16(const float* x, uint16_t* y, int64_t n, void* stream, uint16_t* ylo
 void round_f16(const float* x, float* y, int64_t n, void* stream);
 /// Expert blob -> FP16 (Q2_0 values are exact in FP16).
 void blob_dequant_f16(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream);
+/// DFlash2 BF16/FP16 prompt tap (contiguous and strided landmark rows -> FP32 tap buffer).
+void df2_tap_rows_bf16(const uint16_t* src_bf16, float* dst, int64_t dst_stride, int64_t N, int n_rows, void* stream);
+void df2_tap_rows_strided_bf16(const uint16_t* src_bf16, float* dst, int64_t dst_stride, int64_t N, int n_rows,
+                               int64_t row_stride, void* stream);
+void df2_tap_rows_f16(const uint16_t* src_f16, float* dst, int64_t dst_stride, int64_t N, int n_rows, void* stream);
+void df2_tap_rows_strided_f16(const uint16_t* src_f16, float* dst, int64_t dst_stride, int64_t N, int n_rows,
+                              int64_t row_stride, void* stream);
 
 }  // namespace strata::prefill

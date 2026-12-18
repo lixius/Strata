@@ -49,6 +49,31 @@ void kv_stream_resolve_groups(const KvResolveGroups&, const int32_t*, const int3
     strata::metal_engine::missing("strata::kernels::kv_stream_resolve_groups");
 }
 
+void kv_stream_prefetch(const KvStreamMap&, const QsaAttnPools&, const KvHostPools&, int,
+                        const int32_t*, const int32_t*, const int32_t*, int64_t, int64_t,
+                        int64_t, const QsaShapes&, void*) {
+    strata::metal_engine::missing("strata::kernels::kv_stream_prefetch");
+}
+
+void kv_stream_pf_prep(const float*, float*, int64_t, const int32_t*, const int32_t*, int32_t*,
+                       int, int64_t, int, int64_t, void*) {
+    strata::metal_engine::missing("strata::kernels::kv_stream_pf_prep");
+}
+
+bool kv_stream_pf_qproj(const float*, int64_t, const uint16_t*, float*, int64_t, int64_t,
+                        int64_t, int, const int32_t*, int64_t, void*) {
+    return false;
+}
+
+bool kv_stream_pf_norm_rope_mean(float*, const float*, const int32_t*, int, int, int, int, float,
+                                 const RopeScaling&, const int32_t*, int64_t, bool, void*) {
+    return false;
+}
+
+void kv_stream_pf_mean_rows(float*, int, int, const int32_t*, int64_t, void*) {
+    strata::metal_engine::missing("strata::kernels::kv_stream_pf_mean_rows");
+}
+
 bool qsa_block_scores_slot_groups(const QsaScoreGroups&, const float*, const int32_t*, int64_t,
                                   const QsaShapes&, float*, void*) {
     return false;

@@ -2,10 +2,11 @@
 # =============================================================================
 #  strata-qwen4-35b.sh — AMD Instinct MI50 (gfx906) Qwen4-35B-A3B 生产级部署脚本
 #  支持 UD-Q5_K_XL / UD-Q4_K_XL 全显存常驻 + Engram 内存常驻 (--ple-io ram)
-#  完整启用 Stage Q4-0 ~ Q4-9 全部 gfx906 专核（纯 FP32 Q8_0 HCF / 64-row SoA HC、
+#  完整启用 Stage Q4-0 ~ Q4-13 全部 gfx906 专核（连续 Dense+HC VRAM Slab 省 572 MiB 显存、纯 FP32 Q8_0 HCF / 64-row SoA HC、
 #  SoA64 宽稠密 Q8_0 + out-proj Split-K、Split-K Wave64 BF16 Router + O(1) Bitmask Plan、
-#  i8b64 V4 K-quant 预填充 + 0-spill GDN Chunk Scan + blk.39 末层早退、0-spill K-quant + SH9、
-#  0-spill Wave64 DPP QSA Scorer、原位 Split-Nibble Q8_0 词表头 + DFlash2 Q4_0 SoA64 + FP16 Ring 64-key Attn）
+#  i8b64 V4 K-quant + 0-spill 融合 HC Prefill（免 dead mixed/xn16 + 16-bit DF2 Tap + PLE 异步预传）+ 0-spill GDN Chunk Scan + blk.39 末层早退、
+#  0-spill K-quant + SH9、0-spill Wave64 DPP QSA Scorer + 0-ULP 融合 QSA Decode Q/KV Post & Gated Merge+Q8_1、
+#  原位 Split-Nibble Q8_0 词表头 + DFlash2 Q4_0 SoA64 + FP16 Ring 64-key Attn + Block Verification + Solo Suffix Defer）
 #
 #  用法:
 #    ./strata-qwen4-35b.sh --preset q5-prod -d                   # 线上生产固定档 (默认 MODEL=sc117: SC117/Qwen4-35B-A3B-abliterated UD-Q5_K_XL + q5-p2-512k + 0.0.0.0:8082 + 36G/8G/1024 会话缓存)
@@ -14,9 +15,9 @@
 #    ./strata-qwen4-35b.sh --preset q5-512k --model sc117 -d     # 任意 q5-* 档均默认 sc117，支持 --model sc117|abliterated|huihui|official 或 MODEL=...
 #    ./strata-qwen4-35b.sh                          # 前台启动默认档 (q5-mtp: UD-Q5_K_XL + DFlash2/MTP, 64K FP16 KV)
 #    ./strata-qwen4-35b.sh -d                       # 后台启动并等待 /health 就绪
-#    ./strata-qwen4-35b.sh --preset q5-256k -d      # UD-Q5_K_XL + DFlash2 256K 零损 FP16 KV 流式档 (32K 驻显存 + 5 GiB 锁页内存)
-#    ./strata-qwen4-35b.sh --preset q5-512k -d      # UD-Q5_K_XL + DFlash2 512K 零损 FP16 KV 流式档 (32K 驻显存 + 10 GiB 锁页内存)
-#    ./strata-qwen4-35b.sh --preset q5-1m -d        # UD-Q5_K_XL + DFlash2 1M 原生满上下文零损 FP16 KV 流式档 (32K 驻显存 + 20 GiB 锁页内存)
+#    ./strata-qwen4-35b.sh --preset q5-256k -d      # UD-Q5_K_XL + DFlash2 256K 零损 FP16 KV 流式档 (48K 驻显存 + 5 GiB 锁页内存)
+#    ./strata-qwen4-35b.sh --preset q5-512k -d      # UD-Q5_K_XL + DFlash2 512K 零损 FP16 KV 流式档 (48K 驻显存 + 10 GiB 锁页内存)
+#    ./strata-qwen4-35b.sh --preset q5-1m -d        # UD-Q5_K_XL + DFlash2 1M 原生满上下文零损 FP16 KV 流式档 (48K 驻显存 + 20 GiB 锁页内存)
 #    ./strata-qwen4-35b.sh --preset q4-mtp -d       # UD-Q4_K_XL + DFlash2/MTP 极速单路档 (余 >7.4 GiB 显存)
 #    ./strata-qwen4-35b.sh --preset q5-solo -d      # UD-Q5_K_XL 纯单路零投机档 (余 5.0 GiB 显存, 可扩 128K FP16)
 #    ./strata-qwen4-35b.sh --preset q5-p2 -d        # UD-Q5_K_XL 2路并发零损 FP16 + 批量 DFlash2 档 (64K/路, 单对话 231-298 零损, 双路 181-194 聚合)
@@ -31,7 +32,7 @@
 #    PRESET=q5-prod|q5-mtp|q5-256k|q5-512k|q5-1m|q4-mtp|q5-solo|q4-solo|q5-p2|q5-p2-512k|q4-p4|q5-p4|q4-p8
 #    MODEL=sc117|huihui|official (也可传 --model sc117|abliterated|huihui|official; 所有 q5-* 预设默认 sc117, q4-* 默认 official;
 #                                 sc117/huihui 均复用现有逐字节一致的 Q8_0 Engram/分片2/MTP/DFlash2/Vision, 仅切换分片1与独立 pack/SSD缓存目录)
-#    CTX=65536|262144|524288|1048576  KV_TYPE=fp16|int8|k8t4  KV_RESIDENT=0|32768 (0=全显存, >0=流式KV驻显存窗)
+#    CTX=65536|262144|524288|1048576  KV_TYPE=fp16|int8|k8t4  KV_RESIDENT=0|49152 (0=全显存, >0=流式KV驻显存窗; Stage Q4-13 Dense Slab 省 572 MiB 后 P=2 默认升级至 49152/48K)
 #    DRAFTING=auto|dflash2|mtp|dual|off (auto 在单路与 P=2/4 档优先启用 DFlash2 q4_0-selq4, 缺失时单路回退 MTP / 多路回退 off;
 #                                        dual/learn 启动引擎原生 --draft auto 双驻 DFlash2+MTP 并在推理中按请求类型 Bandit 自动切换, 仅支持单路 P=1)
 #    DRAFT_RULE=learn|df2|mtp (DRAFTING=dual 下的默认路由规则, 默认 learn; 单请求也可传 draft=mtp|dflash2)  DRAFT_MTP_SPEC=4  DRAFT_LOG=0|1
@@ -150,7 +151,7 @@ case "$PRESET" in
     [[ "$QUANT_SET" == "0" ]] && QUANT="q5_k_xl"
     [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=1
     [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="fp16"
-    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=32768
+    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=49152
     [[ "$CTX_SET" == "0" ]] && CTX=262144
     [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=1
     [[ "$SPEC_SET" == "0" ]] && SPEC=3
@@ -160,7 +161,7 @@ case "$PRESET" in
     [[ "$QUANT_SET" == "0" ]] && QUANT="q5_k_xl"
     [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=1
     [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="fp16"
-    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=32768
+    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=49152
     [[ "$CTX_SET" == "0" ]] && CTX=524288
     [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=1
     [[ "$SPEC_SET" == "0" ]] && SPEC=3
@@ -170,7 +171,7 @@ case "$PRESET" in
     [[ "$QUANT_SET" == "0" ]] && QUANT="q5_k_xl"
     [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=1
     [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="fp16"
-    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=32768
+    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=49152
     [[ "$CTX_SET" == "0" ]] && CTX=1048576
     [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=1
     [[ "$SPEC_SET" == "0" ]] && SPEC=3
@@ -221,7 +222,7 @@ case "$PRESET" in
     [[ "$QUANT_SET" == "0" ]] && QUANT="q5_k_xl"
     [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=2
     [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="fp16"
-    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=32768
+    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=49152
     [[ "$CTX_SET" == "0" ]] && CTX=524288
     [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=1
     [[ "$SPEC_SET" == "0" ]] && SPEC=8
@@ -233,7 +234,7 @@ case "$PRESET" in
     [[ "$QUANT_SET" == "0" ]] && QUANT="q5_k_xl"
     [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=2
     [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="fp16"
-    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=32768
+    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=49152
     [[ "$CTX_SET" == "0" ]] && CTX=524288
     [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=1
     [[ "$SPEC_SET" == "0" ]] && SPEC=8
@@ -926,6 +927,17 @@ for _k, _v in [
     ("STRATA_QSA_SCORES_GFX906", "${STRATA_QSA_SCORES_GFX906:-}"),
     ("STRATA_MOE_SH9", "${STRATA_MOE_SH9:-}"),
     ("STRATA_HEAD_SPLIT4", "${STRATA_HEAD_SPLIT4:-}"),
+    ("STRATA_NATIVE_DENSE_ARENA", "${STRATA_NATIVE_DENSE_ARENA:-}"),
+    ("STRATA_QSA_DEC_FUSED", "${STRATA_QSA_DEC_FUSED:-}"),
+    ("STRATA_SOLO_DF2_DEFER", "${STRATA_SOLO_DF2_DEFER:-}"),
+    ("STRATA_PF_SKIP_DEAD_MIXED", "${STRATA_PF_SKIP_DEAD_MIXED:-}"),
+    ("STRATA_PF_DF2_TAP_BF16", "${STRATA_PF_DF2_TAP_BF16:-}"),
+    ("STRATA_PLE_ASYNC_PREUPLOAD", "${STRATA_PLE_ASYNC_PREUPLOAD:-}"),
+    ("STRATA_PF_FUSE_HC_SILU", "${STRATA_PF_FUSE_HC_SILU:-}"),
+    ("STRATA_HIP_ELASTIC_KV_FIX", "${STRATA_HIP_ELASTIC_KV_FIX:-}"),
+    ("STRATA_PREFILL_YIELD_TOKENS", "${STRATA_PREFILL_YIELD_TOKENS:-}"),
+    ("STRATA_DF2_DINKELBACH", "${STRATA_DF2_DINKELBACH:-}"),
+    ("STRATA_KV_EARLY_PF", "${STRATA_KV_EARLY_PF:-}"),
 ]:
     if _v:
         env[_k] = _v

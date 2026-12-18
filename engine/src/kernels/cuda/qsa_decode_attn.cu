@@ -5,6 +5,9 @@
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/pdl.hpp"
+#define STRATA_Q81_FASTMATH_DIV 1
+#include "strata/kernels/q8_1_finite.hpp"
 #if defined(STRATA_HIP_GFX906)
 #include "strata/kernels/gfx_arch.hpp"
 #endif
@@ -27,6 +30,12 @@ static_assert(HD == strata::core::kCompiledGeometry.head_dim && G == strata::cor
 constexpr int CHUNK = 64;        // cells per block
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
+
+struct AttnQ81Block {
+    half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(AttnQ81Block) == 36, "Q8_1 block size");
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -1612,6 +1621,66 @@ __global__ void __launch_bounds__(HD) attn_merge_v2_kernel(const float* __restri
     attn[(size_t) h * HD + d] = L > 0.0f ? acc / L : 0.0f;
 }
 
+#if !defined(STRATA_HIP_GFX906)
+__device__ __forceinline__ void attn_q8_1_store_gated(AttnQ81Block* __restrict__ dst, int lane, float val, float raw) {
+#if defined(__HIPCC__)
+#pragma clang fp contract(off)
+    const float sig = 1.0f / (1.0f + expf(-raw));
+    const float gated = __fmul_rn(val, sig);
+#else
+    const float sig = q81_div(1.0f, 1.0f + __expf(-raw));
+    const float gated = val * sig;
+#endif
+    const float amax = warp_max(fabsf(gated));
+    const float sum = warp_sum(gated);
+    const float sc = q8_1_finite(q81_div(amax, 127.0f));
+    const int8_t qv = q8_1_quant(gated, sc, amax);
+    dst->qs[lane] = qv;
+    if (lane == 0) dst->ds = q8_1_ds(sc, sum);
+}
+
+template <int U>
+__global__ void __launch_bounds__(HD) attn_merge_v2_gated_q8_kernel(const float* part_acc_,
+                                                                    const float* part_m_,
+                                                                    const float* part_l_, int n_chunks,
+                                                                    const int32_t* steps_,
+                                                                    const float* q_full_,
+                                                                    AttnQ81Block* xq_,
+                                                                    long long scratch_stride = 0) {
+    pdl_wait();
+    pdl_trigger();
+    const float* STRATA_PDL_RESTRICT part_acc = part_acc_;
+    const float* STRATA_PDL_RESTRICT part_m = part_m_;
+    const float* STRATA_PDL_RESTRICT part_l = part_l_;
+    const int32_t* STRATA_PDL_RESTRICT steps = steps_;
+    const float* STRATA_PDL_RESTRICT q_full = q_full_;
+    AttnQ81Block* STRATA_PDL_RESTRICT xq = xq_;
+    part_acc += (size_t) blockIdx.y * (size_t) scratch_stride;
+    part_m += (size_t) blockIdx.y * (size_t) scratch_stride;
+    part_l += (size_t) blockIdx.y * (size_t) scratch_stride;
+    const int width = __ldg(steps + (size_t) blockIdx.y * kStepCount + kStepWidth);
+    const int n_act = width > 0 ? min(n_chunks, (width - 1) / CHUNK + 1) : 0;
+    const int h = blockIdx.x;
+    const int kvh = h / G, hl = h % G;
+    const int d = threadIdx.x;
+    const size_t base = (size_t) kvh * (size_t) n_chunks * G + (size_t) hl;
+    const float* pm = part_m + base;
+    const float* pl = part_l + base;
+    const float* pa = part_acc + base * HD + (size_t) d;
+    const int n_full = n_act - n_act % U;
+    float M = -FLT_MAX;
+    for (int c0 = 0; c0 < n_full; c0 += U) merge_max_block<U, false>(pm, c0, n_act, M);
+    if (n_full < n_act) merge_max_block<U, true>(pm, n_full, n_act, M);
+    float L = 0.0f, acc = 0.0f;
+    for (int c0 = 0; c0 < n_full; c0 += U) merge_sum_block<U, false>(pm, pl, pa, c0, n_act, M, L, acc);
+    if (n_full < n_act) merge_sum_block<U, true>(pm, pl, pa, n_full, n_act, M, L, acc);
+    const float val = L > 0.0f ? acc / L : 0.0f;
+    const size_t head_global = (size_t) blockIdx.y * (size_t) gridDim.x + (size_t) h;
+    const float raw = q_full[head_global * (2 * HD) + HD + d];
+    attn_q8_1_store_gated(xq + head_global * (HD / 32) + (d >> 5), d & 31, val, raw);
+}
+#endif
+
 #if defined(STRATA_HIP_GFX906)
 // The compat backend can target other architectures. Check the calling thread's current device,
 // caching only its last ordinal so a layer split or another thread cannot reuse the wrong answer.
@@ -1913,31 +1982,30 @@ void launch_merge_batch(const int32_t* steps, int64_t cap, const QsaShapes& s, c
     launch_merge(v2, part_acc, part_m, part_l, n_chunks, steps, attn, stride, (unsigned) s.n_head, (unsigned) n_q, st);
 }
 
-}  // namespace
-
-void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
-                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
-    if (n_q <= 0) return;
-    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
-        !pools.page_table || n_q > 65535) {
-        std::fprintf(stderr, "qsa_decode_attn_batch: unsupported geometry or missing buffers\n");
-        std::exit(1);
-    }
-    cudaStream_t st = (cudaStream_t) stream;
-    launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, st, -1);
-    launch_merge_batch(steps, cap, s, scratch, attn, n_q, attn_merge_v2(), st);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "qsa_decode_attn_batch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
-    }
+void launch_merge_gated_batch(const int32_t* steps, int64_t cap, const QsaShapes& s, const float* scratch,
+                              int64_t n_q, const float* q_full, void* xq, cudaStream_t st) {
+    const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
+    const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
+    const float* part_acc = scratch;
+    const float* part_m = scratch + (size_t) n_chunks * s.n_head * HD;
+    const float* part_l = part_m + (size_t) n_chunks * s.n_head;
+#if defined(STRATA_HIP_GFX906)
+    gfx906_attn_merge_v2_gated_q8_kernel<8><<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(
+        part_acc, part_m, part_l, n_chunks, steps, q_full, static_cast<AttnQ81Block*>(xq), stride);
+#else
+    launch_pdl(attn_merge_v2_gated_q8_kernel<kMergeU>, dim3((unsigned) s.n_head, (unsigned) n_q), dim3(HD), 0, st,
+               part_acc, part_m, part_l, n_chunks, steps, q_full, static_cast<AttnQ81Block*>(xq), stride);
+#endif
 }
 
-bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const int32_t* ids, const int32_t* steps,
-                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
+bool qsa_decode_attn_slots_impl(const float* q, const QsaAttnSlotPools& pools, const int32_t* ids, const int32_t* steps,
+                                int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
+                                const float* q_full, void* xq) {
     if (n_q <= 0) return true;
     if (n_q > kQsaAttnMaxSlots) return false;
-    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps) {
+    const bool gated = (q_full != nullptr && xq != nullptr);
+    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
+        (!gated && !attn)) {
         std::fprintf(stderr, "qsa_decode_attn_slots: unsupported geometry or missing buffers\n");
         std::exit(1);
     }
@@ -2036,14 +2104,78 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
         }
 #undef STRATA_ATTN_SLOTS
     }
-    launch_merge(attn_merge_v2(), part_acc, part_m, part_l, n_chunks, steps, attn, stride, (unsigned) s.n_head,
-                 (unsigned) n_q, st);
+    if (gated)
+        launch_merge_gated_batch(steps, cap, s, scratch, n_q, q_full, xq, st);
+    else
+        launch_merge(attn_merge_v2(), part_acc, part_m, part_l, n_chunks, steps, attn, stride, (unsigned) s.n_head,
+                     (unsigned) n_q, st);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "qsa_decode_attn_slots: %s\n", cudaGetErrorString(e));
         std::exit(1);
     }
     return true;
+}
+
+}  // namespace
+
+void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
+    if (n_q <= 0) return;
+    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
+        !pools.page_table || n_q > 65535) {
+        std::fprintf(stderr, "qsa_decode_attn_batch: unsupported geometry or missing buffers\n");
+        std::exit(1);
+    }
+    cudaStream_t st = (cudaStream_t) stream;
+    launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, st, -1);
+    launch_merge_batch(steps, cap, s, scratch, attn, n_q, attn_merge_v2(), st);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "qsa_decode_attn_batch: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+void qsa_decode_attn_batch_gated(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                                 int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
+                                 const float* q_full, void* xq, void* merge_after) {
+    if (n_q <= 0) return;
+    const bool gated = (q_full != nullptr && xq != nullptr);
+    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
+        !pools.page_table || n_q > 65535 || (!gated && !attn)) {
+        std::fprintf(stderr, "qsa_decode_attn_batch_gated: unsupported geometry or missing buffers\n");
+        std::exit(1);
+    }
+    cudaStream_t st = (cudaStream_t) stream;
+    launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, st, -1);
+    if (merge_after != nullptr) {
+        const cudaError_t we = cudaStreamWaitEvent(st, (cudaEvent_t) merge_after, 0);
+        if (we != cudaSuccess) {
+            std::fprintf(stderr, "qsa_decode_attn_batch_gated: wait event failed: %s\n", cudaGetErrorString(we));
+            std::exit(1);
+        }
+    }
+    if (gated)
+        launch_merge_gated_batch(steps, cap, s, scratch, n_q, q_full, xq, st);
+    else
+        launch_merge_batch(steps, cap, s, scratch, attn, n_q, attn_merge_v2(), st);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "qsa_decode_attn_batch_gated: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const int32_t* ids, const int32_t* steps,
+                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
+    return qsa_decode_attn_slots_impl(q, pools, ids, steps, cap, s, scratch, attn, n_q, stream, nullptr, nullptr);
+}
+
+bool qsa_decode_attn_slots_gated(const float* q, const QsaAttnSlotPools& pools, const int32_t* ids,
+                                 const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch, float* attn,
+                                 int64_t n_q, void* stream, const float* q_full, void* xq) {
+    return qsa_decode_attn_slots_impl(q, pools, ids, steps, cap, s, scratch, attn, n_q, stream, q_full, xq);
 }
 
 void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, const int32_t* ids, const int32_t* steps,

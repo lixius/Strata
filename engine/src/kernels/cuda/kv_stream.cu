@@ -2,10 +2,12 @@
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/mrope.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 
@@ -92,33 +94,61 @@ __device__ int block_scan(int v, int* warp_sums, int& total) {
     return excl;
 }
 
+template <bool is_prefetch>
 __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __restrict__ ids,
-                                             const int32_t* __restrict__ steps, int n_q, int cap, int page_size) {
+                                             const int32_t* __restrict__ steps,
+                                             const int32_t* __restrict__ step0,
+                                             int n_q, int cap, int page_size, int max_miss = 0) {
     __shared__ int s_nmiss, s_lookups, s_cut;
     __shared__ int warp_sums[32];
     const int epoch = m.ctl[0] + 1;
+    const int hand_in = m.ctl[1];
+    const int n = (int) m.n_slots;
+    const int half_n = n > 1 ? (n >> 1) : n;
+    const int miss_limit = is_prefetch ? ((max_miss > 0 && max_miss < half_n) ? max_miss : half_n) : n;
+    const int pos0_block = is_prefetch ? ((step0 != nullptr ? step0[kStepPos] : steps[kStepPos]) / page_size) : 0;
+    if constexpr (is_prefetch) {
+        const long long pre = m.n_slots < m.n_blocks ? m.n_slots : m.n_blocks;
+        if (hand_in == -1 && (long long) pos0_block <= pre) {
+            if (threadIdx.x == 0) m.ctl[2] = 0;   // preserve ctl[1] == -1 identity-premap sentinel
+            return;
+        }
+        bool any_w = false;
+        for (int q = 0; q < n_q; ++q) {
+            if (steps[q * kStepCount + kStepWidth] > 0) { any_w = true; break; }
+        }
+        if (!any_w) {
+            if (threadIdx.x == 0) m.ctl[2] = 0;   // gated off by device-side fast-exit; preserve ctl[1]
+            return;
+        }
+    }
     if (threadIdx.x == 0) { s_nmiss = 0; s_lookups = 0; }
     __syncthreads();
-    // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once (-1 -> -2)
+    // 1. hits take this epoch (and ref bit for exact resolve); missing blocks are claimed once (-1 -> -2)
     int lookups = 0;
     for (int q = 0; q < n_q; ++q) {
         const int width = steps[q * kStepCount + kStepWidth];
+        const int q_block = is_prefetch ? (steps[q * kStepCount + kStepPos] / page_size) : 0;
+        const int tail_block = is_prefetch ? (pos0_block < q_block ? pos0_block : q_block) : 0;
         const int32_t* qi = ids + (long long) q * cap;
         for (int i = threadIdx.x; i < width; i += RT) {
             const int b = qi[i] / page_size;
             if (i > 0 && qi[i - 1] / page_size == b) continue;   // ids are ascending: one lookup per block
+            if constexpr (is_prefetch) {
+                if (b < 0 || b >= tail_block) continue;          // never prefetch current/incomplete tail block
+            }
             ++lookups;
             const int sl = m.page_table[b];
             if (sl >= 0) {
                 if (m.slot_stamp[sl] != epoch) {
                     m.slot_stamp[sl] = epoch;
-                    m.slot_ref[sl] = 1;
+                    if constexpr (!is_prefetch) m.slot_ref[sl] = 1;
                 }
             } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
-                // #5273: guard miss_block write against overflowing m.n_slots
+                // #5273: guard miss_block write against overflowing miss_limit (<= m.n_slots)
                 const int miss = atomicAdd(&s_nmiss, 1);
-                if (miss < (int) m.n_slots) m.miss_block[miss] = b;
-                else m.page_table[b] = -1;
+                if (miss < miss_limit) m.miss_block[miss] = b;
+                else atomicExch(&m.page_table[b], -1);
             }
         }
     }
@@ -126,14 +156,28 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     __syncthreads();
     // 2. one victim per miss: a clock sweep from the hand. A slot this call uses (stamp == epoch) is never taken;
     //    a referenced one loses its bit as the hand passes it and is taken on the next pass.
-    const int need = s_nmiss, n = (int) m.n_slots;
+    const int raw_miss = s_nmiss;
+    const int need = is_prefetch ? (raw_miss < miss_limit ? raw_miss : miss_limit) : raw_miss;
+    if (need == 0) {
+        if (threadIdx.x == 0) {
+            m.ctl[0] = epoch;
+            if constexpr (!is_prefetch) {
+                if (hand_in < 0) m.ctl[1] = 0;
+            }
+            m.ctl[2] = 0;
+            unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + (is_prefetch ? 12 : 4));
+            c[1] += (unsigned long long) s_lookups;
+            c[2] += 1ull;
+        }
+        return;
+    }
     const int rec = need < n ? need : n;
-    int hand = m.ctl[1] < 0 ? 0 : m.ctl[1], got = 0;
+    int hand = hand_in < 0 ? 0 : hand_in, got = 0;
     const int step = n < RT ? n : RT;
     for (int scanned = 0; got < rec && scanned < 3 * n; scanned += step) {
         const bool in = threadIdx.x < step;
         const int j = in ? (int) (((long long) hand + threadIdx.x) % n) : 0;
-        const bool mine = in && m.slot_stamp[j] == epoch;
+        const bool mine = in && (m.slot_stamp[j] == epoch || (is_prefetch && m.slot_block[j] >= pos0_block));
         const bool cand = in && !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
         int total = 0;
         const int rank = block_scan(cand ? 1 : 0, warp_sums, total);
@@ -157,31 +201,45 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     const int placed = got < rec ? got : rec;
     for (int k = threadIdx.x; k < rec; k += RT) {
         const int b = m.miss_block[k];
-        if (k >= placed) { m.page_table[b] = -1; continue; }   // overflow: never happens with a legal n_slots
+        if (k >= placed) { m.page_table[b] = -1; continue; }   // overflow / cap: leave unmapped
         const int sl = m.miss_slot[k];
         const int old = m.slot_block[sl];
         if (old >= 0) m.page_table[old] = -1;
         m.slot_block[sl] = b;
         m.slot_stamp[sl] = epoch;
-        m.slot_ref[sl] = 1;
+        m.slot_ref[sl] = is_prefetch ? 0 : 1;
         m.page_table[b] = sl;
     }
     if (threadIdx.x == 0) {
         m.ctl[0] = epoch;
         m.ctl[1] = hand;
         m.ctl[2] = placed;
-        if (placed < need) m.ctl[3] += 1;
-        unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
-        c[0] += (unsigned long long) placed;
-        c[1] += (unsigned long long) s_lookups;
-        c[2] += 1ull;
+        if constexpr (!is_prefetch) {
+            if (placed < raw_miss) m.ctl[3] += 1;
+            unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
+            c[0] += (unsigned long long) placed;
+            c[1] += (unsigned long long) s_lookups;
+            c[2] += 1ull;
+        } else {
+            unsigned long long* p = reinterpret_cast<unsigned long long*>(m.ctl + 12);
+            p[0] += (unsigned long long) placed;
+            p[1] += (unsigned long long) s_lookups;
+            p[2] += 1ull;
+        }
     }
 }
 
 __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_t* __restrict__ ids,
                                                      const int32_t* __restrict__ steps, int n_q, int cap,
                                                      int page_size) {
-    resolve_body(m, ids, steps, n_q, cap, page_size);
+    resolve_body<false>(m, ids, steps, steps, n_q, cap, page_size);
+}
+
+__global__ void __launch_bounds__(RT) prefetch_kernel(KvStreamMap m, const int32_t* __restrict__ ids,
+                                                      const int32_t* __restrict__ steps,
+                                                      const int32_t* __restrict__ step0, int n_q, int cap,
+                                                      int page_size, int max_miss) {
+    resolve_body<true>(m, ids, steps, step0, n_q, cap, page_size, max_miss);
 }
 
 // Lean per-kernel parameter structs to stay well within CUDA's 4 KB pass-by-value kernel argument limit.
@@ -213,7 +271,8 @@ __global__ void __launch_bounds__(RT) resolve_groups_kernel(KvResolveMapGroups m
     const KvStreamMap m = mg.map[g];
     const int first = mg.first[g];
     const int n_q = mg.ntok[g];
-    resolve_body(m, ids + (long long) first * cap, steps + (long long) first * kStepCount, n_q, cap, page_size);
+    resolve_body<false>(m, ids + (long long) first * cap, steps + (long long) first * kStepCount,
+                        steps + (long long) first * kStepCount, n_q, cap, page_size);
 }
 
 // One block-row per distinct streamed slot (blockIdx.y = g): copies that slot's missed blocks from host into VRAM.
@@ -327,7 +386,121 @@ __global__ void __launch_bounds__(1024, 1) gfx906_kv_resolve_groups_kernel(
     const KvStreamMap m = mg.map[g];
     const int first = mg.first[g];
     const int n_q = mg.ntok[g];
-    gfx906_kv_stream::resolve_body_p4_w64(m, ids + (long long) first * cap, steps + (long long) first * kStepCount, n_q, cap);
+    gfx906_kv_stream::resolve_body_p4_w64<false>(
+        m, ids + (long long) first * cap, steps + (long long) first * kStepCount,
+        steps + (long long) first * kStepCount, n_q, cap);
+}
+#endif
+
+// Guarded early-prefetch prep: when `min_pos > 0 && step0[kStepPos] < min_pos`, writes sentinel
+// `pf_steps_out[r] = {0, 0, -1, 0}` and returns without copying `src`; otherwise copies `src -> dst`
+// and clamps `pf_steps_out` to blocks completed before this window (`b < pos0 / page_size`).
+__global__ void __launch_bounds__(256) kv_pf_prep_kernel(
+    const float* __restrict__ src, float* __restrict__ dst, int64_t n_floats,
+    const int32_t* __restrict__ steps_in, const int32_t* __restrict__ step0,
+    int32_t* __restrict__ pf_steps_out, int n_score_rows,
+    int64_t min_pos, int page_size, int cap) {
+    const int pos0 = step0[kStepPos];
+    const bool skip = (pos0 < page_size) || (min_pos > 0 && (int64_t) pos0 < min_pos);
+    if (blockIdx.x == 0 && (int) threadIdx.x < n_score_rows) {
+        const int r = (int) threadIdx.x;
+        int32_t* dst_st = pf_steps_out + r * kStepCount;
+        if (skip) {
+            dst_st[kStepPos]   = 0;
+            dst_st[kStepNKv]   = 0;
+            dst_st[kStepNBid]  = -1;
+            dst_st[kStepWidth] = 0;
+        } else {
+            const int pos0_blk = pos0 / page_size;
+            const int n_kv_done = pos0_blk * page_size;
+            const int w_done = n_kv_done < cap ? n_kv_done : cap;
+            dst_st[kStepPos]   = steps_in[r * kStepCount + kStepPos];
+            dst_st[kStepNKv]   = n_kv_done;
+            dst_st[kStepNBid]  = pos0_blk;
+            dst_st[kStepWidth] = w_done;
+        }
+    }
+    if (skip || src == nullptr || dst == nullptr) return;
+    const int64_t n4 = n_floats >> 2;
+    const float4* s4 = reinterpret_cast<const float4*>(src);
+    float4* d4 = reinterpret_cast<float4*>(dst);
+    const int64_t idx0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t i = idx0; i < n4; i += stride) d4[i] = s4[i];
+    const int64_t tail = (n4 << 2) + idx0;
+    if (tail < n_floats) dst[tail] = src[tail];
+}
+
+__global__ void __launch_bounds__(256) kv_pf_mean_rows_kernel(
+    float* __restrict__ data, int n_tok, int row_floats,
+    const int32_t* __restrict__ step0, int64_t min_pos) {
+    if (min_pos > 0 && (int64_t) step0[kStepPos] < min_pos) return;
+    const int idx = (int) blockIdx.x * blockDim.x + (int) threadIdx.x;
+    if (idx >= row_floats) return;
+    float sum = 0.0f;
+    for (int t = 0; t < n_tok; ++t) sum += data[(size_t) t * (size_t) row_floats + idx];
+    data[idx] = sum * (1.0f / (float) n_tok);
+}
+
+#if !defined(STRATA_HIP_GFX906)
+template <bool DO_MEAN, bool TAB>
+__global__ void __launch_bounds__(128) kv_pf_norm_rope_mean_kernel(
+    float* __restrict__ q_idx, const float* __restrict__ gamma, const int32_t* __restrict__ positions,
+    int n_tok, int n_heads, float eps, float theta_scale,
+    float freq_scale, float corr_low, float corr_high, float ext_factor, float mscale,
+    const int32_t* __restrict__ mtab, RopeTab rt,
+    const int32_t* __restrict__ step0, int64_t min_pos) {
+    if (min_pos > 0 && (int64_t) step0[kStepPos] < min_pos) return;
+    __shared__ float s_wsum[4];
+    __shared__ float s_rot[128];
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const float g = gamma[tid];
+    const int pair = tid & 31;
+    const bool hi = (tid >= 32);
+    const float inv_freq = (tid < 64) ? powf(theta_scale, (float) pair) : 0.0f;
+
+    auto run_row = [&](int row) -> float {
+        const float xv = q_idx[(size_t) row * 128u + tid];
+        float v = xv * xv;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lane == 0) s_wsum[warp] = v;
+        __syncthreads();
+        const float ss = (s_wsum[0] + s_wsum[1]) + (s_wsum[2] + s_wsum[3]);
+        const float scale = rsqrtf(ss * (1.0f / 128.0f) + eps);
+        const float y = (scale * xv) * g;
+        s_rot[tid] = y;
+        __syncthreads();
+        float out_v = y;
+        if (tid < 64) {
+            const float a = s_rot[pair];
+            const float b = s_rot[pair + 32];
+            float c, s;
+            const int mp = mrope_pos(mtab, positions[row], pair);
+            if (!(TAB && rope_tab_cs(rt, mp, pair, c, s))) {
+                const float theta_extrap = (float) mp * inv_freq;
+                rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
+            }
+            out_v = hi ? fmaf(a, s, b * c) : fmaf(a, c, -(b * s));
+        }
+        return out_v;
+    };
+
+    if constexpr (DO_MEAN) {
+        const int h = (int) blockIdx.x;
+        float acc = 0.0f;
+        for (int t = 0; t < n_tok; ++t) {
+            acc += run_row(t * n_heads + h);
+            if (t + 1 < n_tok) __syncthreads();
+        }
+        q_idx[(size_t) h * 128u + tid] = acc * (1.0f / (float) n_tok);
+    } else {
+        const int row = (int) blockIdx.x;
+        const float out_v = run_row(row);
+        q_idx[(size_t) row * 128u + tid] = out_v;
+    }
 }
 #endif
 
@@ -402,6 +575,153 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
 #endif
     check("copy");
+}
+
+void kv_stream_prefetch(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
+                        const int32_t* ids, const int32_t* steps, const int32_t* step0, int64_t n_q, int64_t cap,
+                        int64_t max_miss, const QsaShapes& s, void* stream) {
+    if (n_q <= 0) return;
+    if (s.n_head_kv * s.page_size * (s.head_dim / KV_Q8_GROUP) * 2 % 16 != 0) {
+        std::fprintf(stderr, "kv_stream: a block's scale run must be a multiple of 16 bytes\n");
+        std::exit(1);
+    }
+    if (m.n_slots < 1) {
+        std::fprintf(stderr, "kv_stream: %lld slots must be >= 1\n", (long long) m.n_slots);
+        std::exit(1);
+    }
+    static const unsigned pf_copy_blocks = [] {
+        const char* v = std::getenv("STRATA_KV_PF_COPY_BLOCKS");
+        int n = (v != nullptr && v[0] != '\0') ? std::atoi(v) : 24;
+        if (n < 1) n = 1;
+        if (n > 60) n = 60;
+        return (unsigned) n;
+    }();
+    const cudaStream_t cs = (cudaStream_t) stream;
+#if defined(STRATA_HIP_GFX906)
+    const bool fast = gfx906_kv_stream::resolve_fast_enabled() && s.page_size == 4 && n_q <= 16;
+    if (fast) {
+        gfx906_kv_prefetch_kernel<<<1, RT, 0, cs>>>(m, ids, steps, step0, (int) n_q, (int) cap, (int) max_miss);
+        check("prefetch");
+        copy_kernel<<<pf_copy_blocks, 128, 0, cs>>>(m, runs_of(slots, host, fmt, s));
+        check("prefetch copy");
+        return;
+    }
+#endif
+    prefetch_kernel<<<1, RT, 0, cs>>>(m, ids, steps, step0, (int) n_q, (int) cap, (int) s.page_size, (int) max_miss);
+    check("prefetch");
+    copy_kernel<<<pf_copy_blocks, 128, 0, cs>>>(m, runs_of(slots, host, fmt, s));
+    check("prefetch copy");
+}
+
+void kv_stream_pf_prep(const float* src, float* dst, int64_t n_floats, const int32_t* steps_in,
+                       const int32_t* step0, int32_t* pf_steps_out, int n_score_rows, int64_t min_pos,
+                       int page_size, int64_t cap, void* stream) {
+    if (n_score_rows <= 0 || step0 == nullptr || pf_steps_out == nullptr) return;
+    const int64_t n4 = n_floats > 0 ? ((n_floats + 3) >> 2) : 1;
+    unsigned grid = (unsigned) ((n4 + 255) / 256);
+    if (grid < 1u) grid = 1u;
+    if (grid > 32u) grid = 32u;
+    kv_pf_prep_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
+        src, dst, n_floats, steps_in, step0, pf_steps_out, n_score_rows, min_pos, page_size, (int) cap);
+    check("pf prep");
+}
+
+bool kv_stream_pf_qproj(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int64_t n_in,
+                        int64_t n_out, int n_tok, const int32_t* step0, int64_t min_pos, void* stream) {
+#if defined(STRATA_HIP_GFX906)
+    if (!x || !w || !y || !step0 || n_tok < 1 || n_out < 1 || n_in < 512 || (n_in % 512) != 0 ||
+        (ldx & 3) != 0 || (reinterpret_cast<uintptr_t>(x) & 15u) != 0 ||
+        (reinterpret_cast<uintptr_t>(w) & 3u) != 0)
+        return false;
+    const cudaStream_t cs = (cudaStream_t) stream;
+    const unsigned grid = (unsigned) n_out;
+    for (int t0 = 0; t0 < n_tok; t0 += 8) {
+        const int chunk = (n_tok - t0) < 8 ? (n_tok - t0) : 8;
+        const float* x_c = x + (size_t) t0 * (size_t) ldx;
+        float* y_c = y + (size_t) t0 * (size_t) ldy;
+        switch (chunk) {
+            case 1: gfx906_kv_pf_qproj_kernel<1><<<grid, 128, 0, cs>>>(x_c, ldx, w, y_c, ldy, (int) n_in, step0, min_pos); break;
+            case 2: gfx906_kv_pf_qproj_kernel<2><<<grid, 128, 0, cs>>>(x_c, ldx, w, y_c, ldy, (int) n_in, step0, min_pos); break;
+            case 3: gfx906_kv_pf_qproj_kernel<3><<<grid, 128, 0, cs>>>(x_c, ldx, w, y_c, ldy, (int) n_in, step0, min_pos); break;
+            case 4: gfx906_kv_pf_qproj_kernel<4><<<grid, 128, 0, cs>>>(x_c, ldx, w, y_c, ldy, (int) n_in, step0, min_pos); break;
+            case 5: gfx906_kv_pf_qproj_kernel<5><<<grid, 128, 0, cs>>>(x_c, ldx, w, y_c, ldy, (int) n_in, step0, min_pos); break;
+            case 6: gfx906_kv_pf_qproj_kernel<6><<<grid, 128, 0, cs>>>(x_c, ldx, w, y_c, ldy, (int) n_in, step0, min_pos); break;
+            case 7: gfx906_kv_pf_qproj_kernel<7><<<grid, 128, 0, cs>>>(x_c, ldx, w, y_c, ldy, (int) n_in, step0, min_pos); break;
+            default: gfx906_kv_pf_qproj_kernel<8><<<grid, 128, 0, cs>>>(x_c, ldx, w, y_c, ldy, (int) n_in, step0, min_pos); break;
+        }
+    }
+    check("pf qproj");
+    return true;
+#else
+    (void) x; (void) ldx; (void) w; (void) y; (void) ldy; (void) n_in; (void) n_out;
+    (void) n_tok; (void) step0; (void) min_pos; (void) stream;
+    return false;
+#endif
+}
+
+bool kv_stream_pf_norm_rope_mean(float* q_idx, const float* gamma, const int32_t* positions, int n_tok, int n_heads,
+                                 int head_dim, int n_rot, float eps, const RopeScaling& scaling,
+                                 const int32_t* step0, int64_t min_pos, bool do_mean, void* stream) {
+    if (!q_idx || !gamma || !positions || !step0 || n_tok < 1 || n_heads < 1 || head_dim != 128 || n_rot != 64 ||
+        rope_scaling_invalid(scaling) != nullptr)
+        return false;
+    const float theta_scale = std::pow((float) scaling.freq_base, -2.0f / (float) n_rot);
+    const RopeKernelArgs k = scaling.kernel_args(n_rot);
+    const RopeTab rt = rope_table_for(scaling);
+    const int32_t* mtab = mrope_table();
+    const cudaStream_t cs = (cudaStream_t) stream;
+    const unsigned grid = (unsigned) (do_mean ? n_heads : (n_tok * n_heads));
+#if defined(STRATA_HIP_GFX906)
+    if (do_mean) {
+        if (rt.cos != nullptr)
+            gfx906_kv_pf_norm_rope_mean_kernel<true, true><<<grid, 128, 0, cs>>>(
+                q_idx, gamma, positions, n_tok, n_heads, eps, theta_scale,
+                k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mtab, rt, step0, min_pos);
+        else
+            gfx906_kv_pf_norm_rope_mean_kernel<true, false><<<grid, 128, 0, cs>>>(
+                q_idx, gamma, positions, n_tok, n_heads, eps, theta_scale,
+                k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mtab, rt, step0, min_pos);
+    } else {
+        if (rt.cos != nullptr)
+            gfx906_kv_pf_norm_rope_mean_kernel<false, true><<<grid, 128, 0, cs>>>(
+                q_idx, gamma, positions, n_tok, n_heads, eps, theta_scale,
+                k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mtab, rt, step0, min_pos);
+        else
+            gfx906_kv_pf_norm_rope_mean_kernel<false, false><<<grid, 128, 0, cs>>>(
+                q_idx, gamma, positions, n_tok, n_heads, eps, theta_scale,
+                k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mtab, rt, step0, min_pos);
+    }
+#else
+    if (do_mean) {
+        if (rt.cos != nullptr)
+            kv_pf_norm_rope_mean_kernel<true, true><<<grid, 128, 0, cs>>>(
+                q_idx, gamma, positions, n_tok, n_heads, eps, theta_scale,
+                k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mtab, rt, step0, min_pos);
+        else
+            kv_pf_norm_rope_mean_kernel<true, false><<<grid, 128, 0, cs>>>(
+                q_idx, gamma, positions, n_tok, n_heads, eps, theta_scale,
+                k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mtab, rt, step0, min_pos);
+    } else {
+        if (rt.cos != nullptr)
+            kv_pf_norm_rope_mean_kernel<false, true><<<grid, 128, 0, cs>>>(
+                q_idx, gamma, positions, n_tok, n_heads, eps, theta_scale,
+                k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mtab, rt, step0, min_pos);
+        else
+            kv_pf_norm_rope_mean_kernel<false, false><<<grid, 128, 0, cs>>>(
+                q_idx, gamma, positions, n_tok, n_heads, eps, theta_scale,
+                k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mtab, rt, step0, min_pos);
+    }
+#endif
+    check("pf norm rope mean");
+    return true;
+}
+
+void kv_stream_pf_mean_rows(float* data, int n_tok, int row_floats, const int32_t* step0, int64_t min_pos,
+                            void* stream) {
+    if (!data || !step0 || n_tok <= 1 || row_floats <= 0) return;
+    const unsigned grid = (unsigned) ((row_floats + 255) / 256);
+    kv_pf_mean_rows_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(data, n_tok, row_floats, step0, min_pos);
+    check("pf mean rows");
 }
 
 void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, const int32_t* steps, int64_t cap,
@@ -521,6 +841,10 @@ KvStreamCounters kv_stream_counters(const KvStreamMap& m) {
     r.misses = u[0];
     r.lookups = u[1];
     r.calls = u[2];
+    const unsigned long long* p = reinterpret_cast<const unsigned long long*>(c + 12);
+    r.pf_misses = p[0];
+    r.pf_lookups = p[1];
+    r.pf_calls = p[2];
     r.overflow = c[3] != 0;
     r.overflow_count = (uint32_t) c[3];
     return r;

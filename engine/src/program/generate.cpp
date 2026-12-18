@@ -114,6 +114,7 @@
 #include "strata/core/gated_proposal.hpp"
 #if defined(STRATA_HAVE_DFLASH2)
 #include "strata/core/dflash2.hpp"
+#include "strata/core/df2_dinkelbach.hpp"
 #include "strata/core/draft_cap.hpp"
 #endif
 #include "strata/prefill/gemm.hpp"
@@ -130,6 +131,7 @@
 #include "strata/core/native_dense.hpp"
 #include "strata/program/adapt_decay.hpp"
 #include "strata/program/batch_read.hpp"
+#include "prefill_yield.hpp"   // STRATA_PREFILL_YIELD_TOKENS (header-only rules)
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
 #include "strata/program/split_rules.hpp"
@@ -1146,6 +1148,10 @@ struct Options {
     /// the batched path)
     int64_t short_read = 64;
     bool short_read_set = false;       // --short-read given: the class default (Prefill::short_read_default) does not apply
+    /// --prefill-yield-tokens N (--serve --batch, opt-in): a prompt read beside decoding slots goes in N-token pieces
+    /// with one decode step for every slot between two (prefill_yield.hpp).  -1 = not given (STRATA_PREFILL_YIELD_TOKENS
+    /// decides; unset = off), 0 = off.
+    int64_t prefill_yield_tokens = -1;
     bool prefill_head_alias = false;   // lend the native output head's VRAM to prompt buffers between request phases
     /// --pipeline-windows N (--serve, a layer split on exactly two GPUs; opt-in): 1 = a prompt's short reads through
     /// the verify windows run with the stages overlapped (stage 0 reads window K+1 while stage 1 reads window K);
@@ -1352,6 +1358,9 @@ void usage() {
                  "  --short-read N       --serve: read at most N fresh text tokens through the decode windows instead\n"
                  "                       of the batched prompt path (default 64, or 24 on Windows Strix Halo with a\n"
                  "                       UD-Q4_K_XL set, where the batched path is quicker from 26 tokens; 0 = off)\n"
+                 "  --prefill-yield-tokens N  --serve --batch: a prompt read beside decoding slots goes in pieces of N\n"
+                 "                       tokens (on the prompt chunk grid) with ONE decode step for every slot between\n"
+                 "                       two (default: STRATA_PREFILL_YIELD_TOKENS, unset = off; 0 = off)\n"
                  "  --prefill-head-alias --serve: unload the native output head while each fresh prompt is read,\n"
                  "                       then release prompt buffers and reload it before decode\n"
                  "  --suffix-draft N     prompt lookup: draft from an earlier repeat of the last N+ tokens of context\n"
@@ -4159,6 +4168,7 @@ int main(int argc, char** argv) {
         else if (a == "--turn-token") o.turn_token = std::atoll(next("--turn-token"));
         else if (a == "--tail-role-token") o.tail_role_token = std::atoll(next("--tail-role-token"));
         else if (a == "--short-read") { o.short_read = std::max(0LL, std::atoll(next("--short-read"))); o.short_read_set = true; }
+        else if (a == "--prefill-yield-tokens") o.prefill_yield_tokens = std::max(0LL, std::atoll(next("--prefill-yield-tokens")));
         else if (a == "--prefill-head-alias") o.prefill_head_alias = true;
         else if (a == "--pipeline-windows") o.pipeline_windows = std::max(0, std::min(2, std::atoi(next("--pipeline-windows"))));
         else if (a == "--no-trim-stage-weights") { o.trim_stage_weights = false; o.trim_stage_flag = 0; }
@@ -11728,6 +11738,19 @@ int main(int argc, char** argv) {
         const int64_t need = strata::core::qsa_kv_elastic_need(target);
         if (need == 0) { kvg.cells = strata::core::qsa_kv_elastic_cells(); return true; }
         quiesce();
+#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
+        // Linux ROCm HIP (upstream e0a0ffdf1): nothing in flight (conversation parks' copies included) when the grow
+        // starts; paired with residency upload before unmap below and scale-only zeroing in layer.cpp pool_grow.
+        static const bool hip_elastic_fix = [] {
+            const char* e = std::getenv("STRATA_HIP_ELASTIC_KV_FIX");
+            return !(e != nullptr && e[0] == '0');
+        }();
+        if (hip_elastic_fix && cudaDeviceSynchronize() != cudaSuccess) {
+            std::fprintf(stderr, "strata: the device reported an error before the K/V grew: %s\n",
+                         cudaGetErrorString(cudaGetLastError()));
+            return false;
+        }
+#endif
         int64_t gave = 0, moved = 0;
         // the expert cache gives the K/V slots only when kvg_start found it able to (kvg.from_cache); otherwise the
         // K/V grows from new VRAM alone (grow_take below), as it does when the cache is at its floor
@@ -11795,6 +11818,15 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata: moving experts for the K/V failed: %s\n", cudaGetErrorString(cudaGetLastError()));
                 return false;
             }
+#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
+            // Linux ROCm HIP (upstream e0a0ffdf1): residency table stops pointing at given-up slots BEFORE unmap.
+            if (hip_elastic_fix && gave > 0 &&
+                (cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+                 cudaDeviceSynchronize() != cudaSuccess)) {
+                std::fprintf(stderr, "strata: the residency table upload failed: %s\n", cudaGetErrorString(cudaGetLastError()));
+                return false;
+            }
+#endif
             {
                 const int64_t c0 = (int64_t) ((xcache.slot_offset(kvg.lo) + G - 1) / G);
                 const int64_t c1 = (int64_t) (xcache.slot_offset(kvg.top) / G);
@@ -11802,8 +11834,13 @@ int main(int argc, char** argv) {
                     if (r.mapped(c))
                         if (const strata::core::VmmChunk h = r.unmap(c)) kvg.spare.push_back(h);
             }
+#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
+            if (!hip_elastic_fix && gave > 0 &&
+                cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+#else
             if (gave > 0 &&
                 cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+#endif
                 std::fprintf(stderr, "strata: the residency table upload failed: %s\n", cudaGetErrorString(cudaGetLastError()));
                 return false;
             }
@@ -13780,6 +13817,9 @@ int main(int argc, char** argv) {
                 if (const auto bc = strata::spec::df2_bypass_config_from_env(); bc.enabled)
                     std::fprintf(stderr, "strata serve: DFlash2 lossless EWMA auto-bypass ON (STRATA_DF2_BYPASS=1, min_tpr=%.2f, consec=%d, probe=%d..%d, alpha=%.2f)\n",
                                  bc.min_tpr, bc.consec, bc.probe_every, bc.probe_max, bc.alpha);
+                if (const auto dc = strata::core::df2_dinkelbach_config_from_env(); dc.enabled)
+                    std::fprintf(stderr, "strata serve: DFlash2 online empirical Dinkelbach window optimizer ON (STRATA_DF2_DINKELBACH=1, min_t=%d, prob_beta=%.2f, greedy_beta=%.2f, causal_prob=1)\n",
+                                 dc.min_t, dc.prob_beta, dc.greedy_beta);
             }
         }
         // the taps of the window just run (rows 0..rows-1), where the drafter reads them: the verifier's own buffer on one card; on a layer split every
@@ -21884,6 +21924,113 @@ int main(int argc, char** argv) {
                     }
                     return true;
                 }
+                // Opt-in: STRATA_PREFILL_YIELD_TOKENS=N / --prefill-yield-tokens N (unset / 0: this block is skipped and
+                // nothing below changes).  Beside decoding writer slots the read goes in sub-pieces of N tokens on the
+                // read's chunk grid (prefill_yield.hpp: the plan's chunk, else the buffers'), and between two sub-pieces
+                // every writer runs exactly ONE decode step - off the pipeline one batch window (batch_step); on the
+                // pipelined groups one window per active group (pump), then the pipeline is drained before the next
+                // sub-piece.  Token-budgeted: no timer.  A BYIELD is taken at a sub-piece end on the grid.  With no
+                // writer decoding (from the start, or once the last one finished) the rest of the read goes on below,
+                // as before.  STRATA_PREFILL_YIELD_TOKENS_EXACT=1: whole grid chunks only (the reader reads the same
+                // chunks as off; the writers' rows never depend on the read) and off where the read lends expert slots.
+                // STRATA_PIPED_CONCURRENT (above) and STRATA_BATCH_CONCURRENT_READ win when they are on.
+                static const int64_t py_tokens = strata::program::prefill_yield::tokens_setting(
+                    o.prefill_yield_tokens, std::getenv("STRATA_PREFILL_YIELD_TOKENS"), std::getenv("STRATA_Q4_ARCH"));
+                if (py_tokens > 0) {
+                    namespace pyr = strata::program::prefill_yield;
+                    static const bool py_exact = pyr::exact_setting(std::getenv("STRATA_PREFILL_YIELD_TOKENS_EXACT"));
+                    pyr::ReadState py_rs;
+                    py_rs.tokens = py_tokens;
+                    py_rs.exact = py_exact;
+                    py_rs.writers = batch_on();
+                    py_rs.text_only = req_imgs.empty();
+                    py_rs.other_concurrent = conc1;
+                    py_rs.lends_experts = !o.no_prefill_borrow;
+                    py_rs.grid = planned ? plan.chunk : C;
+                    const int64_t py_piece = pyr::sub_piece(py_rs);
+                    if (py_piece > 0) {
+                        const int64_t py_a = a0;
+                        const auto py_t0 = Clock::now();
+                        const int64_t py_rows0 = pipe_rows;
+                        int64_t py_pieces = 0, py_rounds = 0, py_stuck = 0;
+                        double py_dec_ms = 0.0;
+                        int64_t q = a0;
+                        while (q < b0) {
+                            const int64_t r = pyr::piece_end(q, b0, py_piece);
+                            if (!run(q, r)) return false;
+                            ++py_pieces;
+                            q = r;
+                            if (q >= b0) break;
+                            int ys = -1;
+                            const bool grid_pt = pyr::on_grid(py_a, q, py_rs.grid);
+                            {   // a BSTOP that came meanwhile ends its slot at its next window; a BYIELD (on the grid) is
+                                // for this read
+                                std::lock_guard<std::mutex> lk(in_mu);
+                                for (auto it = in_lines.begin(); it != in_lines.end();) {
+                                    if (it->rfind("BSTOP ", 0) == 0) {
+                                        const int b = std::atoi(it->c_str() + 6);
+                                        if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
+                                        it = in_lines.erase(it);
+                                    } else if (grid_pt && ys < 0 && it->rfind("BYIELD ", 0) == 0) {
+                                        ys = std::atoi(it->c_str() + 7);
+                                        it = in_lines.erase(it);
+                                    } else {
+                                        ++it;
+                                    }
+                                }
+                            }
+                            if (ys >= 0 && give_way(ys, q, e)) return false;
+                            if (!batch_on()) break;   // the last writer finished: the rest goes on below, as before
+                            const auto td = Clock::now();
+                            in_prompt_read = true;
+                            if (piped) {   // one window per active group, then nothing in flight before the next piece
+                                pyr::PipedRound round(pg.size());
+                                round.start([&](int gi) { return group_active(gi); });
+                                for (bool over = !round.owes_any(); !over;) {
+                                    if (!pump(true)) {
+                                        in_prompt_read = false; batch_fatal = true; e = "a pipelined batch window failed";
+                                        return false;
+                                    }
+                                    over = round.after_pump([&](int gi) { return pg[(size_t) gi].inflight; },
+                                                            [&](int gi) { return group_active(gi); }, pipe_inflight());
+                                }
+                                if (!pipe_drain()) {
+                                    in_prompt_read = false; batch_fatal = true; e = "a pipelined batch window failed";
+                                    return false;
+                                }
+                                if (round.stuck) ++py_stuck;
+                            } else if (!batch_step()) {
+                                in_prompt_read = false; batch_fatal = true; e = "a batch window failed";
+                                return false;
+                            }
+                            in_prompt_read = false;
+                            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - td).count();
+                            ++il_parts;
+                            il_ms += ms;
+                            ++py_rounds;
+                            py_dec_ms += ms;
+                            if (trace) {
+                                std::fprintf(stderr, "strata trace: prefill yield: read to %lld, then one decode step "
+                                                     "(%.1f ms)\n", (long long) q, ms);
+                                std::fflush(stderr);
+                            }
+                        }
+                        if (py_rounds > 0 || py_stuck > 0)   // (a read of one piece had no step to report)
+                            std::fprintf(stderr, "strata batch: prefill yield (%lld-token pieces%s): read %lld tokens in %lld "
+                                                 "pieces in %.0f ms; %lld decode steps between them (%.0f ms%s%s)\n",
+                                         (long long) py_piece, py_exact ? ", exact" : "", (long long) (q - py_a),
+                                         (long long) py_pieces,
+                                         std::chrono::duration<double, std::milli>(Clock::now() - py_t0).count(),
+                                         (long long) py_rounds, py_dec_ms,
+                                         piped ? (", " + std::to_string((long long) (pipe_rows - py_rows0)) + " rows").c_str()
+                                               : "",
+                                         py_stuck > 0 ? (", " + std::to_string((long long) py_stuck) +
+                                                         " rounds where a group could not start").c_str()
+                                                      : "");
+                        if (q >= b0) return true;
+                        a0 = q;   // no writer decodes any more: the rest of the read goes on below, as before
+                    }
+                }
                 // Opt-in (#1906): on the pipelined slot groups a read goes in pieces of STRATA_PIPED_READ_PIECE tokens
                 // (whole chunks).  A piece's end has the pipeline drained, so a waiting shorter request can take
                 // over there (BYIELD); with slots decoding, the groups then decode through the pipeline (pump) for
@@ -23262,12 +23409,26 @@ int main(int argc, char** argv) {
                 df2_deferred = true; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = outv[(size_t) a_];
                 return true;
             };
+            static const bool solo_df2_defer = [] {
+#if defined(STRATA_GPU_METAL)
+                return false;
+#else
+                const char* e = std::getenv("STRATA_SOLO_DF2_DEFER");
+                return !(e != nullptr && e[0] == '0');
+#endif
+            }();
+            int64_t solo_dfr_cnt = 0;
+            df2.clear_deferred();
+            auto flush_solo_df2 = [&](int64_t upto) -> bool {
+                if (!df2.has_deferred()) return true;
+                if (!df2.catch_up(upto, err)) return false;
+                df2.clear_deferred();
+                solo_dfr_cnt = 0;
+                return true;
+            };
             // the next round's drafts from the committed rows' taps (DFlash2), as the CLI loop does
             auto draft_df2 = [&](int a_) -> bool {
-                if (df2.has_deferred()) {
-                    if (!df2.catch_up(p, err)) return false;
-                    df2.clear_deferred();
-                }
+                if (!flush_solo_df2(p)) return false;
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                 float pp[strata::core::Dflash2Drafter::kDrafts];
                 const float* tp = df2_win_taps(a_ + 1, err);
@@ -23293,20 +23454,19 @@ int main(int argc, char** argv) {
             // STRATA_DF2_BYPASS: defer committed rows' taps to pinned host RAM (zero drafter GPU kernels);
             // catch_up replays them in batch on the next probe round or at request end.
             auto defer_df2_rows = [&](int a_) -> bool {
+                if (solo_dfr_cnt + (a_ + 1) > 2000 && !flush_solo_df2(p)) return false;
                 for (int i = 0; i <= a_; ++i) {
                     float* dst = df2.defer_rows(p + i, 1, err);
                     if (dst == nullptr) {
                         err.clear();
-                        if (df2.has_deferred()) {
-                            if (!df2.catch_up(p, err)) return false;
-                            df2.clear_deferred();
-                        }
+                        if (!flush_solo_df2(p)) return false;
                         const float* tp = df2_win_taps(a_ + 1, err);
                         if (tp == nullptr || !df2.context_async(tp, a_ + 1, p, err)) return false;
                         keep_pending = true;
                         break;
                     }
                     if (!ver.gather_taps_host(dst, i, 1, err)) return false;
+                    ++solo_dfr_cnt;
                 }
                 if (ss.ple.ready() && ss.ple.table != nullptr) {
                     int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
@@ -23324,6 +23484,14 @@ int main(int argc, char** argv) {
             strata::spec::Df2BypassState df2_bypass;
 #if defined(STRATA_HAVE_DFLASH2)
             if (req_df2 && !gated_proposal) df2_bypass.reset(strata::spec::df2_bypass_config_from_env());
+            static strata::core::Df2Dinkelbach srv_dink;
+            static bool srv_dink_inited = false;
+            if (!srv_dink_inited) {
+                srv_dink.reset(strata::core::df2_dinkelbach_config_from_env());
+                srv_dink_inited = true;
+            }
+            int64_t srv_dink_hist[strata::core::Df2Dinkelbach::kMaxW + 1] = {};
+            int64_t srv_dink_rounds = 0;
 #endif
             if (df2_trace != nullptr) std::fprintf(df2_trace, "# request prompt %lld df2 %d spec %d\n", (long long) n, req_df2 ? 1 : 0, S_mtp);
             while (!pl_ran && !cancelled && produced_n < cap_now()) {
@@ -23338,20 +23506,38 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
                 if (df2_deferred) {   // the draft skipped for a long lookup match: the lookup if the policy takes it, else the draft now (same taps and rows)
                     df2_deferred = false;
-                    if (df2.has_deferred()) {
-                        if (!df2.catch_up(dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
-                        df2.clear_deferred();
-                    }
                     const int kd = sfx.propose(S_look - 1, sbuf.data());
                     const int md = sfx.last_match();
                     const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
                     if (kd > 0 && pk.lookup) {
                         dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
-                        if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                        if (solo_df2_defer && n_stages == 1) {
+                            if (solo_dfr_cnt + dfr_n > 2000 && !flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                            const int off0 = (int) (dfr_pos % strata::core::Dflash2Drafter::kRing2048);
+                            const int n1 = std::min(dfr_n, strata::core::Dflash2Drafter::kRing2048 - off0);
+                            float* dst1 = df2.defer_rows(dfr_pos, n1, err);
+                            if (dst1 == nullptr) {
+                                err.clear();
+                                if (!flush_solo_df2(dfr_pos) || !df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                            } else {
+                                if (!ver.gather_taps_host(dst1, 0, n1, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                                if (n1 < dfr_n) {
+                                    float* dst2 = df2.defer_rows(dfr_pos + n1, dfr_n - n1, err);
+                                    if (dst2 == nullptr || !ver.gather_taps_host(dst2, n1, dfr_n - n1, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                                }
+                                solo_dfr_cnt += dfr_n;
+                            }
+                        } else {
+                            if (!flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                            const float* tp_dfr = df2_win_taps(dfr_n, err);
+                            if (tp_dfr == nullptr || !df2.context(tp_dfr, dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                        }
                     } else {
+                        if (!flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                         float pp[strata::core::Dflash2Drafter::kDrafts];
-                        if (!df2.draft(ver.tap_dev(), dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                        const float* tp_dfr = df2_win_taps(dfr_n, err);
+                        if (tp_dfr == nullptr || !df2.draft(tp_dfr, dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                     }
                 }
@@ -23382,6 +23568,15 @@ int main(int argc, char** argv) {
                             wr.draft_conf = strata::core::Dflash2Drafter::prob_conf_override();
 #endif
                         T = strata::spec::choose_window(wr);
+#if defined(STRATA_HAVE_DFLASH2)
+                        // STRATA_DF2_DINKELBACH=1 (opt-in, default 0): online empirical Dinkelbach window optimizer
+                        // across w in [1..8] (strict causal stopping under STRATA_DF2_PROB=1 for 100% BV=0/1 exactness).
+                        if (req_df2 && draft_avail && !first_window && !dfr_lookup && srv_dink.enabled()) {
+                            const int dink_cap = (int) std::min<int64_t>(std::min<int>(S_mtp, (int) drafts.size() + 1), o.max_context - p);
+                            if (dink_cap >= 1)
+                                T = srv_dink.choose_T(p, dprob.data(), dink_cap, df2.prob(), df2_bypass.is_probe());
+                        }
+#endif
                     }
                     if (first_window) T = merge_T > 0 ? merge_T : 1;
                     // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
@@ -23830,10 +24025,7 @@ int main(int argc, char** argv) {
                 // leave a hole of a + 1 positions behind it, which a later turn that resumes after this one finds blank (and cannot rebuild). Update them now.
                 static const bool df2_end_update = std::getenv("STRATA_DF2_END_UPDATE") == nullptr || std::getenv("STRATA_DF2_END_UPDATE")[0] != '0';   // =0: the pre-fix behaviour (diagnostics)
                 if (df2_end_update && use_df2 && req_df2 && !merged && (eos || produced_n >= cap_now())) {
-                    if (df2.has_deferred()) {
-                        if (!df2.catch_up(p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
-                        df2.clear_deferred();
-                    }
+                    if (!flush_solo_df2(p)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                     const float* tp_end = df2_win_taps(a + 1, err);   // (on a layer split: every stage's taps gathered onto the drafter's card)
                     if (tp_end == nullptr || !df2.context(tp_end, a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                 }
@@ -23843,6 +24035,9 @@ int main(int argc, char** argv) {
                                                 ? df2_bypass.on_round_committed(was_df2_spec, a)
                                                 : false;
                 const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
+#if defined(STRATA_HAVE_DFLASH2)
+                const bool srv_had_df2_defer = req_df2 && df2.has_deferred();
+#endif
                 const bool drafted = !draft_on || eos || produced_n >= cap_now() ||
                                      (req_df2 ? (df2_skip_draft ? defer_df2_rows(a) : ((!merged && defer_df2(a)) || draft_df2(a)))
                                               : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
@@ -23852,6 +24047,20 @@ int main(int argc, char** argv) {
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
                     dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (req_df2 && srv_dink.enabled() && timed_round && !merged && !from_sfx && !df2_bypass_round && !win_forced && chain_n == 0) {
+                        const double win_verify_ms = msd(tw0, tw2);
+                        const double win_draft_ms = msd(tw2, tw3);
+                        const bool ran_df2_draft = draft_on && !eos && produced_n < cap_now() && !df2_skip_draft && !df2_deferred && !srv_had_df2_defer;
+                        srv_dink.observe_latency(p, T_mtp, win_verify_ms, ran_df2_draft ? win_draft_ms : 0.0);
+                        if (T_mtp >= 2 && !eos && produced_n < cap_now())
+                            srv_dink.observe_outcome(T_mtp, a, dwin_s.data(), df2_prob_now);
+                        if (T_mtp >= 1 && T_mtp <= strata::core::Df2Dinkelbach::kMaxW) {
+                            ++srv_dink_hist[T_mtp];
+                            ++srv_dink_rounds;
+                        }
+                    }
+#endif
                 }
                 pcie_auto_step(req_pcie_frac);   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
                 if (adapt_thr.joinable()) {
@@ -23936,12 +24145,27 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 df2.clear_deferred();
+                solo_dfr_cnt = 0;
+            }
+            if (use_df2 && req_df2 && df2_deferred) {
+                df2_deferred = false;
+                if (std::strcmp(finish, "nonfinite") != 0) {
+                    const float* tp_dfr = df2_win_taps(dfr_n, err);
+                    if (tp_dfr == nullptr || !df2.context(tp_dfr, dfr_n, dfr_pos, err)) {
+                        std::printf("ERR %s\n", err.c_str());
+                        return 1;
+                    }
+                }
             }
             if ((dec_timing || df2_bypass.cfg.log) && df2_bypass.total_bypassed > 0)
                 std::fprintf(stderr, "strata df2_bypass: bypassed=%lld probes=%lld probe_hits=%lld entries=%lld (tokens=%lld rounds=%lld)\n",
                              (long long) df2_bypass.total_bypassed, (long long) df2_bypass.total_probes,
                              (long long) df2_bypass.total_probe_hits, (long long) df2_bypass.total_entries,
                              (long long) produced_n, (long long) (rounds - rounds_at_start));
+            if (req_df2 && srv_dink.enabled() && (dec_timing || srv_dink.cfg().log) && srv_dink_rounds > 0)
+                std::fprintf(stderr, "strata df2_dinkelbach: %s (tokens=%lld rounds=%lld)\n",
+                             srv_dink.summary(p, df2.prob(), srv_dink_hist).c_str(),
+                             (long long) produced_n, (long long) srv_dink_rounds);
 #endif
             const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
             dc_last_end = Clock::now();   // the busy run goes on when the next request starts within CostLearner::kIdleS of this
@@ -24634,17 +24858,33 @@ int main(int argc, char** argv) {
             if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
                 // KV streaming, cumulative over the process: blocks the selections named vs blocks read from RAM
                 // (this device's owned ordinals; a split's other stages hold theirs)
-                uint64_t miss = 0, look = 0;
+                // [Q4-13 P1: Early KV Prefetch]
+                uint64_t miss = 0, look = 0, pf_miss = 0, pf_look = 0, pf_calls = 0;
                 bool over = false;
                 for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
                     const strata::kernels::KvStreamCounters c =
                         strata::kernels::kv_stream_counters(ss.qsa_states[ss.qsa_ord0 + j].map);
                     miss += c.misses; look += c.lookups; over = over || c.overflow;
+                    pf_miss += c.pf_misses; pf_look += c.pf_lookups; pf_calls += c.pf_calls;
                 }
-                std::fprintf(stderr, "strata serve: KV streaming: %.2f%% of %llu block reads hit VRAM, %.1f MiB read "
-                                     "from RAM%s\n", look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
-                             (unsigned long long) look, (double) miss * 4224.0 / 1048576.0,
-                             over ? " - OVERFLOW (too few resident cells)" : "");
+                const double blk_mib = (double) strata::kernels::kv_block_bytes(
+                    strata::core::qsa_shapes(g), strata::core::qsa_kv_format(ss.qsa_states[ss.qsa_primary()])) / 1048576.0;
+                if (pf_calls > 0) {
+                    std::fprintf(stderr, "strata serve: KV streaming: %.2f%% of %llu block reads hit VRAM, %llu misses "
+                                         "(%.1f MiB read from RAM); early pf: %llu blocks (%.1f MiB, %llu lookups)%s\n",
+                                 look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
+                                 (unsigned long long) look, (unsigned long long) miss, (double) miss * blk_mib,
+                                 (unsigned long long) pf_miss, (double) pf_miss * blk_mib,
+                                 (unsigned long long) pf_look,
+                                 over ? " - OVERFLOW (too few resident cells)" : "");
+                } else {
+                    std::fprintf(stderr, "strata serve: KV streaming: %.2f%% of %llu block reads hit VRAM, %llu misses "
+                                         "(%.1f MiB read from RAM)%s\n",
+                                 look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
+                                 (unsigned long long) look, (unsigned long long) miss, (double) miss * blk_mib,
+                                 over ? " - OVERFLOW (too few resident cells)" : "");
+                }
+                // [/Q4-13 P1: Early KV Prefetch]
             }
             if (sfx_windows > 0)
                 std::fprintf(stderr, "strata serve: suffix drafts: %lld windows, %lld of %lld drafts accepted\n",
@@ -25699,6 +25939,12 @@ int main(int argc, char** argv) {
                 }
             }).detach();
         }
+#if defined(STRATA_HAVE_DFLASH2)
+        strata::core::Df2Dinkelbach cli_dink;
+        cli_dink.reset(strata::core::df2_dinkelbach_config_from_env());
+        int64_t cli_dink_hist[strata::core::Df2Dinkelbach::kMaxW + 1] = {};
+        int64_t cli_dink_rounds = 0;
+#endif
         // DFlash2 with a long suffix match: the draft of the next round is deferred (spec/window_rule.hpp)
 #if defined(STRATA_GPU_METAL)
         const int df2_skip_min = strata::spec::df2_lookup_skip_min(8);
@@ -25710,6 +25956,25 @@ int main(int argc, char** argv) {
         int dfr_n = 0;
         int64_t dfr_pos = 0;
         int32_t dfr_anchor = 0;
+#if defined(STRATA_HAVE_DFLASH2)
+        static const bool cli_solo_df2_defer = [] {
+#if defined(STRATA_GPU_METAL)
+            return false;
+#else
+            const char* e = std::getenv("STRATA_SOLO_DF2_DEFER");
+            return !(e != nullptr && e[0] == '0');
+#endif
+        }();
+        int64_t cli_dfr_cnt = 0;
+        if (use_df2) df2.clear_deferred();
+        auto flush_cli_df2 = [&](int64_t upto) -> bool {
+            if (!df2.has_deferred()) return true;
+            if (!df2.catch_up(upto, err)) return false;
+            df2.clear_deferred();
+            cli_dfr_cnt = 0;
+            return true;
+        };
+#endif
         // the next round's drafts after a commit: the MTP chain, or the DFlash2 block from the committed rows' taps
         auto draft_next = [&](int T_, int a_) -> bool {
 #if defined(STRATA_HAVE_DFLASH2)
@@ -25721,6 +25986,7 @@ int main(int argc, char** argv) {
                         return true;
                     }
                 }
+                if (!flush_cli_df2(p)) return false;
                 static const bool wait_commit_first = std::getenv("STRATA_DF2_WAITCOMMIT") != nullptr;   // measurement: no overlap with the async commit
                 if (wait_commit_first && !ver.wait_commit(err)) return false;
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
@@ -25768,8 +26034,28 @@ int main(int argc, char** argv) {
                 const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
                 if (kd > 0 && pk.lookup) {
                     dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
-                    if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
+                    if (cli_solo_df2_defer) {
+                        if (cli_dfr_cnt + dfr_n > 2000 && !flush_cli_df2(dfr_pos)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
+                        const int off0 = (int) (dfr_pos % strata::core::Dflash2Drafter::kRing2048);
+                        const int n1 = std::min(dfr_n, strata::core::Dflash2Drafter::kRing2048 - off0);
+                        float* dst1 = df2.defer_rows(dfr_pos, n1, err);
+                        if (dst1 == nullptr) {
+                            err.clear();
+                            if (!flush_cli_df2(dfr_pos) || !df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
+                        } else {
+                            if (!ver.gather_taps_host(dst1, 0, n1, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
+                            if (n1 < dfr_n) {
+                                float* dst2 = df2.defer_rows(dfr_pos + n1, dfr_n - n1, err);
+                                if (dst2 == nullptr || !ver.gather_taps_host(dst2, n1, dfr_n - n1, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
+                            }
+                            cli_dfr_cnt += dfr_n;
+                        }
+                    } else {
+                        if (!flush_cli_df2(dfr_pos)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
+                        if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
+                    }
                 } else {
+                    if (!flush_cli_df2(dfr_pos)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
                     int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                     float pp[strata::core::Dflash2Drafter::kDrafts];
                     if (!df2.draft(ver.tap_dev(), dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
@@ -25805,6 +26091,13 @@ int main(int argc, char** argv) {
                     wr.draft_conf = strata::core::Dflash2Drafter::prob_conf_override();
 #endif
                 T = strata::spec::choose_window(wr);
+#if defined(STRATA_HAVE_DFLASH2)
+                if (spec_uses_df2 && draft_on && !first_window && !dfr_lookup && cli_dink.enabled() && t_cycle.empty()) {
+                    const int dink_cap = (int) std::min<int64_t>(std::min<int>(S_mtp, (int) drafts.size() + 1), o.max_context - p);
+                    if (dink_cap >= 1)
+                        T = cli_dink.choose_T(p, dprob.data(), dink_cap, df2.prob());
+                }
+#endif
             }
             if (first_window) T = 1;
             std::copy(dprob.begin(), dprob.begin() + (std::ptrdiff_t) o.spec, dwin.begin());
@@ -26001,13 +26294,32 @@ int main(int argc, char** argv) {
             }
             generation = {};
             const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
+#if defined(STRATA_HAVE_DFLASH2)
+            const bool cli_had_df2_defer = spec_uses_df2 && df2.has_deferred();
+#endif
+            const Clock::time_point t_pre_draft = Clock::now();
             const bool drafted = !draft_on || (int64_t) produced.size() >= max_new || draft_next(T, a);
+            const Clock::time_point t_post_draft = Clock::now();
             if (adapt_thr.joinable()) adapt_thr.join();
             if (!adapt_ok) return 1;
             if (!drafted) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                 return 1;
             }
+#if defined(STRATA_HAVE_DFLASH2)
+            if (spec_uses_df2 && cli_dink.enabled() && timed_round && !from_sfx && chain_n == 0 && t_cycle.empty()) {
+                const double cli_v_ms = std::chrono::duration<double, std::milli>(t_pre_draft - t0).count();
+                const double cli_d_ms = std::chrono::duration<double, std::milli>(t_post_draft - t_pre_draft).count();
+                const bool ran_cli_df2_draft = draft_on && !eos && (int64_t) produced.size() < max_new && !df2_deferred && !cli_had_df2_defer;
+                cli_dink.observe_latency(p, T_mtp, cli_v_ms, ran_cli_df2_draft ? cli_d_ms : 0.0);
+                if (T_mtp >= 2 && !eos && (int64_t) produced.size() < max_new)
+                    cli_dink.observe_outcome(T_mtp, a, dwin.data(), df2_prob_cli);
+                if (T_mtp >= 1 && T_mtp <= strata::core::Df2Dinkelbach::kMaxW) {
+                    ++cli_dink_hist[T_mtp];
+                    ++cli_dink_rounds;
+                }
+            }
+#endif
             x = outv[(size_t) a];
             p += a + 1;
             const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
@@ -26036,6 +26348,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+#if defined(STRATA_HAVE_DFLASH2)
+        if (use_df2 && df2.has_deferred()) { df2.clear_deferred(); cli_dfr_cnt = 0; }
+#endif
         if (hashes != nullptr) std::fclose(hashes);
         if (spec_trace != nullptr) std::fclose(spec_trace);
         std::printf("%-24s %lld rounds of %d, drafts accepted %lld of %lld (%.3f), %.2f tokens per round\n",
@@ -26045,11 +26360,21 @@ int main(int argc, char** argv) {
         if (!follow.empty())
             std::printf("%-24s %lld of %lld emitted tokens differ from the argmax\n", "follow",
                         (long long) follow_differ, (long long) follow_emitted);
-        if (o.spec_min_p > 0.0 || o.draft_conf > 0.0 || spec_cost) {   // (any rule that sets the width)
+        if (o.spec_min_p > 0.0 || o.draft_conf > 0.0 || spec_cost
+#if defined(STRATA_HAVE_DFLASH2)
+            || (spec_uses_df2 && cli_dink.enabled())
+#endif
+        ) {   // (any rule that sets the width)
             std::printf("%-24s", "window sizes");
             for (size_t i = 1; i < window_hist.size(); ++i) std::printf(" T%zu:%lld", i, (long long) window_hist[i]);
             std::printf("  (min draft probability %.2f, draft-conf %.2f, cost rule %d)\n", o.spec_min_p, o.draft_conf, spec_cost ? 1 : 0);
         }
+#if defined(STRATA_HAVE_DFLASH2)
+        if (spec_uses_df2 && cli_dink.enabled() && cli_dink.cfg().log && cli_dink_rounds > 0)
+            std::fprintf(stderr, "strata df2_dinkelbach: %s (tokens=%zu rounds=%lld)\n",
+                         cli_dink.summary(p, df2.prob(), cli_dink_hist).c_str(),
+                         produced.size(), (long long) cli_dink_rounds);
+#endif
         if (ver.spec_windows > 0)   // STRATA_SPEC_PROB: windows judged against the MTP's q lists (only an MTP-drawn window should be)
             std::printf("%-24s %lld windows judged against q lists (source: %s)\n", "probabilistic accept", (long long) ver.spec_windows,
                         spec_uses_df2 ? "DFlash2" : "MTP");
@@ -26158,6 +26483,35 @@ int main(int argc, char** argv) {
             std::printf("%-24s %.3f ms/round drafting (%lld rounds), MTP prompt %.1f ms, %.0f MiB of VRAM\n", "mtp",
                         mtp.ms_draft / (double) mtp.rounds, (long long) mtp.rounds, mtp.ms_prefill,
                         (double) mtp.vram_bytes() / 1048576.0);
+        // [Q4-13 P1: Early KV Prefetch]
+        if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
+            uint64_t miss = 0, look = 0, pf_miss = 0, pf_look = 0, pf_calls = 0;
+            bool over = false;
+            for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+                const strata::kernels::KvStreamCounters c =
+                    strata::kernels::kv_stream_counters(ss.qsa_states[ss.qsa_ord0 + j].map);
+                miss += c.misses; look += c.lookups; over = over || c.overflow;
+                pf_miss += c.pf_misses; pf_look += c.pf_lookups; pf_calls += c.pf_calls;
+            }
+            const double blk_mib = (double) strata::kernels::kv_block_bytes(
+                strata::core::qsa_shapes(g), strata::core::qsa_kv_format(ss.qsa_states[ss.qsa_primary()])) / 1048576.0;
+            if (pf_calls > 0) {
+                std::printf("%-24s %.2f%% of %llu block reads hit VRAM, %llu misses (%.1f MiB); early pf: %llu blocks "
+                            "(%.1f MiB, %llu lookups)%s\n",
+                            "kv streaming",
+                            look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
+                            (unsigned long long) look, (unsigned long long) miss, (double) miss * blk_mib,
+                            (unsigned long long) pf_miss, (double) pf_miss * blk_mib, (unsigned long long) pf_look,
+                            over ? " - OVERFLOW" : "");
+            } else {
+                std::printf("%-24s %.2f%% of %llu block reads hit VRAM, %llu misses (%.1f MiB)%s\n",
+                            "kv streaming",
+                            look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
+                            (unsigned long long) look, (unsigned long long) miss, (double) miss * blk_mib,
+                            over ? " - OVERFLOW" : "");
+            }
+        }
+        // [/Q4-13 P1: Early KV Prefetch]
     }
 
     if (dump != nullptr && std::fclose(dump) != 0) {

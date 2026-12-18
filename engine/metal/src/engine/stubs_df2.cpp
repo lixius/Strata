@@ -3,6 +3,7 @@
 // metal/src/engine/window.cpp, which writes the taps itself (dflash2.inc).  They exist so the shared host files link.
 
 #include "strata/kernels/dflash2.hpp"
+#include "strata/prefill/kernels.hpp"
 
 namespace strata::metal_engine { void missing(const char* name); }
 
@@ -14,3 +15,18 @@ void df2_tap_rows(const float*, float*, int64_t, int64_t, int, int, void*) {
     strata::metal_engine::missing("strata::kernels::df2_tap_rows");
 }
 }  // namespace strata::kernels
+
+namespace strata::prefill {
+void df2_tap_rows_bf16(const uint16_t*, float*, int64_t, int64_t, int, void*) {
+    strata::metal_engine::missing("strata::prefill::df2_tap_rows_bf16");
+}
+void df2_tap_rows_strided_bf16(const uint16_t*, float*, int64_t, int64_t, int, int64_t, void*) {
+    strata::metal_engine::missing("strata::prefill::df2_tap_rows_strided_bf16");
+}
+void df2_tap_rows_f16(const uint16_t*, float*, int64_t, int64_t, int, void*) {
+    strata::metal_engine::missing("strata::prefill::df2_tap_rows_f16");
+}
+void df2_tap_rows_strided_f16(const uint16_t*, float*, int64_t, int64_t, int, int64_t, void*) {
+    strata::metal_engine::missing("strata::prefill::df2_tap_rows_strided_f16");
+}
+}  // namespace strata::prefill

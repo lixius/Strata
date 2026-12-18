@@ -700,6 +700,20 @@ private:
     // fork b063c13 (STRATA_SIDE_MIXER=2): a second branch for the GDN gate projection and the QSA queries' chain
     cudaStream_t side2_ = nullptr;
     cudaEvent_t pfork_ = nullptr, pjoin_ = nullptr;
+    // [Q4-13 P1: Early KV Prefetch]
+    // Graph-capturable speculative async KV prefetch for streamed QSA layers (kv_mode == 1).
+    // Opt-out: STRATA_KV_EARLY_PF=0. Knobs: STRATA_KV_EARLY_LEAD, STRATA_KV_EARLY_HC,
+    // STRATA_KV_EARLY_ROWS, STRATA_KV_EARLY_MEAN, STRATA_KV_EARLY_MAX_MISS, STRATA_KV_EARLY_MIN_POS.
+    bool kv_pf_on_ = false;
+    int kv_pf_lead_ = 1;
+    int kv_pf_hc_ = 0;
+    int kv_pf_rows_ = 0;
+    int kv_pf_mean_ = 0;
+    int64_t kv_pf_max_miss_ = 512;
+    int64_t kv_pf_min_pos_ = -1;   // -1 = auto min(n_slots, n_blocks) * page_size (fast-exit <=kv_resident)
+    cudaStream_t kv_pf_stream_ = nullptr;
+    cudaEvent_t kv_pf_fork_ = nullptr, kv_pf_idx_done_ = nullptr, kv_pf_join_ = nullptr;
+    // [/Q4-13 P1: Early KV Prefetch]
     bool capture_oom_ = false;          // the last capture's instantiate found no VRAM (prepare)
     cudaGraphExec_t commit_exec_ = nullptr;
 
@@ -794,6 +808,11 @@ private:
     float* tail_snap_ = nullptr;                              // per QSA layer
     int32_t* sel_ = nullptr;
     int32_t* topk_scratch_ = nullptr;   // qsa_block_topk_long's multi-CTA exchange (STRATA_SELECT_LONG=1 only)
+    // [Q4-13 P1: Early KV Prefetch] pre-allocated in Verifier::init() (zero allocs during graph capture)
+    float *pf_R_ = nullptr, *pf_mixed_ = nullptr, *pf_lo_ = nullptr, *pf_rs_ = nullptr, *pf_xn_ = nullptr;
+    float *pf_qidx_ = nullptr, *pf_scores_ = nullptr;
+    int32_t *pf_step_ = nullptr, *pf_sel_ = nullptr;
+    // [/Q4-13 P1: Early KV Prefetch]
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *hit_out_ = nullptr;
     int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *hit_count_ = nullptr;
     int32_t* plan_ = nullptr;                                     // device copy of the plan block

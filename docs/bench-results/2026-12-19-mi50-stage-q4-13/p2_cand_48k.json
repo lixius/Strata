@@ -1,0 +1,85 @@
+{
+  "pair1_t10": {
+    "wall_s": 3.8528235820122063,
+    "total_completion_tokens": 768,
+    "agg_tok_s": 199.33432809786171,
+    "reqs": [
+      {
+        "wall_s": 3.5045476579107344,
+        "prompt_tokens": 36,
+        "completion_tokens": 384,
+        "text_head": "The user wants a complete Python asyncio worker pool with backpressure and graceful shutdown. Let me write a well-designed, production-quality implementation.\n\nKey requirements:\n1. Worker pool with asyncio\n2. Backpressure — bounded queue so"
+      },
+      {
+        "wall_s": 3.85048971301876,
+        "prompt_tokens": 36,
+        "completion_tokens": 384,
+        "text_head": "The user asks for an explanation of the mathematical intuition behind FlashAttention and online softmax rescaling. This is a technical ML/systems question. I should give a thorough, well-structured explanation covering:\n\n1. The problem: att"
+      }
+    ],
+    "texts": []
+  },
+  "pair2_t10": {
+    "wall_s": 4.2218508899677545,
+    "total_completion_tokens": 768,
+    "agg_tok_s": 181.91073536608627,
+    "reqs": [
+      {
+        "wall_s": 3.8396281800232828,
+        "prompt_tokens": 43,
+        "completion_tokens": 384,
+        "text_head": "The user wants a lock-free ring buffer in C++20 with acquire-release ordering and explanation of every barrier. Let me write a correct, well-designed SPSC (single-producer single-consumer) ring buffer — that's the classic lock-free one. I c"
+      },
+      {
+        "wall_s": 4.221136106876656,
+        "prompt_tokens": 42,
+        "completion_tokens": 384,
+        "text_head": "The user asks a technical comparison question. No tools needed, just a solid technical answer. Keep it focused and reasonably concise but thorough enough. Use prose plus a comparison. Avoid excessive headers? The instructions say use markdo"
+      }
+    ],
+    "texts": []
+  },
+  "pair3_greedy": {
+    "wall_s": 2.341086498927325,
+    "total_completion_tokens": 512,
+    "agg_tok_s": 218.7018720729012,
+    "reqs": [
+      {
+        "wall_s": 2.340672798920423,
+        "prompt_tokens": 44,
+        "completion_tokens": 256,
+        "text_head": "The user asks about architectural differences between GCN5 (gfx906, i.e., Vega-based GCN 5th generation) and RDNA3 (gfx1100) wave execution. This is a technical GPU architecture question. Let me give a thorough, accurate answer.\n\nKey facts:"
+      },
+      {
+        "wall_s": 2.0723847860936075,
+        "prompt_tokens": 39,
+        "completion_tokens": 256,
+        "text_head": "The user wants a derivation of time and space complexity of merge sort and heapsort, step by step. I should give a rigorous derivation: recurrences, master theorem / recursion tree, and space analysis (auxiliary space, recursion stack). Als"
+      }
+    ],
+    "texts": [
+      "The user asks about architectural differences between GCN5 (gfx906, i.e., Vega-based GCN 5th generation) and RDNA3 (gfx1100) wave execution. This is a technical GPU architecture question. Let me give a thorough, accurate answer.\n\nKey facts:\n\n**GCN5 (gfx906) — Vega 10/20, Fiji-ish lineage:**\n- Wavefront size: 64 threads (wave64)\n- SIMD: 16-wide SIMD units, 4 SIMDs per CU, each executing a wave64 over 4 cycles\n- VGPR file: 2560 VGPRs per SIMD (40960 per CU), 256 architectural VGPRs per lane\n- LDS: 64KB per CU\n- Occupancy: up to 40 waves per CU (10 per SIMD)\n- Scalarizer: GCN5 introduced the scalarizer (SALU scalarization of VALU ops) — actually GCN introduced scalarizer in GCN3? The scalarizer was introduced with... Let me recall. The \"scalarizer\" optimization in the compiler was introduced around gfx9/GCN",
+      "The user wants a derivation of time and space complexity of merge sort and heapsort, step by step. I should give a rigorous derivation: recurrences, master theorem / recursion tree, and space analysis (auxiliary space, recursion stack). Also discuss stability, in-place variants, etc.\n\nLet me structure:\n\n1. Merge sort\n   - Algorithm description\n   - Time recurrence: T(n) = 2T(n/2) + Θ(n)\n   - Solve by recursion tree, substitution, master theorem\n   - Best/worst/average all Θ(n log n)\n   - Space: auxiliary array of size n → Θ(n); plus recursion stack depth log n → Θ(log n). Total Θ(n).\n   - Note: in-place merge sort variants, but standard is Θ(n).\n   - Also count comparisons: ~n log n - n + 1 worst case; merges.\n\n2. Heapsort\n   - Algorithm: build heap, extract max n-1 times\n   - Build heap cost: sum over heights: Σ_{h=0}^{log n} (n/2^{h+1}) * O(h) = O(n) — derive carefully.\n   - Extract phase: Σ"
+    ]
+  },
+  "pair4_42k_t10": {
+    "wall_s": 53.832052796846256,
+    "total_completion_tokens": 512,
+    "agg_tok_s": 9.511062153475883,
+    "reqs": [
+      {
+        "wall_s": 44.41110562789254,
+        "prompt_tokens": 46344,
+        "completion_tokens": 256,
+        "text_head": "The user asks to explain memory hierarchy tradeoffs mentioned in the text. The text contains 5 recurring themes (A–E). I should explain the memory hierarchy tradeoffs in each, and possibly note that the document is highly repetitive (same f"
+      },
+      {
+        "wall_s": 53.830008591059595,
+        "prompt_tokens": 46343,
+        "completion_tokens": 256,
+        "text_head": "The user asks to explain the caching and speculative decoding tradeoffs mentioned in the sections. I should draw on Section 4/9/etc (P2SLOTB-E, persistent conversation caches) and Section 2/7 (P2SLOTB-C, speculative decoding), plus relate t"
+      }
+    ],
+    "texts": []
+  }
+}

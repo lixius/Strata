@@ -103,17 +103,20 @@ cmd_build() {
 }
 
 restore_prod_remote() {
-  local model_env=""
+  local extra_env=""
   if [[ -n "${MODEL:-}" ]]; then
-    model_env="MODEL=$(printf '%q' "$MODEL") "
+    extra_env+="MODEL=$(printf '%q' "$MODEL") "
   fi
-  info "Restoring production :8082 (--preset q5-prod -d${MODEL:+, MODEL=$MODEL}) ..."
+  if [[ -n "${PLE_MODE:-}" ]]; then
+    extra_env+="PLE_MODE=$(printf '%q' "$PLE_MODE") "
+  fi
+  info "Restoring production :8082 (--preset q5-prod -d${MODEL:+, MODEL=$MODEL}${PLE_MODE:+, PLE_MODE=$PLE_MODE}) ..."
   rssh "
     set -e
     '$REMOTE_REPO/deploy/mi50/strata-qwen4-35b.sh' stop -p 8089 >/dev/null 2>&1 || true
-    ${model_env}'$REMOTE_REPO/deploy/mi50/strata-qwen4-35b.sh' --preset q5-prod -d
+    ${extra_env}'$REMOTE_REPO/deploy/mi50/strata-qwen4-35b.sh' --preset q5-prod -d
     curl -fsS http://127.0.0.1:8082/health; echo ''
-    tail -n 60 '$REMOTE_ROOT/run/qwen4-35b-prod-engine.log' | grep -E 'engine started:|64-row SoA|Split-Nibble|conversation cache: SSD tier|adopted|VRAM free' | tail -n 8 || true
+    tail -n 60 '$REMOTE_ROOT/run/qwen4-35b-prod-engine.log' | grep -E 'engine started:|STRATA_NATIVE_DENSE_ARENA|64-row SoA|Split-Nibble|PLE table locked|KV streaming:|conversation cache: SSD tier|adopted|VRAM free' | tail -n 10 || true
   "
   ok "Production :8082 restored and healthy."
 }
