@@ -3695,6 +3695,9 @@ __global__ void __launch_bounds__(256, 2) gr_down_silu_inj_gfx906_kernel(
     }
 }
 #endif
+#if defined(STRATA_HIP_GFX906)
+#include "../kernels/cuda/gfx906_prefill_hc.cuh"
+#endif
 #if !defined(__HIPCC__)
 // S23 on CUDA (sm_80+; opt-in STRATA_HC_UPMIX=1, see hc_upmix in prefill.cpp): the hyper-connection read's up
 // projection (lo16 x w_up^T, BF16 in, FP32 accumulate over K = 320) with gr_mix_r as its epilogue, so `gated`
@@ -3990,6 +3993,25 @@ bool gr_down_silu_inj(const uint16_t* xn16, const uint16_t* w_down, const uint16
     return false;
 #endif
 }
+#if defined(STRATA_HIP_GFX906)
+bool gr_norm_down_silu_gfx906_available() {
+    return pf906_hc::is_gfx906_device();
+}
+bool gr_norm_rs_inject_gfx906(const float* R, const float* w_norm, const uint16_t* w_inj, float eps,
+                              float* rs, float* inj, int64_t T, void* stream) {
+    return pf906_hc::launch_gr_norm_rs_inject(R, w_norm, w_inj, eps, rs, inj, T, stream);
+}
+bool gr_write_norm_rs_inject_gfx906(float* R, const float* bo, const float* inj_cur, int64_t inj_ld,
+                                    const float* w_norm_next, const uint16_t* w_inj_next, float eps,
+                                    float* rs, float* inj_next, int64_t T, void* stream) {
+    return pf906_hc::launch_gr_write_norm_rs_inject(R, bo, inj_cur, inj_ld, w_norm_next, w_inj_next,
+                                                    eps, rs, inj_next, T, stream);
+}
+bool gr_norm_down_silu_gfx906(const float* R, const float* rs, const float* w_norm, const void* w_down,
+                              bool is_q8_soa64, uint16_t* lo16, int64_t T, void* stream) {
+    return pf906_hc::launch_gr_norm_down_silu(R, rs, w_norm, w_down, is_q8_soa64, lo16, T, stream);
+}
+#endif
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img) {
     gr_write_norm_rs_kernel<<<(unsigned) (T * HC), 256, 0, (cudaStream_t) stream>>>(R, bo, inj, inj_ld, w_norm_next, eps,
