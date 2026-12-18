@@ -65,15 +65,23 @@ public:
     static const uint16_t* hc_bf16_view(const WeightRef& w, void* stream, int slot, int cls);
     static void hc_bf16_release(void* stream, int slot, int cls);
     uint64_t weight_bytes() const { return bytes_; }
-    /// What the device lost to `load`: each matrix rounded up to the granule `cudaMalloc` backs it with.
+    /// What the device lost to `load`: the contiguous slab rounded up to the driver granule (or, when
+    /// disabled / fallen back, each matrix rounded up to the granule `cudaMalloc` backs it with).
     uint64_t allocated_bytes() const { return allocated_; }
-    size_t tensor_count() const { return weights_.size() - packed_keys_.size(); }
+    size_t tensor_count() const {
+        return tensor_count_ ? tensor_count_
+                             : (weights_.size() >= packed_keys_.size() ? weights_.size() - packed_keys_.size() : 0);
+    }
 
 private:
     std::vector<void*> weights_;
-    std::vector<const void*> packed_keys_;   // GGUF-layout pointers registered with STRATA_Q8_PACKED=1
+    std::vector<const void*> packed_keys_;   // GGUF-layout pointers registered with STRATA_Q8_PACKED=1 / STRATA_Q8_INPLACE=1
+#if defined(STRATA_HIP_GFX906)
+    std::vector<const void*> hc_soa_keys_;   // HC Q8_0 pointers repacked in-place with STRATA_HC_Q8_SOA64=1
+#endif
     void* scratch_ = nullptr;
     uint64_t bytes_ = 0;
+    size_t tensor_count_ = 0;
     uint64_t allocated_ = 0;
     std::vector<uint64_t> layer_bytes_;   ///< uploaded bytes per layer
 };
