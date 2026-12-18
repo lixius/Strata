@@ -23262,12 +23262,26 @@ int main(int argc, char** argv) {
                 df2_deferred = true; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = outv[(size_t) a_];
                 return true;
             };
+            static const bool solo_df2_defer = [] {
+#if defined(STRATA_GPU_METAL)
+                return false;
+#else
+                const char* e = std::getenv("STRATA_SOLO_DF2_DEFER");
+                return !(e != nullptr && e[0] == '0');
+#endif
+            }();
+            int64_t solo_dfr_cnt = 0;
+            df2.clear_deferred();
+            auto flush_solo_df2 = [&](int64_t upto) -> bool {
+                if (!df2.has_deferred()) return true;
+                if (!df2.catch_up(upto, err)) return false;
+                df2.clear_deferred();
+                solo_dfr_cnt = 0;
+                return true;
+            };
             // the next round's drafts from the committed rows' taps (DFlash2), as the CLI loop does
             auto draft_df2 = [&](int a_) -> bool {
-                if (df2.has_deferred()) {
-                    if (!df2.catch_up(p, err)) return false;
-                    df2.clear_deferred();
-                }
+                if (!flush_solo_df2(p)) return false;
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                 float pp[strata::core::Dflash2Drafter::kDrafts];
                 const float* tp = df2_win_taps(a_ + 1, err);
@@ -23293,20 +23307,19 @@ int main(int argc, char** argv) {
             // STRATA_DF2_BYPASS: defer committed rows' taps to pinned host RAM (zero drafter GPU kernels);
             // catch_up replays them in batch on the next probe round or at request end.
             auto defer_df2_rows = [&](int a_) -> bool {
+                if (solo_dfr_cnt + (a_ + 1) > 2000 && !flush_solo_df2(p)) return false;
                 for (int i = 0; i <= a_; ++i) {
                     float* dst = df2.defer_rows(p + i, 1, err);
                     if (dst == nullptr) {
                         err.clear();
-                        if (df2.has_deferred()) {
-                            if (!df2.catch_up(p, err)) return false;
-                            df2.clear_deferred();
-                        }
+                        if (!flush_solo_df2(p)) return false;
                         const float* tp = df2_win_taps(a_ + 1, err);
                         if (tp == nullptr || !df2.context_async(tp, a_ + 1, p, err)) return false;
                         keep_pending = true;
                         break;
                     }
                     if (!ver.gather_taps_host(dst, i, 1, err)) return false;
+                    ++solo_dfr_cnt;
                 }
                 if (ss.ple.ready() && ss.ple.table != nullptr) {
                     int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
@@ -23338,20 +23351,38 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
                 if (df2_deferred) {   // the draft skipped for a long lookup match: the lookup if the policy takes it, else the draft now (same taps and rows)
                     df2_deferred = false;
-                    if (df2.has_deferred()) {
-                        if (!df2.catch_up(dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
-                        df2.clear_deferred();
-                    }
                     const int kd = sfx.propose(S_look - 1, sbuf.data());
                     const int md = sfx.last_match();
                     const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
                     if (kd > 0 && pk.lookup) {
                         dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
-                        if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                        if (solo_df2_defer && n_stages == 1) {
+                            if (solo_dfr_cnt + dfr_n > 2000 && !flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                            const int off0 = (int) (dfr_pos % strata::core::Dflash2Drafter::kRing2048);
+                            const int n1 = std::min(dfr_n, strata::core::Dflash2Drafter::kRing2048 - off0);
+                            float* dst1 = df2.defer_rows(dfr_pos, n1, err);
+                            if (dst1 == nullptr) {
+                                err.clear();
+                                if (!flush_solo_df2(dfr_pos) || !df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                            } else {
+                                if (!ver.gather_taps_host(dst1, 0, n1, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                                if (n1 < dfr_n) {
+                                    float* dst2 = df2.defer_rows(dfr_pos + n1, dfr_n - n1, err);
+                                    if (dst2 == nullptr || !ver.gather_taps_host(dst2, n1, dfr_n - n1, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                                }
+                                solo_dfr_cnt += dfr_n;
+                            }
+                        } else {
+                            if (!flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                            const float* tp_dfr = df2_win_taps(dfr_n, err);
+                            if (tp_dfr == nullptr || !df2.context(tp_dfr, dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                        }
                     } else {
+                        if (!flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                         float pp[strata::core::Dflash2Drafter::kDrafts];
-                        if (!df2.draft(ver.tap_dev(), dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                        const float* tp_dfr = df2_win_taps(dfr_n, err);
+                        if (tp_dfr == nullptr || !df2.draft(tp_dfr, dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                     }
                 }
@@ -23830,10 +23861,7 @@ int main(int argc, char** argv) {
                 // leave a hole of a + 1 positions behind it, which a later turn that resumes after this one finds blank (and cannot rebuild). Update them now.
                 static const bool df2_end_update = std::getenv("STRATA_DF2_END_UPDATE") == nullptr || std::getenv("STRATA_DF2_END_UPDATE")[0] != '0';   // =0: the pre-fix behaviour (diagnostics)
                 if (df2_end_update && use_df2 && req_df2 && !merged && (eos || produced_n >= cap_now())) {
-                    if (df2.has_deferred()) {
-                        if (!df2.catch_up(p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
-                        df2.clear_deferred();
-                    }
+                    if (!flush_solo_df2(p)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                     const float* tp_end = df2_win_taps(a + 1, err);   // (on a layer split: every stage's taps gathered onto the drafter's card)
                     if (tp_end == nullptr || !df2.context(tp_end, a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                 }
@@ -23936,6 +23964,17 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 df2.clear_deferred();
+                solo_dfr_cnt = 0;
+            }
+            if (use_df2 && req_df2 && df2_deferred) {
+                df2_deferred = false;
+                if (std::strcmp(finish, "nonfinite") != 0) {
+                    const float* tp_dfr = df2_win_taps(dfr_n, err);
+                    if (tp_dfr == nullptr || !df2.context(tp_dfr, dfr_n, dfr_pos, err)) {
+                        std::printf("ERR %s\n", err.c_str());
+                        return 1;
+                    }
+                }
             }
             if ((dec_timing || df2_bypass.cfg.log) && df2_bypass.total_bypassed > 0)
                 std::fprintf(stderr, "strata df2_bypass: bypassed=%lld probes=%lld probe_hits=%lld entries=%lld (tokens=%lld rounds=%lld)\n",
@@ -25710,6 +25749,25 @@ int main(int argc, char** argv) {
         int dfr_n = 0;
         int64_t dfr_pos = 0;
         int32_t dfr_anchor = 0;
+#if defined(STRATA_HAVE_DFLASH2)
+        static const bool cli_solo_df2_defer = [] {
+#if defined(STRATA_GPU_METAL)
+            return false;
+#else
+            const char* e = std::getenv("STRATA_SOLO_DF2_DEFER");
+            return !(e != nullptr && e[0] == '0');
+#endif
+        }();
+        int64_t cli_dfr_cnt = 0;
+        if (use_df2) df2.clear_deferred();
+        auto flush_cli_df2 = [&](int64_t upto) -> bool {
+            if (!df2.has_deferred()) return true;
+            if (!df2.catch_up(upto, err)) return false;
+            df2.clear_deferred();
+            cli_dfr_cnt = 0;
+            return true;
+        };
+#endif
         // the next round's drafts after a commit: the MTP chain, or the DFlash2 block from the committed rows' taps
         auto draft_next = [&](int T_, int a_) -> bool {
 #if defined(STRATA_HAVE_DFLASH2)
@@ -25721,6 +25779,7 @@ int main(int argc, char** argv) {
                         return true;
                     }
                 }
+                if (!flush_cli_df2(p)) return false;
                 static const bool wait_commit_first = std::getenv("STRATA_DF2_WAITCOMMIT") != nullptr;   // measurement: no overlap with the async commit
                 if (wait_commit_first && !ver.wait_commit(err)) return false;
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
@@ -25768,8 +25827,28 @@ int main(int argc, char** argv) {
                 const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
                 if (kd > 0 && pk.lookup) {
                     dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
-                    if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
+                    if (cli_solo_df2_defer) {
+                        if (cli_dfr_cnt + dfr_n > 2000 && !flush_cli_df2(dfr_pos)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
+                        const int off0 = (int) (dfr_pos % strata::core::Dflash2Drafter::kRing2048);
+                        const int n1 = std::min(dfr_n, strata::core::Dflash2Drafter::kRing2048 - off0);
+                        float* dst1 = df2.defer_rows(dfr_pos, n1, err);
+                        if (dst1 == nullptr) {
+                            err.clear();
+                            if (!flush_cli_df2(dfr_pos) || !df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
+                        } else {
+                            if (!ver.gather_taps_host(dst1, 0, n1, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
+                            if (n1 < dfr_n) {
+                                float* dst2 = df2.defer_rows(dfr_pos + n1, dfr_n - n1, err);
+                                if (dst2 == nullptr || !ver.gather_taps_host(dst2, n1, dfr_n - n1, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
+                            }
+                            cli_dfr_cnt += dfr_n;
+                        }
+                    } else {
+                        if (!flush_cli_df2(dfr_pos)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
+                        if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
+                    }
                 } else {
+                    if (!flush_cli_df2(dfr_pos)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
                     int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                     float pp[strata::core::Dflash2Drafter::kDrafts];
                     if (!df2.draft(ver.tap_dev(), dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
@@ -26036,6 +26115,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+#if defined(STRATA_HAVE_DFLASH2)
+        if (use_df2 && df2.has_deferred()) { df2.clear_deferred(); cli_dfr_cnt = 0; }
+#endif
         if (hashes != nullptr) std::fclose(hashes);
         if (spec_trace != nullptr) std::fclose(spec_trace);
         std::printf("%-24s %lld rounds of %d, drafts accepted %lld of %lld (%.3f), %.2f tokens per round\n",
