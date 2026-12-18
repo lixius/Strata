@@ -10,7 +10,7 @@
 #    built-in 1-layer depth=3 MTP (mtp_layers.0).
 #
 #  Usage:
-#    ./strata-nemochonk.sh --preset prod -d        # Production 0.0.0.0:8082 (256K streaming FP16 KV, 64K resident, --spec 3, SSD spill)
+#    ./strata-nemochonk.sh --preset prod -d        # Production 0.0.0.0:8082 (1M streaming KV, 64K resident, --spec 3, conf=0.25, 32G/64-slot RAM + 150G SSD, Plan A pack)
 #    ./strata-nemochonk.sh --preset mtp -d         # 64K all-VRAM FP16 KV + --spec 3 MTP
 #    ./strata-nemochonk.sh --preset solo -d        # 64K all-VRAM FP16 KV, pure T=1 (--spec 0)
 #    ./strata-nemochonk.sh --preset 256k -d        # 256K streaming FP16 KV (64K resident) + --spec 3
@@ -51,6 +51,7 @@ BUILD_DIR="${BUILD_DIR:-$REPO_CTR/build-nemochonk-mi50}"
 ENGINE_BIN="${ENGINE_BIN:-$BUILD_DIR/strata-nemochonk}"
 VENV_PY="${VENV_PY:-/work/Strata/.venv-714/bin/python}"
 MODEL_SRC_CTR="${MODEL_SRC_CTR:-/work/models/NemoChonk-Nano-95B-A7B-Preview}"
+PACK_DIR_SET=0; [[ -n "${PACK_DIR:-}" ]] && PACK_DIR_SET=1
 PACK_DIR="${PACK_DIR:-/work/Strata-data/packs/nemochonk-nano-95b}"
 MODEL_NAME="${MODEL_NAME:-nemochonk-nano-95b}"
 
@@ -120,8 +121,8 @@ while [[ $# -gt 0 ]]; do
     --mlock-experts=*) MLOCK_EXPERTS="${1#*=}"; shift ;;
     --expert-profile) EXPERT_PROFILE="$2"; shift 2 ;;
     --expert-profile=*) EXPERT_PROFILE="${1#*=}"; shift ;;
-    --pack-dir|--pack) PACK_DIR="$2"; shift 2 ;;
-    --pack-dir=*|--pack=*) PACK_DIR="${1#*=}"; shift ;;
+    --pack-dir|--pack) PACK_DIR="$2"; PACK_DIR_SET=1; shift 2 ;;
+    --pack-dir=*|--pack=*) PACK_DIR="${1#*=}"; PACK_DIR_SET=1; shift ;;
     --nr-hugepages) NR_HUGEPAGES="$2"; shift 2 ;;
     --nr-hugepages=*) NR_HUGEPAGES="${1#*=}"; shift ;;
     --api-key) API_KEY="$2"; shift 2 ;;
@@ -157,15 +158,18 @@ case "$PRESET" in
   prod)
     [[ "$HOST_SET" == "0" ]] && HOST="0.0.0.0"
     [[ "$PORT_SET" == "0" ]] && PORT="8082"
-    [[ "$CTX_SET" == "0" ]] && CTX=262144
+    [[ "$CTX_SET" == "0" ]] && CTX=1048576
     [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=65536
     [[ "$SPEC_SET" == "0" ]] && SPEC=3
     [[ "$DRAFT_CONF_SET" == "0" ]] && DRAFT_CONF="0.25"
-    [[ "$CONV_CACHE_MIB_SET" == "0" ]] && CONV_CACHE_MIB=16384
-    [[ "$CONV_CACHE_SLOTS_SET" == "0" ]] && CONV_CACHE_SLOTS=16
-    [[ "$CONV_SPILL_MIB_SET" == "0" ]] && CONV_SPILL_MIB=102400
+    [[ "$CONV_CACHE_MIB_SET" == "0" ]] && CONV_CACHE_MIB=32768
+    [[ "$CONV_CACHE_SLOTS_SET" == "0" ]] && CONV_CACHE_SLOTS=64
+    [[ "$CONV_SPILL_MIB_SET" == "0" ]] && CONV_SPILL_MIB=153600
     [[ "$CONV_SPILL_PERSIST_SET" == "0" ]] && CONV_SPILL_PERSIST=1
     [[ "$CONV_CACHE_MIN_TOKENS_SET" == "0" ]] && CONV_CACHE_MIN_TOKENS=512
+    if [[ "$PACK_DIR_SET" == "0" ]] && docker exec "$CTR_NAME" test -r "/work/Strata-data/packs/nemochonk-nano-95b-plana/trunk.bin" 2>/dev/null; then
+      PACK_DIR="/work/Strata-data/packs/nemochonk-nano-95b-plana"
+    fi
     ;;
   mtp|default)
     [[ "$CTX_SET" == "0" ]] && CTX=65536
