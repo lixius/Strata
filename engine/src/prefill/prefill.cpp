@@ -302,6 +302,13 @@ bool ple_copy_stream_on() {
     static const bool on = [] { const char* v = std::getenv("STRATA_PLE_COPY_STREAM"); return v != nullptr && v[0] == '1'; }();
     return on;
 }
+// STRATA_PLE_ASYNC_PREUPLOAD=1 (default ON, opt-out =0; 0-ULP): when STRATA_PLE_COPY_STREAM=1 and a chunk's PLE
+// gather future has already finished at chunk start (every c0 > 0 chunk), enqueue the H2D DMA on m.ple_copy BEFORE
+// Layer 0 runs so the 32-64 MiB PCIe transfer overlaps Layer 0 completely instead of stalling m.cs at Layer 1.
+bool ple_async_preupload_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_PLE_ASYNC_PREUPLOAD"); return v == nullptr || v[0] == '\0' || v[0] != '0'; }();
+    return on;
+}
 }  // namespace
 namespace strata::prefill {
 namespace {
@@ -1019,6 +1026,25 @@ inline bool hc_down_fuse() {
         if (e == nullptr || e[0] == '\0') return true;
 #endif
         return e != nullptr && e[0] == '1';
+    }();
+    return v;
+}
+// Skip the dead FP32 m.mixed write on half == 0 (GDN / QSA) when no FP32 consumer needs it (0-ULP bitwise exact;
+// opt-out STRATA_PF_SKIP_DEAD_MIXED=0).
+inline bool pf_skip_dead_mixed() {
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_PF_SKIP_DEAD_MIXED");
+        return e == nullptr || e[0] == '\0' || e[0] != '0';
+    }();
+    return v;
+}
+// Tap DFlash2 --draft-tap block-input rows directly from 16-bit m.mixed_bf (FP16 when m.f16_io, BF16 otherwise)
+// so tapped layers also skip materializing dead FP32 m.mixed (opt-out STRATA_PF_DF2_TAP_BF16=0 or STRATA_BIT_EXACT=1).
+inline bool pf_df2_tap_bf16() {
+    static const bool v = [] {
+        if (const char* be = std::getenv("STRATA_BIT_EXACT"); be != nullptr && be[0] == '1') return false;
+        const char* e = std::getenv("STRATA_PF_DF2_TAP_BF16");
+        return e == nullptr || e[0] == '\0' || e[0] != '0';
     }();
     return v;
 }
@@ -2671,11 +2697,12 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         if (m.ple_raw_dev != nullptr && m.ple_raw_row_cap == 0) m.ple_raw_row_cap = ple_raw_row_max;
     }
     // STRATA_PLE_COPY_STREAM: a stream of its own, not the expert copy stream - that one may hold a ring of blobs and
-    // waits on their slots' release, so a wait on it could idle the compute stream for longer than the DMA itself
-    if (ple_copy_stream_on() && m.ple_raw_dev != nullptr &&
+    // waits on their slots' release, so a wait on it could idle the compute stream for longer than the DMA itself.
+    // Created for both compact (m.ple_raw_dev) and non-compact pinned uploads so c0 > 0 chunks overlap Layer 0.
+    if (ple_copy_stream_on() &&
         ((!m.ple_copy && cudaStreamCreateWithFlags(&m.ple_copy, cudaStreamNonBlocking) != cudaSuccess) ||
          (!m.ple_raw_free && cudaEventCreateWithFlags(&m.ple_raw_free, cudaEventDisableTiming) != cudaSuccess))) {
-        // an optional optimization: the raw rows go up on the compute stream as with STRATA_PLE_COMPACT alone
+        // an optional optimization: the rows go up on the compute stream if stream/event creation fails
         if (m.ple_copy) { (void) cudaStreamDestroy(m.ple_copy); m.ple_copy = nullptr; }
         (void) cudaGetLastError();
         std::fprintf(stderr, "prefill: STRATA_PLE_COPY_STREAM=1: the upload stream could not be created, the PLE rows go up on the compute stream\n");
@@ -4432,6 +4459,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     std::string ple_next_err;
     std::future<bool> ple_next;             // declared after everything it reads: an early return waits for it
     int ple_buf = 0;
+    bool ple_buf_busy = false;              // m.ple_raw_free was recorded on m.cs for a prior chunk's PLE buffer
 
     if (hand_in_ == nullptr) stopped_at_ = -1;
 #if defined(STRATA_HAVE_DFLASH2)
@@ -4608,38 +4636,76 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 return ple_gather(c0, b, ple_next_err);
             });
         bool ple_pending = ple_on;
+        bool ple_gathered = false;
+        bool ple_pre_uploaded = false;
+        int ple_land_compact = 0;
+        // Overlap PLE H2D DMA with Layer 0 when the background gather for this chunk is already complete (all c0 > 0 chunks).
+        if (ple_on && ple_async_preupload_on() && m.ple_copy != nullptr && m.ple_raw_free != nullptr &&
+            ple_next.valid() && ple_next.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            if (!ple_next.get()) {
+                err = ple_next_err;
+                return false;
+            }
+            ple_gathered = true;
+            if (m.ple_pageable[ple_buf].empty()) {
+                const int compact_fmt = m.ple_compact[ple_buf];
+                const size_t raw_row_b = compact_fmt == 3   ? (size_t) strata::kernels::PLE_ROW_BYTES_BF16
+                                         : compact_fmt == 2 ? (size_t) strata::kernels::PLE_ROW_BYTES_Q8_0
+                                                            : (size_t) strata::kernels::PLE_ROW_BYTES;
+                const size_t raw_bytes = (size_t) T * strata::kernels::PLE_N_HEADS * raw_row_b;
+                if ((ple_buf_busy && cudaStreamWaitEvent(m.ple_copy, m.ple_raw_free, 0) != cudaSuccess) ||
+                    (compact_fmt != 0
+                         ? cudaMemcpyAsync(m.ple_raw_dev, m.ple_emb_host[ple_buf], raw_bytes, cudaMemcpyHostToDevice, m.ple_copy)
+                         : cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cudaMemcpyHostToDevice, m.ple_copy)) !=
+                        cudaSuccess ||
+                    cudaEventRecord(m.ple_copied[ple_buf], m.ple_copy) != cudaSuccess) {
+                    err = std::string("prefill: async PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                ple_pre_uploaded = true;
+            }
+        }
         // the chunk's rows onto the device just before layer 1 reads them, and the next chunk's gather started
         auto ple_land = [&]() -> bool {
             if (!ple_pending) return true;
             ple_pending = false;
             const auto tp = Clock::now();
-            if (!ple_next.get()) {
-                err = ple_next_err;
-                return false;
+            if (!ple_gathered) {
+                if (!ple_next.get()) {
+                    err = ple_next_err;
+                    return false;
+                }
+                ple_gathered = true;
             }
             // #1996: the pageable fallback (no RAM to pin) goes up through a pinned slot; the pinned buffers as before
             const int compact_fmt = m.ple_compact[ple_buf];
+            ple_land_compact = compact_fmt;
             const size_t raw_row_b = compact_fmt == 3   ? (size_t) strata::kernels::PLE_ROW_BYTES_BF16
                                      : compact_fmt == 2 ? (size_t) strata::kernels::PLE_ROW_BYTES_Q8_0
                                                         : (size_t) strata::kernels::PLE_ROW_BYTES;
             const size_t raw_bytes = (size_t) T * strata::kernels::PLE_N_HEADS * raw_row_b;
-            // STRATA_PLE_COPY_STREAM: the raw rows go up on their own stream once the previous chunk's dequant has read
-            // the buffer (ple_raw_free), and the compute stream waits for them (ple_copied) only at the dequant - the
-            // DMA overlaps layer 0 instead of idling the compute queue.  ple_copied still marks that buffer's upload
-            // done, on whichever stream ran it, for the host-side reuse guard below.
-            const bool ple_side = compact_fmt != 0 && m.ple_copy != nullptr;
-            const cudaStream_t ple_up = ple_side ? m.ple_copy : m.cs;
-            if ((ple_side && cudaStreamWaitEvent(m.ple_copy, m.ple_raw_free, 0) != cudaSuccess) ||
-                (compact_fmt != 0
-                     ? cudaMemcpyAsync(m.ple_raw_dev, m.ple_emb_host[ple_buf], raw_bytes, cudaMemcpyHostToDevice, ple_up)
-                     : m.ple_pageable[ple_buf].empty()
-                     ? cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cudaMemcpyHostToDevice, m.cs)
-                     : m.up_ring.h2d(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, m.cs)) !=
-                    cudaSuccess ||
-                cudaEventRecord(m.ple_copied[ple_buf], ple_up) != cudaSuccess ||
-                (ple_side && cudaStreamWaitEvent(m.cs, m.ple_copied[ple_buf], 0) != cudaSuccess)) {
-                err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
+            if (ple_pre_uploaded) {
+                if (cudaStreamWaitEvent(m.cs, m.ple_copied[ple_buf], 0) != cudaSuccess) {
+                    err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+            } else {
+                // STRATA_PLE_COPY_STREAM: the raw rows go up on their own stream once the previous chunk's dequant has read
+                // the buffer (ple_raw_free), and the compute stream waits for them (ple_copied) only at the dequant.
+                const bool ple_side = compact_fmt != 0 && m.ple_copy != nullptr;
+                const cudaStream_t ple_up = ple_side ? m.ple_copy : m.cs;
+                if ((ple_side && ple_buf_busy && cudaStreamWaitEvent(m.ple_copy, m.ple_raw_free, 0) != cudaSuccess) ||
+                    (compact_fmt != 0
+                         ? cudaMemcpyAsync(m.ple_raw_dev, m.ple_emb_host[ple_buf], raw_bytes, cudaMemcpyHostToDevice, ple_up)
+                         : m.ple_pageable[ple_buf].empty()
+                         ? cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cudaMemcpyHostToDevice, m.cs)
+                         : m.up_ring.h2d(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, m.cs)) !=
+                        cudaSuccess ||
+                    cudaEventRecord(m.ple_copied[ple_buf], ple_up) != cudaSuccess ||
+                    (ple_side && cudaStreamWaitEvent(m.cs, m.ple_copied[ple_buf], 0) != cudaSuccess)) {
+                    err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
             }
             if (compact_fmt != 0) {
                 if (compact_fmt == 3) {
@@ -4649,9 +4715,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 } else {
                     strata::kernels::ple_iq4nl_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs);
                 }
-                if (ple_side && cudaEventRecord(m.ple_raw_free, m.cs) != cudaSuccess) {
-                    err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
-                    return false;
+                if (m.ple_copy != nullptr && m.ple_raw_free != nullptr) {
+                    if (cudaEventRecord(m.ple_raw_free, m.cs) != cudaSuccess) {
+                        err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                    ple_buf_busy = true;
                 }
             }
             if (c0 + C < n) {
@@ -5170,6 +5239,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
                 stats_.ms_ple += ms_since(tp);
             }
+            if (l == 1 && ple_on && ple_land_compact == 0 && m.ple_copy != nullptr && m.ple_raw_free != nullptr) {
+                if (cudaEventRecord(m.ple_raw_free, m.cs) != cudaSuccess) {
+                    err = std::string("prefill: the PLE rows' free event failed: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                ple_buf_busy = true;
+            }
             // STRATA_KVA: the capture and the oracle hook the residual ENTERING the layer - the vector a projector
             // has to produce for it.  A capture run is an ordinary full read; the oracle replaces the input.
             if (kva_cap_layer && !kva_capture.write(l, m.R, T, p0, D, cs)) { err = kva_capture.err; return false; }
@@ -5241,6 +5317,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
                 if (!hcd_silu) gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
                 pt.mark(kPfHcUp, cs);
+                // On half == 0 (GDN / QSA) without an FP32 tap requirement, every consumer reads m.mixed_h or
+                // m.mixed_bf; skipping the dead FP32 m.mixed write is 0-ULP bitwise exact (opt-out
+                // STRATA_PF_SKIP_DEAD_MIXED=0).
+                bool need_mixed_f32 = (half == 1) || !pf_skip_dead_mixed();
+#if defined(STRATA_HAVE_DFLASH2)
+                bool tap_16 = false;
+                const bool want_half0_tap = (half == 0 && tap_block_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0);
+                if (want_half0_tap) {
+                    if (pf_df2_tap_bf16() && m.mixed_bf != nullptr && !m.mixed_bf_lo && ((N & 3) == 0)) {
+                        tap_16 = true;
+                    } else {
+                        need_mixed_f32 = true;
+                    }
+                }
+#endif
+                float* const mixed_out = need_mixed_f32 ? m.mixed : nullptr;
                 bool upmixed = false;
                 // on the FP16 prompt path (m.f16_io) lo16 holds FP16 bits (act16) and gr_upmix reads it on the FP16 matrix-core builtin (g_act_f16)
                 if (wu->q8_scale == nullptr && hc_upmix() && T >= std::max(pf_switch_min_t(), hc_upmix_min_t()) && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo &&
@@ -5266,11 +5358,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                      std::sqrt(e2 / std::max(r2, 1e-30)), emax, upmixed ? "upmix" : "upmix refused");
                     } else {
                         upmixed = gr_upmix(m.lo16, (const uint16_t*) wu->data, m.R, m.grs, (const float*) wn->data,
-                                           m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
+                                           mixed_out, m.mixed_bf, m.mixed_h, T, m.cs);
                     }
                 }
                 const bool i8um = !upmixed && dense_i8_upmix_req() && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo;
-                if (i8um) m.gemm.upmix_once({m.R, m.grs, (const float*) wn->data, m.mixed, m.mixed_bf, m.mixed_h, N});
+                if (i8um) m.gemm.upmix_once({m.R, m.grs, (const float*) wn->data, mixed_out, m.mixed_bf, m.mixed_h, N});
                 if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
                 if (i8um) upmixed = m.gemm.take_upmixed();
                 pt.mark(kPfHcInj, cs);
@@ -5278,9 +5370,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 pt.mark(kPfHcMix, cs);
                 if (upmixed) {
                 } else if (gr_unfused()) {
-                    gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h, m.mixed_bf_lo);
+                    gr_mix(m.xn, m.gated, mixed_out, m.mixed_bf, T, m.cs, m.mixed_h, m.mixed_bf_lo);
                 } else {
-                    gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h,
+                    gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, mixed_out, m.mixed_bf, T, m.cs, m.mixed_h,
                              m.mixed_bf_lo);
                 }
 
@@ -5289,9 +5381,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     core::NativeDense::hc_bf16_release(m.cs, 1, 0);
                 }
 #if defined(STRATA_HAVE_DFLASH2)
-                if (half == 0 && tap_block_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0)   // --draft-tap block-input: mixed input before attention
-                    strata::kernels::df2_tap_rows(m.mixed + (size_t) tap_t0 * N, tap_dev_ + (size_t) tap_slot[(size_t) l] * N,
-                                                  (int64_t) tap_local_.size() * N, N, 1, (int) tap_rows, m.cs);
+                if (want_half0_tap) {   // --draft-tap block-input: mixed input before attention
+                    if (tap_16) {
+                        if (m.f16_io)
+                            df2_tap_rows_f16(m.mixed_bf + (size_t) tap_t0 * N, tap_dev_ + (size_t) tap_slot[(size_t) l] * N,
+                                             (int64_t) tap_local_.size() * N, N, (int) tap_rows, m.cs);
+                        else
+                            df2_tap_rows_bf16(m.mixed_bf + (size_t) tap_t0 * N, tap_dev_ + (size_t) tap_slot[(size_t) l] * N,
+                                              (int64_t) tap_local_.size() * N, N, (int) tap_rows, m.cs);
+                    } else {
+                        strata::kernels::df2_tap_rows(m.mixed + (size_t) tap_t0 * N, tap_dev_ + (size_t) tap_slot[(size_t) l] * N,
+                                                      (int64_t) tap_local_.size() * N, N, 1, (int) tap_rows, m.cs);
+                    }
+                }
 #endif
                 if (half == 0 && !core::is_qsa_layer(g, l)) {
                     // ======================= GDN =======================
@@ -9469,26 +9571,51 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     normed = false;
                     if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, 0, cs)) return false;
                     gr_silu(m.lo, m.lo16, T, cs, m.lo16_lo);
+                    bool need_mixed_f32 = (half == 1) || !pf_skip_dead_mixed();
+#if defined(STRATA_HAVE_DFLASH2)
+                    bool tap_16 = false;
+                    const bool want_half0_tap = (half == 0 && tap_on && tap_block_ && tap_slot[(size_t) l] >= 0);
+                    if (want_half0_tap) {
+                        if (pf_df2_tap_bf16() && m.mixed_bf != nullptr && !m.mixed_bf_lo && ((N & 3) == 0)) {
+                            tap_16 = true;
+                        } else {
+                            need_mixed_f32 = true;
+                        }
+                    }
+#endif
+                    float* const mixed_out = need_mixed_f32 ? m.mixed : nullptr;
                     const bool i8um = dense_i8_upmix_req() && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo;
-                    if (i8um) m.gemm.upmix_once({m.R, m.grs, (const float*) wn->data, m.mixed, m.mixed_bf, m.mixed_h, N});
+                    if (i8um) m.gemm.upmix_once({m.R, m.grs, (const float*) wn->data, mixed_out, m.mixed_bf, m.mixed_h, N});
                     if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, cs)) return false;
                     const bool upmixed = i8um && m.gemm.take_upmixed();
                     if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, 0, cs)) return false;
                     if (upmixed) {
-                    } else if (gr_unfused()) gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h, m.mixed_bf_lo);
-                    else gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h,
+                    } else if (gr_unfused()) gr_mix(m.xn, m.gated, mixed_out, m.mixed_bf, T, cs, m.mixed_h, m.mixed_bf_lo);
+                    else gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, mixed_out, m.mixed_bf, T, cs, m.mixed_h,
                                   m.mixed_bf_lo);
                     if (wd_q8.data) {   // the HC GEMMs that read the scratch are enqueued: the next user waits for them
                         core::NativeDense::hc_bf16_release(cs, 0, 0);
                         core::NativeDense::hc_bf16_release(cs, 1, 0);
                     }
 #if defined(STRATA_HAVE_DFLASH2)
-                    if (half == 0 && tap_on && tap_block_ && tap_slot[(size_t) l] >= 0) {   // --draft-tap block-input: mixed input before attention
+                    if (want_half0_tap) {   // --draft-tap block-input: mixed input before attention
                         const int64_t lo = std::min<int64_t>(T, std::max<int64_t>(0, tap_s0 - t0));
-                        if (lo < T)
-                            strata::kernels::df2_tap_rows(m.mixed + lo * N,
-                                                          tap_dev_ + (size_t) (t0 + lo - tap_s0) * tap_layers_.size() * (size_t) N + (size_t) tap_slot[(size_t) l] * (size_t) N,
-                                                          (int64_t) tap_layers_.size() * N, N, 1, (int) (T - lo), cs);
+                        if (lo < T) {
+                            float* const tap_dst =
+                                tap_dev_ + (size_t) (t0 + lo - tap_s0) * tap_layers_.size() * (size_t) N +
+                                (size_t) tap_slot[(size_t) l] * (size_t) N;
+                            if (tap_16) {
+                                if (m.f16_io)
+                                    df2_tap_rows_f16(m.mixed_bf + (size_t) lo * N, tap_dst,
+                                                     (int64_t) tap_layers_.size() * N, N, (int) (T - lo), cs);
+                                else
+                                    df2_tap_rows_bf16(m.mixed_bf + (size_t) lo * N, tap_dst,
+                                                      (int64_t) tap_layers_.size() * N, N, (int) (T - lo), cs);
+                            } else {
+                                strata::kernels::df2_tap_rows(m.mixed + lo * N, tap_dst,
+                                                              (int64_t) tap_layers_.size() * N, N, 1, (int) (T - lo), cs);
+                            }
+                        }
                     }
 #endif
                     if (half == 0 && !core::is_qsa_layer(g, l)) {

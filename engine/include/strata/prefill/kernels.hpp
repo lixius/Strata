@@ -183,5 +183,12 @@ void to_bf16(const float* x, uint16_t* y, int64_t n, void* stream, uint16_t* ylo
 void round_f16(const float* x, float* y, int64_t n, void* stream);
 /// Expert blob -> FP16 (Q2_0 values are exact in FP16).
 void blob_dequant_f16(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream);
+/// DFlash2 BF16/FP16 prompt tap (contiguous and strided landmark rows -> FP32 tap buffer).
+void df2_tap_rows_bf16(const uint16_t* src_bf16, float* dst, int64_t dst_stride, int64_t N, int n_rows, void* stream);
+void df2_tap_rows_strided_bf16(const uint16_t* src_bf16, float* dst, int64_t dst_stride, int64_t N, int n_rows,
+                               int64_t row_stride, void* stream);
+void df2_tap_rows_f16(const uint16_t* src_f16, float* dst, int64_t dst_stride, int64_t N, int n_rows, void* stream);
+void df2_tap_rows_strided_f16(const uint16_t* src_f16, float* dst, int64_t dst_stride, int64_t N, int n_rows,
+                              int64_t row_stride, void* stream);
 
 }  // namespace strata::prefill

@@ -194,7 +194,7 @@ void i8_gemm_f16o(const int8_t* __restrict__ A, int64_t lda16, const int8_t* __r
                 }
                 s /= 4.0f;
                 const int64_t o = (int64_t) t * ne + d;
-                um.mixed[o] = s;
+                if (um.mixed) um.mixed[o] = s;
                 if (um.mixed16) um.mixed16[o] = um_hf_sat(s);
                 if (um.mixed_h) um.mixed_h[o] = um_hf(s);
             }
@@ -1210,7 +1210,7 @@ bool strata_dense_i8_f16o(const uint16_t* X, uint16_t* W, float* Y, int64_t T, i
             ua = *upmix;
             ua.R += t0 * 4 * ua.n_embd;
             ua.rs += t0 * 4;
-            ua.mixed += t0 * ua.n_embd;
+            if (ua.mixed) ua.mixed += t0 * ua.n_embd;
             if (ua.mixed16) ua.mixed16 += t0 * ua.n_embd;
             if (ua.mixed_h) ua.mixed_h += t0 * ua.n_embd;
         }

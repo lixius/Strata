@@ -172,7 +172,7 @@ __global__ void gr_mix_r_kernel(const float* __restrict__ R, const float* __rest
         s = fmaf(x, sigm(g[j]), s);
     }
     s /= (float) HC;
-    mixed[i] = s;
+    if (mixed) mixed[i] = s;
     if (mixed16) {
         const uint16_t h = act16(s);
         mixed16[i] = h;
@@ -355,7 +355,7 @@ __global__ void gr_mix_kernel(const float* __restrict__ xn, const float* __restr
         s = fmaf(xn[j], sigm(g[j]), s);
     }
     s /= (float) HC;
-    mixed[i] = s;
+    if (mixed) mixed[i] = s;
     if (mixed16) {
         const uint16_t h = act16(s);
         mixed16[i] = h;
@@ -3366,7 +3366,7 @@ __global__ void __launch_bounds__(512) gr_upmix_kernel(const uint16_t* __restric
             s = fmaf(x, sigm(acc[c][i]), s);
         }
         s /= (float) HC;
-        mixed[t * N + d] = s;
+        if (mixed) mixed[t * N + d] = s;
         if (mixed16) mixed16[t * N + d] = act16(s);
         if (mixed_h) mixed_h[t * N + d] = hf(s);
     }
@@ -3536,8 +3536,10 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_gfx906_kernel(
         }
         s0 /= (float) HC;
         s1 /= (float) HC;
-        mixed[t * N + d_lo] = s0;
-        mixed[t * N + d_hi] = s1;
+        if (mixed) {
+            mixed[t * N + d_lo] = s0;
+            mixed[t * N + d_hi] = s1;
+        }
         if (mixed16) {
             mixed16[t * N + d_lo] = F16_ACT ? hf_sat(s0) : bf(s0);
             mixed16[t * N + d_hi] = F16_ACT ? hf_sat(s1) : bf(s1);
@@ -3814,7 +3816,7 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
                 }
                 sm[0] /= (float) HC;
                 sm[1] /= (float) HC;
-                *reinterpret_cast<float2*>(mixed + t * N + d) = make_float2(sm[0], sm[1]);
+                if (mixed) *reinterpret_cast<float2*>(mixed + t * N + d) = make_float2(sm[0], sm[1]);
                 if (mixed16)
                     *reinterpret_cast<uint32_t*>(mixed16 + t * N + d) =
                         (uint32_t) act16(sm[0]) | ((uint32_t) act16(sm[1]) << 16);
@@ -4565,6 +4567,65 @@ void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t 
     gate_attn_kernel<<<blocks_for(T * 24 * 256), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, T,
                                                                                 ld16 > 0 ? ld16 : 24 * 256);
     check("gate_attn");
+}
+
+namespace {
+__global__ void df2_tap_rows_bf16_kernel(const uint16_t* __restrict__ src_bf16, float* __restrict__ dst,
+                                         int64_t dst_stride, int64_t N4, int n_rows, int64_t row_stride) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = (int64_t) n_rows * N4;
+    if (idx >= total) return;
+    const int64_t r = idx / N4;
+    const int64_t c4 = idx % N4;
+    const uint2 u = reinterpret_cast<const uint2*>(src_bf16 + (r * row_stride) * (N4 * 4))[c4];
+    reinterpret_cast<float4*>(dst + r * dst_stride)[c4] = make_float4(
+        __uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u),
+        __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xffff0000u));
+}
+__global__ void df2_tap_rows_f16_kernel(const uint16_t* __restrict__ src_f16, float* __restrict__ dst,
+                                        int64_t dst_stride, int64_t N4, int n_rows, int64_t row_stride) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = (int64_t) n_rows * N4;
+    if (idx >= total) return;
+    const int64_t r = idx / N4;
+    const int64_t c4 = idx % N4;
+    const uint2 u = reinterpret_cast<const uint2*>(src_f16 + (r * row_stride) * (N4 * 4))[c4];
+    const __half2 h01 = *reinterpret_cast<const __half2*>(&u.x);
+    const __half2 h23 = *reinterpret_cast<const __half2*>(&u.y);
+    const float2 f01 = __half22float2(h01);
+    const float2 f23 = __half22float2(h23);
+    reinterpret_cast<float4*>(dst + r * dst_stride)[c4] = make_float4(f01.x, f01.y, f23.x, f23.y);
+}
+}  // namespace
+
+void df2_tap_rows_bf16(const uint16_t* src_bf16, float* dst, int64_t dst_stride, int64_t N, int n_rows, void* stream) {
+    if (n_rows <= 0 || N <= 0 || (N & 3) != 0) return;
+    const int64_t total = (int64_t) n_rows * (N / 4);
+    df2_tap_rows_bf16_kernel<<<blocks_for(total), 256, 0, (cudaStream_t) stream>>>(src_bf16, dst, dst_stride, N / 4, n_rows, 1);
+    check("df2_tap_rows_bf16");
+}
+
+void df2_tap_rows_strided_bf16(const uint16_t* src_bf16, float* dst, int64_t dst_stride, int64_t N, int n_rows,
+                               int64_t row_stride, void* stream) {
+    if (n_rows <= 0 || N <= 0 || (N & 3) != 0 || row_stride <= 0) return;
+    const int64_t total = (int64_t) n_rows * (N / 4);
+    df2_tap_rows_bf16_kernel<<<blocks_for(total), 256, 0, (cudaStream_t) stream>>>(src_bf16, dst, dst_stride, N / 4, n_rows, row_stride);
+    check("df2_tap_rows_strided_bf16");
+}
+
+void df2_tap_rows_f16(const uint16_t* src_f16, float* dst, int64_t dst_stride, int64_t N, int n_rows, void* stream) {
+    if (n_rows <= 0 || N <= 0 || (N & 3) != 0) return;
+    const int64_t total = (int64_t) n_rows * (N / 4);
+    df2_tap_rows_f16_kernel<<<blocks_for(total), 256, 0, (cudaStream_t) stream>>>(src_f16, dst, dst_stride, N / 4, n_rows, 1);
+    check("df2_tap_rows_f16");
+}
+
+void df2_tap_rows_strided_f16(const uint16_t* src_f16, float* dst, int64_t dst_stride, int64_t N, int n_rows,
+                              int64_t row_stride, void* stream) {
+    if (n_rows <= 0 || N <= 0 || (N & 3) != 0 || row_stride <= 0) return;
+    const int64_t total = (int64_t) n_rows * (N / 4);
+    df2_tap_rows_f16_kernel<<<blocks_for(total), 256, 0, (cudaStream_t) stream>>>(src_f16, dst, dst_stride, N / 4, n_rows, row_stride);
+    check("df2_tap_rows_strided_f16");
 }
 
 }  // namespace strata::prefill
