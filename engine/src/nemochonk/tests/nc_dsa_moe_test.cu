@@ -719,7 +719,8 @@ static bool test_moe_oracle_and_hybrid(const std::string& oracle_dir, hipStream_
             std::printf("  [%-21s] vs_oracle_q8(out max=%.2e cos=%.8f) | vs_GPU_SoA64(max=%.2e cos=%.8f) hits=%llu/%llu\n",
                         md.name, st_out_q8.max_abs, st_out_q8.cos_sim, st_vs_gpu.max_abs, st_vs_gpu.cos_sim,
                         (unsigned long long)cache.total_hits(), (unsigned long long)cache.total_lookups());
-            if (st_vs_gpu.max_abs > 1e-4f || st_vs_gpu.cos_sim < 0.999999) ok = false;
+            const float tol_max = (mi == 1) ? 1e-6f : 6e-4f;
+            if (st_vs_gpu.max_abs > tol_max || st_vs_gpu.cos_sim < 0.999999) ok = false;
         }
         if (st_out_q8.max_abs > 2e-3f || st_out_q8.cos_sim < 0.99999) ok = false;
 

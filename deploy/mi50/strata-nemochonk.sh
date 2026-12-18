@@ -48,6 +48,7 @@ WORK_ROOT="${WORK_ROOT:-$HOME/mi50-rocm}"
 CTR_NAME="${CTR_NAME:-strata714}"
 REPO_CTR="${REPO_CTR:-/work/Strata-nemochonk}"
 BUILD_DIR="${BUILD_DIR:-$REPO_CTR/build-nemochonk-mi50}"
+ENGINE_BIN="${ENGINE_BIN:-$BUILD_DIR/strata-nemochonk}"
 VENV_PY="${VENV_PY:-/work/Strata/.venv-714/bin/python}"
 MODEL_SRC_CTR="${MODEL_SRC_CTR:-/work/models/NemoChonk-Nano-95B-A7B-Preview}"
 PACK_DIR="${PACK_DIR:-/work/Strata-data/packs/nemochonk-nano-95b}"
@@ -251,9 +252,9 @@ case "$HOST" in
 esac
 
 SRV_PAT="[n]emochonk_serve\.py.*--port[[:space:]]+${PORT}([[:space:]]|\$)"
-ENG_PAT="${BUILD_DIR}/[s]trata-nemochonk[[:space:]]+--serve"
+ENG_PAT="${BUILD_DIR}/[s]trata-nemochonk[^[:space:]]*[[:space:]]+--serve"
 ALL_NC_SRV_PAT="[n]emochonk_serve\.py"
-ALL_NC_ENG_PAT="build-nemochonk-mi50/[s]trata-nemochonk[[:space:]]+--serve"
+ALL_NC_ENG_PAT="build-nemochonk-mi50/[s]trata-nemochonk[^[:space:]]*[[:space:]]+--serve"
 
 stop_nemochonk() {
   local mode="${1:-self}"
@@ -393,7 +394,7 @@ case "$ACTION" in
 esac
 
 # Pre-flight checks
-for _req in "$BUILD_DIR/strata-nemochonk" "$PACK_DIR/trunk.bin" "$PACK_DIR/experts.bin" "$PACK_DIR/tekken.json"; do
+for _req in "$ENGINE_BIN" "$PACK_DIR/trunk.bin" "$PACK_DIR/experts.bin" "$PACK_DIR/tekken.json"; do
   if ! docker exec "$CTR_NAME" test -r "$_req" 2>/dev/null; then
     echo "Error: required artifact missing/unreadable in $CTR_NAME: $_req" >&2
     exit 1
@@ -451,12 +452,16 @@ env = {
 for _k, _v in [
     ("STRATA_VERIFY_PROFILE", "${STRATA_VERIFY_PROFILE:-}"),
     ("STRATA_NC_PROFILE", "${STRATA_NC_PROFILE:-}"),
+    ("STRATA_NC_MOE_U8_ACT", "${STRATA_NC_MOE_U8_ACT:-}"),
+    ("STRATA_NC_FFN_U8_ACT", "${STRATA_NC_FFN_U8_ACT:-}"),
+    ("STRATA_NC_DSA_KV_BF16", "${STRATA_NC_DSA_KV_BF16:-}"),
+    ("STRATA_NC_PROMOTE_PER_STEP", "${STRATA_NC_PROMOTE_PER_STEP:-}"),
 ]:
-    if _v:
+    if _v != "":
         env[_k] = _v
 
 cfg = {
-    "exe": "$BUILD_DIR/strata-nemochonk",
+    "exe": "$ENGINE_BIN",
     "args": args,
     "cwd": "$REPO_CTR",
     "pack_dir": "$PACK_DIR",

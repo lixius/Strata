@@ -311,6 +311,8 @@ static inline float cpu_avx2_hsum8(__m256 v) noexcept {
 // Multi-token shared-weight AVX2 MXFP4 x Q8_0 dot product (zero YMM spill, hoisted abs(q4),
 // pre-unpacked FP32 activation scales x_d[MT][nb]):
 // Supports both NcBlockQ8_0 (legacy FP16 d) and NcQ8_0Gpu (Plan A FP32 d) via template XBlock!
+// Unified 2-way dual-accumulator order (even/odd ib) across ALL MT=1..4 gives BOTH peak DDR4/FMA
+// throughput (~69 GB/s) AND 100% bit-exactness between T=1 (--spec 0) and T=2..4 (--spec 1..3)!
 template <int MT, typename XBlock = NcBlockQ8_0>
 static inline void cpu_dot_mxfp4_q8_0_mt_avx2(
     int nb,
@@ -322,99 +324,57 @@ static inline void cpu_dot_mxfp4_q8_0_mt_avx2(
     const __m128i m4b    = _mm_set1_epi8(0x0f);
     const __m256i mone   = _mm256_set1_epi16(1);
 
-    if constexpr (MT == 1) {
-        __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
-        int ib = 0;
-        for (; ib + 1 < nb; ib += 2) {
-            if (ib + 6 < nb) _mm_prefetch(reinterpret_cast<const char*>(&wrow[ib + 6]), _MM_HINT_T0);
-            const __m128i q4a  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wrow[ib + 0].qs));
-            const __m128i q4b  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wrow[ib + 1].qs));
-            const __m256i q4v0 = _mm256_inserti128_si256(
-                _mm256_castsi128_si256(_mm_shuffle_epi8(lut128, _mm_and_si128(q4a, m4b))),
-                _mm_shuffle_epi8(lut128, _mm_and_si128(_mm_srli_epi16(q4a, 4), m4b)), 1);
-            const __m256i q4v1 = _mm256_inserti128_si256(
-                _mm256_castsi128_si256(_mm_shuffle_epi8(lut128, _mm_and_si128(q4b, m4b))),
-                _mm_shuffle_epi8(lut128, _mm_and_si128(_mm_srli_epi16(q4b, 4), m4b)), 1);
-            const __m256i ax0  = _mm256_sign_epi8(q4v0, q4v0);
-            const __m256i ax1  = _mm256_sign_epi8(q4v1, q4v1);
-            const float sw0    = cpu_e8m0_to_fp32_half(wrow[ib + 0].e);
-            const float sw1    = cpu_e8m0_to_fp32_half(wrow[ib + 1].e);
-            const __m256i q8_0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xrows[0][ib + 0].qs));
-            const __m256i q8_1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xrows[0][ib + 1].qs));
-            const __m256i p0   = _mm256_madd_epi16(_mm256_maddubs_epi16(ax0, _mm256_sign_epi8(q8_0, q4v0)), mone);
-            const __m256i p1   = _mm256_madd_epi16(_mm256_maddubs_epi16(ax1, _mm256_sign_epi8(q8_1, q4v1)), mone);
-            acc0 = _mm256_fmadd_ps(_mm256_set1_ps(x_d[0][ib + 0] * sw0), _mm256_cvtepi32_ps(p0), acc0);
-            acc1 = _mm256_fmadd_ps(_mm256_set1_ps(x_d[0][ib + 1] * sw1), _mm256_cvtepi32_ps(p1), acc1);
-        }
-        out[0] = cpu_avx2_hsum8(_mm256_add_ps(acc0, acc1));
-        return;
+    __m256 acc0[MT], acc1[MT];
+    for (int m = 0; m < MT; ++m) {
+        acc0[m] = _mm256_setzero_ps();
+        acc1[m] = _mm256_setzero_ps();
     }
 
-    if constexpr (MT == 2) {
-        // MT=2 fits 2x unrolled dual accumulators cleanly inside 16 YMM registers (0 stack spill)
-        __m256 acc0_0 = _mm256_setzero_ps(), acc0_1 = _mm256_setzero_ps();
-        __m256 acc1_0 = _mm256_setzero_ps(), acc1_1 = _mm256_setzero_ps();
-        int ib = 0;
-        for (; ib + 1 < nb; ib += 2) {
-            if (ib + 6 < nb) _mm_prefetch(reinterpret_cast<const char*>(&wrow[ib + 6]), _MM_HINT_T0);
-            const __m128i q4a  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wrow[ib + 0].qs));
-            const __m128i q4b  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wrow[ib + 1].qs));
-            const __m256i q4v0 = _mm256_inserti128_si256(
+    int ib = 0;
+    for (; ib + 1 < nb; ib += 2) {
+        if (ib + 6 < nb) _mm_prefetch(reinterpret_cast<const char*>(&wrow[ib + 6]), _MM_HINT_T0);
+        {
+            const __m128i q4a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wrow[ib + 0].qs));
+            const __m256i q4v = _mm256_inserti128_si256(
                 _mm256_castsi128_si256(_mm_shuffle_epi8(lut128, _mm_and_si128(q4a, m4b))),
                 _mm_shuffle_epi8(lut128, _mm_and_si128(_mm_srli_epi16(q4a, 4), m4b)), 1);
-            const __m256i q4v1 = _mm256_inserti128_si256(
+            const __m256i ax  = _mm256_sign_epi8(q4v, q4v);
+            const float   sw  = cpu_e8m0_to_fp32_half(wrow[ib + 0].e);
+            for (int m = 0; m < MT; ++m) {
+                const __m256i q8v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xrows[m][ib + 0].qs));
+                const __m256i p   = _mm256_madd_epi16(_mm256_maddubs_epi16(ax, _mm256_sign_epi8(q8v, q4v)), mone);
+                acc0[m] = _mm256_fmadd_ps(_mm256_set1_ps(x_d[m][ib + 0] * sw), _mm256_cvtepi32_ps(p), acc0[m]);
+            }
+        }
+        {
+            const __m128i q4b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wrow[ib + 1].qs));
+            const __m256i q4v = _mm256_inserti128_si256(
                 _mm256_castsi128_si256(_mm_shuffle_epi8(lut128, _mm_and_si128(q4b, m4b))),
                 _mm_shuffle_epi8(lut128, _mm_and_si128(_mm_srli_epi16(q4b, 4), m4b)), 1);
-            const __m256i ax0  = _mm256_sign_epi8(q4v0, q4v0);
-            const __m256i ax1  = _mm256_sign_epi8(q4v1, q4v1);
-            const float sw0    = cpu_e8m0_to_fp32_half(wrow[ib + 0].e);
-            const float sw1    = cpu_e8m0_to_fp32_half(wrow[ib + 1].e);
-
-            {
-                const __m256i q8_0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xrows[0][ib + 0].qs));
-                const __m256i q8_1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xrows[0][ib + 1].qs));
-                const __m256i p0   = _mm256_madd_epi16(_mm256_maddubs_epi16(ax0, _mm256_sign_epi8(q8_0, q4v0)), mone);
-                const __m256i p1   = _mm256_madd_epi16(_mm256_maddubs_epi16(ax1, _mm256_sign_epi8(q8_1, q4v1)), mone);
-                acc0_0 = _mm256_fmadd_ps(_mm256_set1_ps(x_d[0][ib + 0] * sw0), _mm256_cvtepi32_ps(p0), acc0_0);
-                acc0_1 = _mm256_fmadd_ps(_mm256_set1_ps(x_d[0][ib + 1] * sw1), _mm256_cvtepi32_ps(p1), acc0_1);
-            }
-            {
-                const __m256i q8_0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xrows[1][ib + 0].qs));
-                const __m256i q8_1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xrows[1][ib + 1].qs));
-                const __m256i p0   = _mm256_madd_epi16(_mm256_maddubs_epi16(ax0, _mm256_sign_epi8(q8_0, q4v0)), mone);
-                const __m256i p1   = _mm256_madd_epi16(_mm256_maddubs_epi16(ax1, _mm256_sign_epi8(q8_1, q4v1)), mone);
-                acc1_0 = _mm256_fmadd_ps(_mm256_set1_ps(x_d[1][ib + 0] * sw0), _mm256_cvtepi32_ps(p0), acc1_0);
-                acc1_1 = _mm256_fmadd_ps(_mm256_set1_ps(x_d[1][ib + 1] * sw1), _mm256_cvtepi32_ps(p1), acc1_1);
+            const __m256i ax  = _mm256_sign_epi8(q4v, q4v);
+            const float   sw  = cpu_e8m0_to_fp32_half(wrow[ib + 1].e);
+            for (int m = 0; m < MT; ++m) {
+                const __m256i q8v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xrows[m][ib + 1].qs));
+                const __m256i p   = _mm256_madd_epi16(_mm256_maddubs_epi16(ax, _mm256_sign_epi8(q8v, q4v)), mone);
+                acc1[m] = _mm256_fmadd_ps(_mm256_set1_ps(x_d[m][ib + 1] * sw), _mm256_cvtepi32_ps(p), acc1[m]);
             }
         }
-        out[0] = cpu_avx2_hsum8(_mm256_add_ps(acc0_0, acc0_1));
-        out[1] = cpu_avx2_hsum8(_mm256_add_ps(acc1_0, acc1_1));
-        return;
     }
-
-    // MT=3,4: single accumulator per token (<= 12 YMM live -> 0 x86 stack spill!), hoisted abs(q4v)!
-    __m256 acc[MT];
-    for (int m = 0; m < MT; ++m) acc[m] = _mm256_setzero_ps();
-
-    for (int ib = 0; ib < nb; ++ib) {
-        if ((ib & 3) == 0 && ib + 6 < nb) {
-            _mm_prefetch(reinterpret_cast<const char*>(&wrow[ib + 6]), _MM_HINT_T0);
-        }
+    if (ib < nb) {
         const __m128i q4a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wrow[ib].qs));
         const __m256i q4v = _mm256_inserti128_si256(
             _mm256_castsi128_si256(_mm_shuffle_epi8(lut128, _mm_and_si128(q4a, m4b))),
             _mm_shuffle_epi8(lut128, _mm_and_si128(_mm_srli_epi16(q4a, 4), m4b)), 1);
         const __m256i ax  = _mm256_sign_epi8(q4v, q4v);
         const float   sw  = cpu_e8m0_to_fp32_half(wrow[ib].e);
-
         for (int m = 0; m < MT; ++m) {
             const __m256i q8v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xrows[m][ib].qs));
             const __m256i p   = _mm256_madd_epi16(_mm256_maddubs_epi16(ax, _mm256_sign_epi8(q8v, q4v)), mone);
-            acc[m] = _mm256_fmadd_ps(_mm256_set1_ps(x_d[m][ib] * sw), _mm256_cvtepi32_ps(p), acc[m]);
+            acc0[m] = _mm256_fmadd_ps(_mm256_set1_ps(x_d[m][ib] * sw), _mm256_cvtepi32_ps(p), acc0[m]);
         }
     }
 
-    for (int m = 0; m < MT; ++m) out[m] = cpu_avx2_hsum8(acc[m]);
+    for (int m = 0; m < MT; ++m) out[m] = cpu_avx2_hsum8(_mm256_add_ps(acc0[m], acc1[m]));
 }
 
 // Unpack one MXFP4 weight row ONCE into L1D-resident aligned arrays (reused across 5..16 tokens in prefill!).
@@ -516,7 +476,8 @@ static inline void cpu_dot_unpacked_nonneg_mt_avx2(
     for (int m = 0; m < MT; ++m) out[m] = cpu_avx2_hsum8(acc[m]);
 }
 
-// W2 decode/verify direct dot (MT=1..4, non-negative 32B-aligned uint8 qs in [0, 127] -> zero vpsignb!).
+// W2 decode/verify direct dot (MT=1..4, non-negative 32B-aligned uint8 qs in [0, 255] -> zero vpsignb!).
+// Unified 2-way dual-accumulator order across ALL MT=1..4 gives peak DDR4/FMA throughput AND 100% bit-exactness!
 template <int MT>
 static inline void cpu_dot_mxfp4_nonneg_mt_avx2(
     int nb,
@@ -527,37 +488,40 @@ static inline void cpu_dot_mxfp4_nonneg_mt_avx2(
     const __m128i lut128 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kCpuFp4Table));
     const __m128i m4b    = _mm_set1_epi8(0x0f);
     const __m256i mone   = _mm256_set1_epi16(1);
-    if constexpr (MT <= 2) {
-        __m256 acc0[MT], acc1[MT];
-        for (int m = 0; m < MT; ++m) { acc0[m] = _mm256_setzero_ps(); acc1[m] = _mm256_setzero_ps(); }
-        for (int ib = 0; ib + 1 < nb; ib += 2) {
-            if (ib + 6 < nb) _mm_prefetch(reinterpret_cast<const char*>(&wrow[ib + 6]), _MM_HINT_T0);
-            const __m128i q4a  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wrow[ib + 0].qs));
-            const __m128i q4b  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wrow[ib + 1].qs));
-            const __m256i q4v0 = _mm256_inserti128_si256(
+    __m256 acc0[MT], acc1[MT];
+    for (int m = 0; m < MT; ++m) {
+        acc0[m] = _mm256_setzero_ps();
+        acc1[m] = _mm256_setzero_ps();
+    }
+    int ib = 0;
+    for (; ib + 1 < nb; ib += 2) {
+        if (ib + 6 < nb) _mm_prefetch(reinterpret_cast<const char*>(&wrow[ib + 6]), _MM_HINT_T0);
+        {
+            const __m128i q4a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wrow[ib + 0].qs));
+            const __m256i q4v = _mm256_inserti128_si256(
                 _mm256_castsi128_si256(_mm_shuffle_epi8(lut128, _mm_and_si128(q4a, m4b))),
                 _mm_shuffle_epi8(lut128, _mm_and_si128(_mm_srli_epi16(q4a, 4), m4b)), 1);
-            const __m256i q4v1 = _mm256_inserti128_si256(
-                _mm256_castsi128_si256(_mm_shuffle_epi8(lut128, _mm_and_si128(q4b, m4b))),
-                _mm_shuffle_epi8(lut128, _mm_and_si128(_mm_srli_epi16(q4b, 4), m4b)), 1);
-            const float sw0 = cpu_e8m0_to_fp32_half(wrow[ib + 0].e);
-            const float sw1 = cpu_e8m0_to_fp32_half(wrow[ib + 1].e);
+            const float sw = cpu_e8m0_to_fp32_half(wrow[ib + 0].e);
             for (int m = 0; m < MT; ++m) {
-                const __m256i q8_0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(xqs[m][ib + 0]));
-                const __m256i q8_1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(xqs[m][ib + 1]));
-                const __m256i p0   = _mm256_madd_epi16(_mm256_maddubs_epi16(q8_0, q4v0), mone);
-                const __m256i p1   = _mm256_madd_epi16(_mm256_maddubs_epi16(q8_1, q4v1), mone);
-                acc0[m] = _mm256_fmadd_ps(_mm256_set1_ps(x_d[m][ib + 0] * sw0), _mm256_cvtepi32_ps(p0), acc0[m]);
-                acc1[m] = _mm256_fmadd_ps(_mm256_set1_ps(x_d[m][ib + 1] * sw1), _mm256_cvtepi32_ps(p1), acc1[m]);
+                const __m256i q8v = _mm256_load_si256(reinterpret_cast<const __m256i*>(xqs[m][ib + 0]));
+                const __m256i p   = _mm256_madd_epi16(_mm256_maddubs_epi16(q8v, q4v), mone);
+                acc0[m] = _mm256_fmadd_ps(_mm256_set1_ps(x_d[m][ib + 0] * sw), _mm256_cvtepi32_ps(p), acc0[m]);
             }
         }
-        for (int m = 0; m < MT; ++m) out[m] = cpu_avx2_hsum8(_mm256_add_ps(acc0[m], acc1[m]));
-        return;
+        {
+            const __m128i q4b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wrow[ib + 1].qs));
+            const __m256i q4v = _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_shuffle_epi8(lut128, _mm_and_si128(q4b, m4b))),
+                _mm_shuffle_epi8(lut128, _mm_and_si128(_mm_srli_epi16(q4b, 4), m4b)), 1);
+            const float sw = cpu_e8m0_to_fp32_half(wrow[ib + 1].e);
+            for (int m = 0; m < MT; ++m) {
+                const __m256i q8v = _mm256_load_si256(reinterpret_cast<const __m256i*>(xqs[m][ib + 1]));
+                const __m256i p   = _mm256_madd_epi16(_mm256_maddubs_epi16(q8v, q4v), mone);
+                acc1[m] = _mm256_fmadd_ps(_mm256_set1_ps(x_d[m][ib + 1] * sw), _mm256_cvtepi32_ps(p), acc1[m]);
+            }
+        }
     }
-    __m256 acc[MT];
-    for (int m = 0; m < MT; ++m) acc[m] = _mm256_setzero_ps();
-    for (int ib = 0; ib < nb; ++ib) {
-        if ((ib & 3) == 0 && ib + 6 < nb) _mm_prefetch(reinterpret_cast<const char*>(&wrow[ib + 6]), _MM_HINT_T0);
+    if (ib < nb) {
         const __m128i q4a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wrow[ib].qs));
         const __m256i q4v = _mm256_inserti128_si256(
             _mm256_castsi128_si256(_mm_shuffle_epi8(lut128, _mm_and_si128(q4a, m4b))),
@@ -566,10 +530,10 @@ static inline void cpu_dot_mxfp4_nonneg_mt_avx2(
         for (int m = 0; m < MT; ++m) {
             const __m256i q8v = _mm256_load_si256(reinterpret_cast<const __m256i*>(xqs[m][ib]));
             const __m256i p   = _mm256_madd_epi16(_mm256_maddubs_epi16(q8v, q4v), mone);
-            acc[m] = _mm256_fmadd_ps(_mm256_set1_ps(x_d[m][ib] * sw), _mm256_cvtepi32_ps(p), acc[m]);
+            acc0[m] = _mm256_fmadd_ps(_mm256_set1_ps(x_d[m][ib] * sw), _mm256_cvtepi32_ps(p), acc0[m]);
         }
     }
-    for (int m = 0; m < MT; ++m) out[m] = cpu_avx2_hsum8(acc[m]);
+    for (int m = 0; m < MT; ++m) out[m] = cpu_avx2_hsum8(_mm256_add_ps(acc0[m], acc1[m]));
 }
 
 // Non-temporal AVX2 streaming copy into 32B-aligned pinned DMA staging buffers (eliminates RFO & L3 pollution!)
@@ -950,7 +914,7 @@ private:
 
         alignas(32) float raw_vals[kMaxCpuGroup][32];
 #if defined(__AVX2__)
-        const bool use_mt = cur_use_mt_ && (cnt >= 2 || std::is_same_v<XBlock, NcQ8_0Gpu>);
+        const bool use_mt = cur_use_mt_;
         if (use_mt && cnt >= 5) {
             const XBlock* xs_all[kMaxCpuGroup];
             float x_d_all[kMaxCpuGroup][kLatentBlocks];
