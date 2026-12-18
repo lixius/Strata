@@ -11737,6 +11737,19 @@ int main(int argc, char** argv) {
         const int64_t need = strata::core::qsa_kv_elastic_need(target);
         if (need == 0) { kvg.cells = strata::core::qsa_kv_elastic_cells(); return true; }
         quiesce();
+#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
+        // Linux ROCm HIP (upstream e0a0ffdf1): nothing in flight (conversation parks' copies included) when the grow
+        // starts; paired with residency upload before unmap below and scale-only zeroing in layer.cpp pool_grow.
+        static const bool hip_elastic_fix = [] {
+            const char* e = std::getenv("STRATA_HIP_ELASTIC_KV_FIX");
+            return !(e != nullptr && e[0] == '0');
+        }();
+        if (hip_elastic_fix && cudaDeviceSynchronize() != cudaSuccess) {
+            std::fprintf(stderr, "strata: the device reported an error before the K/V grew: %s\n",
+                         cudaGetErrorString(cudaGetLastError()));
+            return false;
+        }
+#endif
         int64_t gave = 0, moved = 0;
         // the expert cache gives the K/V slots only when kvg_start found it able to (kvg.from_cache); otherwise the
         // K/V grows from new VRAM alone (grow_take below), as it does when the cache is at its floor
@@ -11804,6 +11817,15 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata: moving experts for the K/V failed: %s\n", cudaGetErrorString(cudaGetLastError()));
                 return false;
             }
+#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
+            // Linux ROCm HIP (upstream e0a0ffdf1): residency table stops pointing at given-up slots BEFORE unmap.
+            if (hip_elastic_fix && gave > 0 &&
+                (cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+                 cudaDeviceSynchronize() != cudaSuccess)) {
+                std::fprintf(stderr, "strata: the residency table upload failed: %s\n", cudaGetErrorString(cudaGetLastError()));
+                return false;
+            }
+#endif
             {
                 const int64_t c0 = (int64_t) ((xcache.slot_offset(kvg.lo) + G - 1) / G);
                 const int64_t c1 = (int64_t) (xcache.slot_offset(kvg.top) / G);
@@ -11811,8 +11833,13 @@ int main(int argc, char** argv) {
                     if (r.mapped(c))
                         if (const strata::core::VmmChunk h = r.unmap(c)) kvg.spare.push_back(h);
             }
+#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
+            if (!hip_elastic_fix && gave > 0 &&
+                cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+#else
             if (gave > 0 &&
                 cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+#endif
                 std::fprintf(stderr, "strata: the residency table upload failed: %s\n", cudaGetErrorString(cudaGetLastError()));
                 return false;
             }

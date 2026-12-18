@@ -661,26 +661,49 @@ int64_t pool_slots_mapped(const ElasticPool& p) {
 bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::VmmChunk()>& take) {
     const uint64_t G = strata::core::vmm_granularity();
     const int64_t slots = pool_slots(p, cells);
-    for (size_t a = 0; a < p.off.size(); ++a) {
+    std::vector<int64_t> fresh;
+    bool mapped_all = true;
+#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
+    // Linux ROCm HIP (upstream e0a0ffdf1): only the scale arrays (smaller per-slot size) of newly mapped chunks are
+    // zeroed; a cell's K and V are written before any attention reads them.  Opt-out: STRATA_HIP_ELASTIC_KV_FIX=0.
+    static const bool hip_elastic_fix = [] {
+        const char* e = std::getenv("STRATA_HIP_ELASTIC_KV_FIX");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    uint64_t max_per = 0;
+    for (const uint64_t b : p.per_slot) max_per = std::max(max_per, b);
+#endif
+    for (size_t a = 0; a < p.off.size() && mapped_all; ++a) {
         const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, slots);
-        std::vector<int64_t> fresh;
+        const size_t had = fresh.size();
+#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
+        const bool zero_it = !hip_elastic_fix || (a < p.per_slot.size() && p.per_slot[a] < max_per);
+        for (int64_t c = c0; c < c1; ++c)
+            if (!p.range.mapped(c)) fresh.push_back(zero_it ? c : -1 - c);
+#else
         for (int64_t c = c0; c < c1; ++c)
             if (!p.range.mapped(c)) fresh.push_back(c);
-        if (fresh.empty()) continue;
+#endif
+        if (fresh.size() == had) continue;
         if (!p.range.map_range(c0, c1, take)) {
             std::fprintf(stderr, "strata: the elastic K/V could not map %zu chunks (the driver has no VRAM left)\n",
-                         fresh.size());
+                         fresh.size() - had);
+            mapped_all = false;
+        }
+    }
+    // what the chunks held before (another pool's cells, an expert) is not K/V: zeroed, as a new session is - also the
+    // ones a failed map left mapped, which a later grow no longer counts as new
+    for (const int64_t c : fresh)
+#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
+        if (c >= 0 && p.range.mapped(c) && cudaMemset(p.range.base() + (uint64_t) c * G, 0, (size_t) G) != cudaSuccess) {
+#else
+        if (p.range.mapped(c) && cudaMemset(p.range.base() + (uint64_t) c * G, 0, (size_t) G) != cudaSuccess) {
+#endif
+            std::fprintf(stderr, "strata: the elastic K/V could not clear a chunk: %s\n",
+                         cudaGetErrorString(cudaGetLastError()));
             return false;
         }
-        // what the chunk held before (another pool's cells, an expert) is not K/V: zeroed, as a new session is
-        for (const int64_t c : fresh)
-            if (cudaMemset(p.range.base() + (uint64_t) c * G, 0, (size_t) G) != cudaSuccess) {
-                std::fprintf(stderr, "strata: the elastic K/V could not clear a chunk: %s\n",
-                             cudaGetErrorString(cudaGetLastError()));
-                return false;
-            }
-    }
-    return true;
+    return mapped_all;
 }
 }  // namespace
 
