@@ -492,7 +492,7 @@ inline void nc_rmsnorm(
 //    Matches mlp.py: relu(clamp_scale * tanh(x / clamp_scale))^2
 //    0 B LDS, 0 B spill, handles Dense FFN (12288) & Shared/Routed Experts (4096).
 // ============================================================================
-template <bool WRITE_F32, bool WRITE_ACT, bool WRITE_Q80>
+template <bool WRITE_F32, bool WRITE_ACT, bool WRITE_Q80, bool U8_NONNEG = false>
 __launch_bounds__(256, 4)
 __global__ void nc_clamped_relu2_q8_kernel(
     const float* __restrict__ x,
@@ -512,7 +512,9 @@ __global__ void nc_clamped_relu2_q8_kernel(
     const float y = nc_clamped_relu2_val(x[idx], clamp_scale, inv_clamp_scale);
 
     if constexpr (WRITE_F32) out_f32[idx] = y;
-    if constexpr (WRITE_ACT || WRITE_Q80) {
+    if constexpr (U8_NONNEG && WRITE_ACT && !WRITE_Q80) {
+        nc_quant32_nonneg_to_u8act(y, lane64, out_act + blk);
+    } else if constexpr (WRITE_ACT || WRITE_Q80) {
         nc_quant32_to_q8act_and_q80(
             y, lane64,
             WRITE_ACT ? (out_act + blk) : nullptr,
@@ -522,12 +524,21 @@ __global__ void nc_clamped_relu2_q8_kernel(
 
 inline void nc_clamped_relu2(
     const float* x, float* out_f32, NcQ8Act* out_act, NcQ80Block* out_q80,
-    int64_t num_elems, hipStream_t st, float clamp_scale = NC_CLAMP_SCALE) {
+    int64_t num_elems, hipStream_t st, float clamp_scale = NC_CLAMP_SCALE,
+    bool u8_nonneg = false) {
     if (num_elems <= 0) return;
     const int64_t nb = num_elems >> 5;
     const unsigned grid = static_cast<unsigned>((nb + 7) / 8);
     const float inv_s = 1.0f / clamp_scale;
     const int mask = (out_f32 ? 1 : 0) | (out_act ? 2 : 0) | (out_q80 ? 4 : 0);
+    if (u8_nonneg && out_act && !out_q80) {
+        if (out_f32) {
+            nc_clamped_relu2_q8_kernel<true,  true, false, true><<<grid, 256, 0, st>>>(x, out_f32, out_act, nullptr, nb, clamp_scale, inv_s);
+        } else {
+            nc_clamped_relu2_q8_kernel<false, true, false, true><<<grid, 256, 0, st>>>(x, nullptr, out_act, nullptr, nb, clamp_scale, inv_s);
+        }
+        return;
+    }
     switch (mask) {
         case 1: nc_clamped_relu2_q8_kernel<true,  false, false><<<grid, 256, 0, st>>>(x, out_f32, nullptr, nullptr, nb, clamp_scale, inv_s); break;
         case 2: nc_clamped_relu2_q8_kernel<false, true,  false><<<grid, 256, 0, st>>>(x, nullptr, out_act, nullptr, nb, clamp_scale, inv_s); break;

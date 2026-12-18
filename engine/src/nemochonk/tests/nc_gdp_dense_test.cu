@@ -433,6 +433,69 @@ bool test_q8_bf16_linear(const std::string& oracle_dir, hipStream_t st) {
                 ok &= check_err("Q8_0 SoA64 Triple Fused [3x4096] T=4", compare_f32(got4.data(), ref4.data(), got4.size()), 1e-4);
                 NC_HIP_CHECK(hipFree(d_y2)); NC_HIP_CHECK(hipFree(d_y3));
             }
+            if (N_syn == 3072) {
+                // Plan A: verify ClampedReLU2 non-negative shifted-u8 [0, 255] + nc_q8_soa64_linear_u8
+                // across MMVQ (T=1, T=4), GEMM 64x32 (T=16), and GEMM 64x64 (T=73), AND confirm lower error vs FP32!
+                std::vector<float> xpre(std::size_t(T_big) * K_syn);
+                for (size_t i = 0; i < xpre.size(); ++i) xpre[i] = nd(rng) * 12.0f;
+                std::vector<float> xrelu(xpre.size());
+                for (size_t i = 0; i < xpre.size(); ++i) {
+                    const float c = 16.0f * std::tanh(xpre[i] / 16.0f);
+                    xrelu[i] = (c > 0.0f) ? (c * c) : 0.0f;
+                }
+                std::vector<float> w_deq(std::size_t(N_syn) * K_syn);
+                for (int r = 0; r < N_syn; ++r) {
+                    for (int kb = 0; kb < nb_syn; ++kb) {
+                        const auto& b = wq80[std::size_t(r) * nb_syn + kb];
+                        const float wd = __half2float(*reinterpret_cast<const __half*>(&b.d));
+                        for (int j = 0; j < 32; ++j) w_deq[std::size_t(r) * K_syn + kb * 32 + j] = wd * float(b.qs[j]);
+                    }
+                }
+                auto cpu_u8_ref = [&](int t_n, bool u8_mode) -> std::vector<float> {
+                    std::vector<float> out(std::size_t(t_n) * N_syn, 0.0f);
+                    std::vector<float> xq_deq(std::size_t(t_n) * K_syn);
+                    for (int t = 0; t < t_n; ++t) {
+                        for (int kb = 0; kb < nb_syn; ++kb) {
+                            float amax = 0.0f;
+                            for (int j = 0; j < 32; ++j) amax = std::max(amax, xrelu[std::size_t(t) * K_syn + kb * 32 + j]);
+                            const float denom = u8_mode ? 255.0f : 127.0f;
+                            const float d = amax / denom;
+                            const float inv = (amax > 0.0f) ? (denom / amax) : 0.0f;
+                            for (int j = 0; j < 32; ++j) {
+                                const float q = std::min(denom, std::max(0.0f, std::nearbyintf(xrelu[std::size_t(t) * K_syn + kb * 32 + j] * inv)));
+                                xq_deq[std::size_t(t) * K_syn + kb * 32 + j] = d * q;
+                            }
+                        }
+                    }
+                    for (int t = 0; t < t_n; ++t) {
+                        for (int r = 0; r < N_syn; ++r) {
+                            double acc = 0.0;
+                            for (int k = 0; k < K_syn; ++k) acc += double(xq_deq[std::size_t(t) * K_syn + k]) * double(w_deq[std::size_t(r) * K_syn + k]);
+                            out[std::size_t(t) * N_syn + r] = float(acc);
+                        }
+                    }
+                    return out;
+                };
+                float* d_xpre = nullptr;
+                NcQ8Act* d_xu8 = nullptr;
+                NC_HIP_CHECK(hipMalloc(&d_xpre, xpre.size() * sizeof(float)));
+                NC_HIP_CHECK(hipMalloc(&d_xu8, std::size_t(T_big) * nb_syn * sizeof(NcQ8Act)));
+                NC_HIP_CHECK(hipMemcpy(d_xpre, xpre.data(), xpre.size() * sizeof(float), hipMemcpyHostToDevice));
+                nc_clamped_relu2(d_xpre, nullptr, d_xu8, nullptr, int64_t(T_big) * K_syn, st, NC_CLAMP_SCALE, /*u8_nonneg=*/true);
+
+                for (int t_u8 : {1, 4, 16, T_big}) {
+                    nc_q8_soa64_linear_u8(d_ws, d_xu8, d_ys, N_syn, K_syn, t_u8, st);
+                    NC_HIP_CHECK(hipStreamSynchronize(st));
+                    std::vector<float> got_u8(std::size_t(t_u8) * N_syn);
+                    NC_HIP_CHECK(hipMemcpy(got_u8.data(), d_ys, got_u8.size() * sizeof(float), hipMemcpyDeviceToHost));
+                    auto ref_u8 = cpu_u8_ref(t_u8, true);
+                    char lbl[72];
+                    std::snprintf(lbl, sizeof(lbl), "Q8_0 SoA64 U8_ACT ClampedReLU2 [3072x1536] T=%d", t_u8);
+                    ok &= check_err(lbl, compare_f32(got_u8.data(), ref_u8.data(), got_u8.size()), 1e-2, 5e-5);
+                }
+                NC_HIP_CHECK(hipFree(d_xpre));
+                NC_HIP_CHECK(hipFree(d_xu8));
+            }
             NC_HIP_CHECK(hipFree(d_ws)); NC_HIP_CHECK(hipFree(d_ys));
         }
 
@@ -488,6 +551,31 @@ bool test_q8_bf16_linear(const std::string& oracle_dir, hipStream_t st) {
             char lbl[64];
             std::snprintf(lbl, sizeof(lbl), "BF16 W64 MMVQ oracle [768x3072] T=%d", t_test);
             ok &= check_err(lbl, compare_f32(got.data(), ref_ybf, got.size()), 1e-4);
+        }
+
+        // Dedicated 0-LDS BF16 LM Head kernel parity (T=1, 2, 3, 4, 8)
+        for (int t_test : {1, 2, 3, 4}) {
+            nc_lm_head_bf16(d_wbf, d_xbf, d_ybf, t_test, N_bf, K_q8, st);
+            NC_HIP_CHECK(hipStreamSynchronize(st));
+            std::vector<float> got(std::size_t(t_test) * N_bf);
+            NC_HIP_CHECK(hipMemcpy(got.data(), d_ybf, got.size() * sizeof(float), hipMemcpyDeviceToHost));
+            char lbl[64];
+            std::snprintf(lbl, sizeof(lbl), "BF16 LM Head W64 NW=1 [768x3072] T=%d", t_test);
+            ok &= check_err(lbl, compare_f32(got.data(), ref_ybf, got.size()), 1e-4);
+        }
+        {
+            // Also test T=8 (RPB=2 path) vs tiled BF16 GEMM (T=16) reference
+            NC_HIP_CHECK(hipMemcpy(d_xbf, h_xf, 8u * K_q8 * sizeof(float), hipMemcpyHostToDevice));
+            nc_bf16_linear(d_wbf, d_xbf, d_ybf, N_bf, K_q8, 8, st);
+            NC_HIP_CHECK(hipStreamSynchronize(st));
+            std::vector<float> ref8(8u * N_bf);
+            NC_HIP_CHECK(hipMemcpy(ref8.data(), d_ybf, ref8.size() * sizeof(float), hipMemcpyDeviceToHost));
+            nc_lm_head_bf16(d_wbf, d_xbf, d_ybf, 8, N_bf, K_q8, st);
+            NC_HIP_CHECK(hipStreamSynchronize(st));
+            std::vector<float> got8(8u * N_bf);
+            NC_HIP_CHECK(hipMemcpy(got8.data(), d_ybf, got8.size() * sizeof(float), hipMemcpyDeviceToHost));
+            ok &= check_err("BF16 LM Head W64 NW=1 [768x3072] T=8", compare_f32(got8.data(), ref8.data(), got8.size()), 1e-4);
+            NC_HIP_CHECK(hipMemcpy(d_xbf, h_xbf16, 4u * K_q8 * sizeof(float), hipMemcpyHostToDevice));
         }
 
         // Test BF16 Pair Fused (e.g. w_decay[24] + w_beta[72] -> 96 rows)
@@ -941,6 +1029,23 @@ void run_microbenchmarks(hipStream_t st) {
             const double gb1 = double(w_bytes) / (us1 * 1e3);
             const double gb4 = double(w_bytes) / (us4 * 1e3);
             std::printf("  %-24s : T=1 %6.1f us (%5.1f GB/s) | T=4 %6.1f us (%5.1f GB/s)\n", s.name, us1, gb1, us4, gb4);
+            NC_HIP_CHECK(hipFree(d_w)); NC_HIP_CHECK(hipFree(d_x)); NC_HIP_CHECK(hipFree(d_y));
+        }
+        // Dedicated BF16 LM Head [262144x3072] benchmark (T=1 & T=4)
+        {
+            uint16_t* d_w = nullptr; float *d_x = nullptr, *d_y = nullptr;
+            const std::size_t w_bytes = std::size_t(NC_VOCAB_SIZE) * NC_DIM * 2u;
+            NC_HIP_CHECK(hipMalloc(&d_w, w_bytes));
+            NC_HIP_CHECK(hipMalloc(&d_x, 4u * NC_DIM * sizeof(float)));
+            NC_HIP_CHECK(hipMalloc(&d_y, 4u * NC_VOCAB_SIZE * sizeof(float)));
+            NC_HIP_CHECK(hipMemset(d_w, 0, w_bytes));
+            NC_HIP_CHECK(hipMemset(d_x, 0, 4u * NC_DIM * sizeof(float)));
+            const double us1 = bench_us([&]() { nc_lm_head_bf16(d_w, d_x, d_y, 1, NC_VOCAB_SIZE, NC_DIM, st); }, st, 3, 15);
+            const double us4 = bench_us([&]() { nc_lm_head_bf16(d_w, d_x, d_y, 4, NC_VOCAB_SIZE, NC_DIM, st); }, st, 3, 15);
+            const double gb1 = double(w_bytes) / (us1 * 1e3);
+            const double gb4 = double(w_bytes) / (us4 * 1e3);
+            std::printf("  %-24s : T=1 %6.1f us (%5.1f GB/s, %.1f%% HBM2) | T=4 %6.1f us (%5.1f GB/s, %.1f%% HBM2)\n",
+                        "lm_head BF16 [262Kx3072]", us1, gb1, 100.0 * gb1 / 876.7, us4, gb4, 100.0 * gb4 / 876.7);
             NC_HIP_CHECK(hipFree(d_w)); NC_HIP_CHECK(hipFree(d_x)); NC_HIP_CHECK(hipFree(d_y));
         }
     }

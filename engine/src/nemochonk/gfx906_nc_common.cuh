@@ -323,6 +323,31 @@ __device__ __forceinline__ void nc_quant32_to_q8act_and_q80(
     }
 }
 
+// Non-negative activation quantizer (e.g. ClampedReLU2 in [0, 256]):
+// Uses full 8-bit [0, 255] resolution with exact FP32 scale (2x finer than signed [0, 127]),
+// storing shifted int8 `q - 128` in [-128, 127] so gfx906 `sdot4` computes:
+//   sum(w_i * q_i) = sum(w_i * (q_i - 128)) + 128 * sum(w_i)
+// with zero precision loss and exact 0.0f output when amax == 0.
+__device__ __forceinline__ void nc_quant32_nonneg_to_u8act(
+    float val, int lane64, NcQ8Act* dst_act) {
+    const float amax = nc_wave_max32_dpp(val, lane64);
+    const float d = amax * (1.0f / 255.0f);
+    const float inv_d = (amax > 0.0f) ? (255.0f / amax) : 0.0f;
+    const int l32 = lane64 & 31;
+    int q = __float2int_rn(val * inv_d);
+    q = (q < 0) ? 0 : ((q > 255) ? 255 : q);
+    dst_act->qs[l32] = static_cast<int8_t>(q - 128);
+    if (l32 == 0) dst_act->d = d;
+}
+
+inline bool nc_ffn_u8_act_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_NC_FFN_U8_ACT");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    return on;
+}
+
 // Standalone F32 -> Q8Act / Q8_0 quantization kernel (0 B spill, 0 LDS).
 template <bool WRITE_ACT, bool WRITE_Q80>
 __launch_bounds__(256, 4)

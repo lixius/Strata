@@ -257,7 +257,8 @@ struct NcBlockWeights {
     const void*     dsa_wo = nullptr;            // Q8_0 SoA64 [3072, 4096]
     const float*    dsa_idx_q_norm_w = nullptr;  // F32  [3072]
     const float*    dsa_idx_q_norm_b = nullptr;  // F32  [3072]
-    const void*     dsa_idx_wq_b = nullptr;      // Q8_0 SoA64 [512, 3072]
+    const void*     dsa_idx_wq_b = nullptr;      // Q8_0 SoA64 OR BF16 [512, 3072]
+    bool            dsa_idx_wq_b_is_bf16 = false;
     const uint16_t* dsa_idx_wk = nullptr;        // BF16 [128, 3072]
     const uint16_t* dsa_idx_wproj = nullptr;     // BF16 [4, 3072]
     const float*    dsa_idx_k_norm_w = nullptr;  // F32  [128]
@@ -295,7 +296,8 @@ struct NcMtpWeights {
     const void*     dsa_wo = nullptr;           // Q8_0 SoA64 [3072, 4096]
     const float*    dsa_idx_q_norm_w = nullptr; // F32  [3072]
     const float*    dsa_idx_q_norm_b = nullptr; // F32  [3072]
-    const void*     dsa_idx_wq_b = nullptr;     // Q8_0 SoA64 [512, 3072]
+    const void*     dsa_idx_wq_b = nullptr;     // Q8_0 SoA64 OR BF16 [512, 3072]
+    bool            dsa_idx_wq_b_is_bf16 = false;
     const uint16_t* dsa_idx_wk = nullptr;       // BF16 [128, 3072]
     const uint16_t* dsa_idx_wproj = nullptr;    // BF16 [4, 3072]
     const float*    dsa_idx_k_norm_w = nullptr; // F32  [128]
@@ -340,7 +342,8 @@ struct NcRunner::Impl {
     // Resolved global & per-block pointers
     const float* w_readout_logit = nullptr;
     const float* w_final_norm = nullptr;
-    const void*  w_lm_head = nullptr; // Q8_0 SoA64 [262144, 3072]
+    const void*  w_lm_head = nullptr; // Q8_0 SoA64 OR BF16 [262144, 3072]
+    bool         w_lm_head_is_bf16 = false;
     NcBlockWeights blocks[NC_NUM_BLOCKS]{};
     NcMtpWeights   mtp{};
 
@@ -399,9 +402,10 @@ struct NcRunner::Impl {
     float*              d_topk_weights = nullptr;  // [max_T, 10]
     int32_t*            h_topk_pinned = nullptr;   // [max_T, 10]
     float*              d_latent_in = nullptr;     // [max_T, 768] FP32
-    nc_moe::NcQ8_0Gpu*  d_latent_gpu_q8 = nullptr; // [max_T, 24]
-    nc_moe::NcBlockQ8_0* d_latent_cpu_q8 = nullptr;// [max_T, 24]
-    nc_moe::NcBlockQ8_0* h_latent_pinned = nullptr;// [max_T, 24]
+    nc_moe::NcQ8_0Gpu*  d_latent_gpu_q8 = nullptr;     // [max_T, 24]
+    nc_moe::NcBlockQ8_0* d_latent_cpu_q8 = nullptr;    // [max_T, 24] (legacy STRATA_NC_MOE_U8_ACT=0)
+    nc_moe::NcBlockQ8_0* h_latent_pinned = nullptr;    // [max_T, 24] (legacy)
+    nc_moe::NcQ8_0Gpu*  h_latent_gpu_pinned = nullptr; // [max_T, 24] (Plan A FP32 scale shared with GPU)
     float*              d_pair_out = nullptr;      // [max_T * 10, 768] FP32
     float*              d_latent_out = nullptr;    // [max_T, 768] FP32
 
@@ -621,6 +625,8 @@ struct NcRunner::Impl {
         w_final_norm    = static_cast<const float*>(gptr("norm.weight"));
         w_lm_head       = gptr("output.weight");
         if (!w_readout_logit || !w_final_norm || !w_lm_head) return false;
+        w_lm_head_is_bf16 = (trunk_idx.find("output.weight")->dtype == NC_DTYPE_BF16);
+        int trunk_idx_wqb_bf16 = 0;
 
         for (int b = 0; b < NC_NUM_BLOCKS; ++b) {
             char pfx[16];
@@ -652,6 +658,10 @@ struct NcRunner::Impl {
                 bw.dsa_idx_q_norm_w = static_cast<const float*>(gptr(p + "dsa.idx.q_input_norm.w"));
                 bw.dsa_idx_q_norm_b = static_cast<const float*>(gptr(p + "dsa.idx.q_input_norm.b"));
                 bw.dsa_idx_wq_b     = gptr(p + "dsa.idx.wq_b");
+                if (bw.dsa_idx_wq_b) {
+                    bw.dsa_idx_wq_b_is_bf16 = (trunk_idx.find(p + "dsa.idx.wq_b")->dtype == NC_DTYPE_BF16);
+                    if (bw.dsa_idx_wq_b_is_bf16) ++trunk_idx_wqb_bf16;
+                }
                 bw.dsa_idx_wk       = static_cast<const uint16_t*>(gptr(p + "dsa.idx.wk"));
                 bw.dsa_idx_wproj    = static_cast<const uint16_t*>(gptr(p + "dsa.idx.weights_proj"));
                 bw.dsa_idx_k_norm_w = static_cast<const float*>(gptr(p + "dsa.idx.k_norm.w"));
@@ -718,6 +728,9 @@ struct NcRunner::Impl {
             mtp.dsa_idx_q_norm_w  = static_cast<const float*>(mptr("mtp.l0.dsa.idx.q_input_norm.w"));
             mtp.dsa_idx_q_norm_b  = static_cast<const float*>(mptr("mtp.l0.dsa.idx.q_input_norm.b"));
             mtp.dsa_idx_wq_b      = mptr("mtp.l0.dsa.idx.wq_b");
+            if (mtp.dsa_idx_wq_b) {
+                mtp.dsa_idx_wq_b_is_bf16 = (mtp_idx.find("mtp.l0.dsa.idx.wq_b")->dtype == NC_DTYPE_BF16);
+            }
             mtp.dsa_idx_wk        = static_cast<const uint16_t*>(mptr("mtp.l0.dsa.idx.wk"));
             mtp.dsa_idx_wproj     = static_cast<const uint16_t*>(mptr("mtp.l0.dsa.idx.weights_proj"));
             mtp.dsa_idx_k_norm_w  = static_cast<const float*>(mptr("mtp.l0.dsa.idx.k_norm.w"));
@@ -747,6 +760,13 @@ struct NcRunner::Impl {
             std::fprintf(stderr, "[load] mtp.bin GPU %.1f MiB uploaded (%d Q8_0 SoA64) + 512 MXFP4 experts attached\n",
                          mtp_gpu_bytes / (1024.0 * 1024.0), repacked_mtp);
         }
+        std::fprintf(stderr, "[load] precision: lm_head=%s idx_wq_b=%s(%d/8+mtp:%d) kv=%s moe_act=%s ffn_act=%s\n",
+                     w_lm_head_is_bf16 ? "BF16" : "Q8_0",
+                     trunk_idx_wqb_bf16 == NC_NUM_DSA_LAYERS ? "BF16" : (trunk_idx_wqb_bf16 > 0 ? "MIXED" : "Q8_0"),
+                     trunk_idx_wqb_bf16, mtp.dsa_idx_wq_b_is_bf16 ? 1 : 0,
+                     nc_dsa::dsa_kv_bf16_on() ? "BF16" : "FP16(clamped)",
+                     nc_moe::moe_u8_act_on() ? "U8+F32d" : "I7+F16d",
+                     nc_ffn_u8_act_on() ? "U8+F32d" : "I7+F16d");
 
         // Compute pack identity fingerprint for conversation cache safety
         {
@@ -757,6 +777,10 @@ struct NcRunner::Impl {
             if (::stat(experts_path.c_str(), &st_exp) == 0) {
                 info.experts_file_bytes = static_cast<uint64_t>(st_exp.st_size);
                 fp = fnv1a_bytes(fp, &info.experts_file_bytes, sizeof(info.experts_file_bytes));
+            }
+            if (nc_dsa::dsa_kv_bf16_on()) {
+                static constexpr char kKvBf16Tag[] = "KV_BF16_V1";
+                fp = fnv1a_bytes(fp, kKvBf16Tag, sizeof(kKvBf16Tag) - 1);
             }
             info.pack_fingerprint = fp;
         }
@@ -789,8 +813,9 @@ struct NcRunner::Impl {
                 return false;
             }
         }
-        std::fprintf(stderr, "[kv] %d DSA caches (ctx=%d, resident=%d): %.1f MiB VRAM, %.1f MiB pinned host\n",
+        std::fprintf(stderr, "[kv] %d DSA caches (ctx=%d, resident=%d, kv=%s): %.1f MiB VRAM, %.1f MiB pinned host\n",
                      n_dsa_total, info.max_ctx, info.kv_resident,
+                     nc_dsa::dsa_kv_bf16_on() ? "BF16" : "FP16(clamped)",
                      total_kv_vram / (1024.0 * 1024.0), total_kv_host / (1024.0 * 1024.0));
 
         // Activation scratch buffers
@@ -832,6 +857,7 @@ struct NcRunner::Impl {
         NC_HIP_CHECK(hipMalloc(reinterpret_cast<void**>(&d_latent_gpu_q8), Tsz * nc_moe::kLatentBlocks * sizeof(nc_moe::NcQ8_0Gpu)));
         NC_HIP_CHECK(hipMalloc(reinterpret_cast<void**>(&d_latent_cpu_q8), Tsz * nc_moe::kLatentBlocks * sizeof(nc_moe::NcBlockQ8_0)));
         NC_HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&h_latent_pinned), Tsz * nc_moe::kLatentBlocks * sizeof(nc_moe::NcBlockQ8_0), hipHostMallocDefault));
+        NC_HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&h_latent_gpu_pinned), Tsz * nc_moe::kLatentBlocks * sizeof(nc_moe::NcQ8_0Gpu), hipHostMallocDefault));
         NC_HIP_CHECK(hipMalloc(reinterpret_cast<void**>(&d_pair_out), Tsz * NC_MOE_TOPK * NC_MOE_LATENT_DIM * sizeof(float)));
         NC_HIP_CHECK(hipMalloc(reinterpret_cast<void**>(&d_latent_out), Tsz * NC_MOE_LATENT_DIM * sizeof(float)));
 
@@ -940,7 +966,7 @@ struct NcRunner::Impl {
         freep(d_idx_ln_f32); freep(d_idx_ln_q8); freep(d_idx_q_raw); freep(d_idx_k_raw); freep(d_idx_w_raw);
         freep(d_ffn_mid); freep(d_ffn_mid_q8);
         freep(d_router_logits); freep(d_topk_ids); freep(d_topk_weights); freeh(h_topk_pinned);
-        freep(d_latent_in); freep(d_latent_gpu_q8); freep(d_latent_cpu_q8); freeh(h_latent_pinned);
+        freep(d_latent_in); freep(d_latent_gpu_q8); freep(d_latent_cpu_q8); freeh(h_latent_pinned); freeh(h_latent_gpu_pinned);
         freep(d_pair_out); freep(d_latent_out);
         freep(d_h_final); freep(d_h_final_q8); freep(d_h_last); freep(d_h_verify); freep(d_logits);
         freep(d_mtp_embed_f32); freep(d_mtp_cat_q8); freep(d_mtp_res);
@@ -996,7 +1022,7 @@ struct NcRunner::Impl {
     void run_dsa_mixer(const void* w_qkv,
                        const void* w_wo,
                        const float* idx_q_norm_w, const float* idx_q_norm_b,
-                       const void* idx_wq_b,
+                       const void* idx_wq_b, bool idx_wq_b_is_bf16,
                        const uint16_t* idx_wk, const uint16_t* idx_wproj,
                        const float* idx_k_norm_w, const float* idx_k_norm_b,
                        nc_dsa::NcDsaLayerCache& cache,
@@ -1005,7 +1031,7 @@ struct NcRunner::Impl {
         const bool do_p = (prof != nullptr);
         double ts = do_p ? (NC_HIP_CHECK(hipStreamSynchronize(st)), now_us()) : 0.0;
 
-        // 1. QKV projection (Q8_0 SoA64 [4608, 3072]) + FP16 KV cache write
+        // 1. QKV projection (Q8_0 SoA64 [4608, 3072]) + KV cache write (BF16 or clamped FP16)
         nc_q8_soa64_linear(w_qkv, d_x_q8, d_dsa_qkv, 4608, NC_DIM, T, st);
         nc_dsa::launch_kv_write(d_dsa_qkv + NC_DSA_Q_DIM,
                                 d_dsa_qkv + NC_DSA_Q_DIM + NC_DSA_KV_DIM,
@@ -1015,8 +1041,12 @@ struct NcRunner::Impl {
         // 2. Lightning Indexer: q_input_norm -> wq_b [512,3072], wk [128,3072] + weights_proj [4,3072] -> Top-2048
         nc_dsa::launch_layernorm_3072_q8(d_x_f32, idx_q_norm_w, idx_q_norm_b,
                                          d_idx_ln_f32, nullptr, T, st, info.cfg.dsa_idx_norm_eps);
-        nc_quantize_f32_to_q8(d_idx_ln_f32, d_idx_ln_q8, nullptr, int64_t(T) * NC_DIM, st);
-        nc_q8_soa64_linear(idx_wq_b, d_idx_ln_q8, d_idx_q_raw, 512, NC_DIM, T, st);
+        if (idx_wq_b_is_bf16) {
+            nc_bf16_linear(static_cast<const uint16_t*>(idx_wq_b), d_idx_ln_f32, d_idx_q_raw, 512, NC_DIM, T, st);
+        } else {
+            nc_quantize_f32_to_q8(d_idx_ln_f32, d_idx_ln_q8, nullptr, int64_t(T) * NC_DIM, st);
+            nc_q8_soa64_linear(idx_wq_b, d_idx_ln_q8, d_idx_q_raw, 512, NC_DIM, T, st);
+        }
         nc_bf16_linear_pair(idx_wk, d_idx_k_raw, 128,
                             idx_wproj, d_idx_w_raw, 4,
                             d_x_f32, NC_DIM, T, st);
@@ -1108,12 +1138,12 @@ struct NcRunner::Impl {
                     rd2_ptr        = &rd2;
                 }
             } else {
-                // Fuse block 39 final write with wide_residual_readout + final RMSNorm + Q8Act!
+                // Fuse block 39 final write with wide_residual_readout + final RMSNorm (+ Q8Act if Q8 lm_head)
                 rd1.read_logit = w_readout_logit;
                 rd1.norm_w     = w_final_norm;
                 rd1.eps        = info.cfg.norm_eps;
                 rd1.out_f32    = d_h_final;
-                rd1.out_q8act  = d_h_final_q8;
+                rd1.out_q8act  = w_lm_head_is_bf16 ? nullptr : d_h_final_q8;
             }
         };
 
@@ -1136,13 +1166,23 @@ struct NcRunner::Impl {
                                     d_shortcut_f32, NC_DIM, T, st);
                 nc_moe::launch_sigmoid_bias_topk(d_router_logits, bw.moe_router_biases,
                                                  d_topk_ids, d_topk_weights, T, st, info.cfg.routed_scale);
-                nc_moe::launch_quantize_latent_q8(d_latent_in, d_latent_gpu_q8, d_latent_cpu_q8, T, st);
-                NC_HIP_CHECK(hipMemcpyAsync(h_topk_pinned, d_topk_ids,
-                                            size_t(T) * NC_MOE_TOPK * sizeof(int32_t),
-                                            hipMemcpyDeviceToHost, st));
-                NC_HIP_CHECK(hipMemcpyAsync(h_latent_pinned, d_latent_cpu_q8,
-                                            size_t(T) * nc_moe::kLatentBlocks * sizeof(nc_moe::NcBlockQ8_0),
-                                            hipMemcpyDeviceToHost, st));
+                if (nc_moe::moe_u8_act_on()) {
+                    nc_moe::launch_quantize_latent_q8(d_latent_in, d_latent_gpu_q8, nullptr, T, st, 1);
+                    NC_HIP_CHECK(hipMemcpyAsync(h_topk_pinned, d_topk_ids,
+                                                size_t(T) * NC_MOE_TOPK * sizeof(int32_t),
+                                                hipMemcpyDeviceToHost, st));
+                    NC_HIP_CHECK(hipMemcpyAsync(h_latent_gpu_pinned, d_latent_gpu_q8,
+                                                size_t(T) * nc_moe::kLatentBlocks * sizeof(nc_moe::NcQ8_0Gpu),
+                                                hipMemcpyDeviceToHost, st));
+                } else {
+                    nc_moe::launch_quantize_latent_q8(d_latent_in, d_latent_gpu_q8, d_latent_cpu_q8, T, st, 0);
+                    NC_HIP_CHECK(hipMemcpyAsync(h_topk_pinned, d_topk_ids,
+                                                size_t(T) * NC_MOE_TOPK * sizeof(int32_t),
+                                                hipMemcpyDeviceToHost, st));
+                    NC_HIP_CHECK(hipMemcpyAsync(h_latent_pinned, d_latent_cpu_q8,
+                                                size_t(T) * nc_moe::kLatentBlocks * sizeof(nc_moe::NcBlockQ8_0),
+                                                hipMemcpyDeviceToHost, st));
+                }
                 NC_HIP_CHECK(hipEventRecord(ev_route, st));
                 if (do_p) { NC_HIP_CHECK(hipEventSynchronize(ev_route)); prof->moe_route_down_us += (now_us() - ts); }
             }
@@ -1176,7 +1216,8 @@ struct NcRunner::Impl {
             } else {
                 const int di = sp.dsa_idx;
                 run_dsa_mixer(bw.dsa_qkv, bw.dsa_wo,
-                              bw.dsa_idx_q_norm_w, bw.dsa_idx_q_norm_b, bw.dsa_idx_wq_b,
+                              bw.dsa_idx_q_norm_w, bw.dsa_idx_q_norm_b,
+                              bw.dsa_idx_wq_b, bw.dsa_idx_wq_b_is_bf16,
                               bw.dsa_idx_wk, bw.dsa_idx_wproj,
                               bw.dsa_idx_k_norm_w, bw.dsa_idx_k_norm_b,
                               dsa_caches[di], pos0, T, prof);
@@ -1223,8 +1264,13 @@ struct NcRunner::Impl {
                 if (do_p) { NC_HIP_CHECK(hipStreamSynchronize(st)); const double tn = now_us(); prof->wide_res_us += (tn - ts); ts = tn; }
 
                 nc_q8_soa64_linear(bw.dense_w1, d_x_q8, d_ffn_mid, NC_DENSE_HIDDEN, NC_DIM, T, st);
-                nc_clamped_relu2(d_ffn_mid, nullptr, d_ffn_mid_q8, nullptr, int64_t(T) * NC_DENSE_HIDDEN, st, info.cfg.clamp_scale);
-                nc_q8_soa64_linear(bw.dense_w2, d_ffn_mid_q8, d_ffn_out, NC_DIM, NC_DENSE_HIDDEN, T, st);
+                const bool ffn_u8 = nc_ffn_u8_act_on();
+                nc_clamped_relu2(d_ffn_mid, nullptr, d_ffn_mid_q8, nullptr, int64_t(T) * NC_DENSE_HIDDEN, st, info.cfg.clamp_scale, ffn_u8);
+                if (ffn_u8) {
+                    nc_q8_soa64_linear_u8(bw.dense_w2, d_ffn_mid_q8, d_ffn_out, NC_DIM, NC_DENSE_HIDDEN, T, st);
+                } else {
+                    nc_q8_soa64_linear(bw.dense_w2, d_ffn_mid_q8, d_ffn_out, NC_DIM, NC_DENSE_HIDDEN, T, st);
+                }
                 if (do_p) { NC_HIP_CHECK(hipStreamSynchronize(st)); const double tn = now_us(); prof->dense_ffn_us += (tn - ts); ts = tn; }
 
                 NcWideWriteSpec wr{};
@@ -1268,17 +1314,30 @@ struct NcRunner::Impl {
                 //    + WideRes!) so CPU misses overlap with mixer tail + shared_experts + VRAM-hit experts!
                 if (!do_p) {
                     NC_HIP_CHECK(hipEventSynchronize(ev_route));
-                    expert_cache.submit_layer_cpu(sp.moe_idx, T, h_topk_pinned, h_latent_pinned, moe_h);
+                    if (nc_moe::moe_u8_act_on()) {
+                        expert_cache.submit_layer_cpu(sp.moe_idx, T, h_topk_pinned, h_latent_gpu_pinned, moe_h);
+                    } else {
+                        expert_cache.submit_layer_cpu(sp.moe_idx, T, h_topk_pinned, h_latent_pinned, moe_h);
+                    }
                 }
 
                 // 3. Shared expert runs on GPU concurrently with Xeon AVX2 VRAM-miss routed experts!
+                const bool ffn_u8 = nc_ffn_u8_act_on();
                 nc_q8_soa64_linear(bw.moe_shared_w1, d_x_q8, d_ffn_mid, NC_MOE_SHARED_HIDDEN, NC_DIM, T, st);
-                nc_clamped_relu2(d_ffn_mid, nullptr, d_ffn_mid_q8, nullptr, int64_t(T) * NC_MOE_SHARED_HIDDEN, st, info.cfg.clamp_scale);
-                nc_q8_soa64_linear(bw.moe_shared_w2, d_ffn_mid_q8, d_shared_out, NC_DIM, NC_MOE_SHARED_HIDDEN, T, st);
+                nc_clamped_relu2(d_ffn_mid, nullptr, d_ffn_mid_q8, nullptr, int64_t(T) * NC_MOE_SHARED_HIDDEN, st, info.cfg.clamp_scale, ffn_u8);
+                if (ffn_u8) {
+                    nc_q8_soa64_linear_u8(bw.moe_shared_w2, d_ffn_mid_q8, d_shared_out, NC_DIM, NC_MOE_SHARED_HIDDEN, T, st);
+                } else {
+                    nc_q8_soa64_linear(bw.moe_shared_w2, d_ffn_mid_q8, d_shared_out, NC_DIM, NC_MOE_SHARED_HIDDEN, T, st);
+                }
 
                 if (do_p) {
                     NC_HIP_CHECK(hipEventSynchronize(ev_route));
-                    expert_cache.submit_layer_cpu(sp.moe_idx, T, h_topk_pinned, h_latent_pinned, moe_h);
+                    if (nc_moe::moe_u8_act_on()) {
+                        expert_cache.submit_layer_cpu(sp.moe_idx, T, h_topk_pinned, h_latent_gpu_pinned, moe_h);
+                    } else {
+                        expert_cache.submit_layer_cpu(sp.moe_idx, T, h_topk_pinned, h_latent_pinned, moe_h);
+                    }
                 }
 
                 // 4. Launch VRAM-hit routed experts on GPU (concurrent with Xeon AVX2 misses!)
@@ -1317,14 +1376,24 @@ struct NcRunner::Impl {
             }
         }
 
-        // 4. LM Head logits (output.weight Q8_0 SoA64 [262144, 3072] -> FP32)
+        // 4. LM Head logits (output.weight BF16 OR Q8_0 SoA64 [262144, 3072] -> FP32)
         if (compute_all_logits || compute_last_logits) {
             if (do_p) { NC_HIP_CHECK(hipStreamSynchronize(st)); ts = now_us(); }
-            if (compute_all_logits) {
-                nc_lm_head_q8_soa64(w_lm_head, d_h_final_q8, d_logits, T, NC_VOCAB_SIZE, NC_DIM, st);
+            if (w_lm_head_is_bf16) {
+                const auto* w_bf16 = static_cast<const uint16_t*>(w_lm_head);
+                if (compute_all_logits) {
+                    nc_lm_head_bf16(w_bf16, d_h_final, d_logits, T, NC_VOCAB_SIZE, NC_DIM, st);
+                } else {
+                    const float* last_f32 = d_h_final + size_t(T - 1) * NC_DIM;
+                    nc_lm_head_bf16(w_bf16, last_f32, d_logits, 1, NC_VOCAB_SIZE, NC_DIM, st);
+                }
             } else {
-                const NcQ8Act* last_q8 = d_h_final_q8 + size_t(T - 1) * (NC_DIM / 32);
-                nc_lm_head_q8_soa64(w_lm_head, last_q8, d_logits, 1, NC_VOCAB_SIZE, NC_DIM, st);
+                if (compute_all_logits) {
+                    nc_lm_head_q8_soa64(w_lm_head, d_h_final_q8, d_logits, T, NC_VOCAB_SIZE, NC_DIM, st);
+                } else {
+                    const NcQ8Act* last_q8 = d_h_final_q8 + size_t(T - 1) * (NC_DIM / 32);
+                    nc_lm_head_q8_soa64(w_lm_head, last_q8, d_logits, 1, NC_VOCAB_SIZE, NC_DIM, st);
+                }
             }
             if (do_p) { NC_HIP_CHECK(hipStreamSynchronize(st)); prof->lm_head_us += (now_us() - ts); }
         }
@@ -1386,18 +1455,29 @@ struct NcRunner::Impl {
                             d_shortcut_f32, NC_DIM, count, st);
         nc_moe::launch_sigmoid_bias_topk(d_router_logits, mtp.moe_router_biases,
                                          d_topk_ids, d_topk_weights, count, st, info.cfg.routed_scale);
-        nc_moe::launch_quantize_latent_q8(d_latent_in, d_latent_gpu_q8, d_latent_cpu_q8, count, st);
-        NC_HIP_CHECK(hipMemcpyAsync(h_topk_pinned, d_topk_ids,
-                                    size_t(count) * NC_MOE_TOPK * sizeof(int32_t),
-                                    hipMemcpyDeviceToHost, st));
-        NC_HIP_CHECK(hipMemcpyAsync(h_latent_pinned, d_latent_cpu_q8,
-                                    size_t(count) * nc_moe::kLatentBlocks * sizeof(nc_moe::NcBlockQ8_0),
-                                    hipMemcpyDeviceToHost, st));
+        if (nc_moe::moe_u8_act_on()) {
+            nc_moe::launch_quantize_latent_q8(d_latent_in, d_latent_gpu_q8, nullptr, count, st, 1);
+            NC_HIP_CHECK(hipMemcpyAsync(h_topk_pinned, d_topk_ids,
+                                        size_t(count) * NC_MOE_TOPK * sizeof(int32_t),
+                                        hipMemcpyDeviceToHost, st));
+            NC_HIP_CHECK(hipMemcpyAsync(h_latent_gpu_pinned, d_latent_gpu_q8,
+                                        size_t(count) * nc_moe::kLatentBlocks * sizeof(nc_moe::NcQ8_0Gpu),
+                                        hipMemcpyDeviceToHost, st));
+        } else {
+            nc_moe::launch_quantize_latent_q8(d_latent_in, d_latent_gpu_q8, d_latent_cpu_q8, count, st, 0);
+            NC_HIP_CHECK(hipMemcpyAsync(h_topk_pinned, d_topk_ids,
+                                        size_t(count) * NC_MOE_TOPK * sizeof(int32_t),
+                                        hipMemcpyDeviceToHost, st));
+            NC_HIP_CHECK(hipMemcpyAsync(h_latent_pinned, d_latent_cpu_q8,
+                                        size_t(count) * nc_moe::kLatentBlocks * sizeof(nc_moe::NcBlockQ8_0),
+                                        hipMemcpyDeviceToHost, st));
+        }
         NC_HIP_CHECK(hipEventRecord(ev_route, st));
 
         // 5. MTP DSA Sparse MQA (9th cache: dsa_caches[NC_NUM_DSA_LAYERS])
         run_dsa_mixer(mtp.dsa_qkv, mtp.dsa_wo,
-                      mtp.dsa_idx_q_norm_w, mtp.dsa_idx_q_norm_b, mtp.dsa_idx_wq_b,
+                      mtp.dsa_idx_q_norm_w, mtp.dsa_idx_q_norm_b,
+                      mtp.dsa_idx_wq_b, mtp.dsa_idx_wq_b_is_bf16,
                       mtp.dsa_idx_wk, mtp.dsa_idx_wproj,
                       mtp.dsa_idx_k_norm_w, mtp.dsa_idx_k_norm_b,
                       dsa_caches[NC_NUM_DSA_LAYERS], pos0, count, nullptr);
@@ -1408,11 +1488,20 @@ struct NcRunner::Impl {
             d_mtp_res, d_mixer_out, nullptr, mtp.ffn_norm, nullptr, d_x_q8, info.cfg.norm_eps, count);
         NC_HIP_CHECK(hipEventSynchronize(ev_route));
         nc_moe::NcMoeDispatchHandle moe_h{};
-        expert_cache.submit_layer_cpu(mtp_moe_layer_idx, count, h_topk_pinned, h_latent_pinned, moe_h);
+        if (nc_moe::moe_u8_act_on()) {
+            expert_cache.submit_layer_cpu(mtp_moe_layer_idx, count, h_topk_pinned, h_latent_gpu_pinned, moe_h);
+        } else {
+            expert_cache.submit_layer_cpu(mtp_moe_layer_idx, count, h_topk_pinned, h_latent_pinned, moe_h);
+        }
 
+        const bool ffn_u8 = nc_ffn_u8_act_on();
         nc_q8_soa64_linear(mtp.moe_shared_w1, d_x_q8, d_ffn_mid, NC_MOE_SHARED_HIDDEN, NC_DIM, count, st);
-        nc_clamped_relu2(d_ffn_mid, nullptr, d_ffn_mid_q8, nullptr, int64_t(count) * NC_MOE_SHARED_HIDDEN, st, info.cfg.clamp_scale);
-        nc_q8_soa64_linear(mtp.moe_shared_w2, d_ffn_mid_q8, d_shared_out, NC_DIM, NC_MOE_SHARED_HIDDEN, count, st);
+        nc_clamped_relu2(d_ffn_mid, nullptr, d_ffn_mid_q8, nullptr, int64_t(count) * NC_MOE_SHARED_HIDDEN, st, info.cfg.clamp_scale, ffn_u8);
+        if (ffn_u8) {
+            nc_q8_soa64_linear_u8(mtp.moe_shared_w2, d_ffn_mid_q8, d_shared_out, NC_DIM, NC_MOE_SHARED_HIDDEN, count, st);
+        } else {
+            nc_q8_soa64_linear(mtp.moe_shared_w2, d_ffn_mid_q8, d_shared_out, NC_DIM, NC_MOE_SHARED_HIDDEN, count, st);
+        }
 
         // 7. Launch VRAM-hit MTP routed experts + merge any CPU misses
         expert_cache.launch_layer_gpu(moe_h, d_latent_gpu_q8, d_pair_out, st);
@@ -1434,8 +1523,13 @@ struct NcRunner::Impl {
 
         // 9. Shared output.weight lm_head on LAST row only (skipped during prompt prefill!)
         if (compute_last_logits) {
-            nc_quantize_f32_to_q8(d_h_mtp_cur, d_mtp_h_last_q8, nullptr, NC_DIM, st);
-            nc_lm_head_q8_soa64(w_lm_head, d_mtp_h_last_q8, d_mtp_logits, 1, NC_VOCAB_SIZE, NC_DIM, st);
+            if (w_lm_head_is_bf16) {
+                nc_lm_head_bf16(static_cast<const uint16_t*>(w_lm_head), d_h_mtp_cur, d_mtp_logits,
+                                1, NC_VOCAB_SIZE, NC_DIM, st);
+            } else {
+                nc_quantize_f32_to_q8(d_h_mtp_cur, d_mtp_h_last_q8, nullptr, NC_DIM, st);
+                nc_lm_head_q8_soa64(w_lm_head, d_mtp_h_last_q8, d_mtp_logits, 1, NC_VOCAB_SIZE, NC_DIM, st);
+            }
         }
 
         if (do_p) {

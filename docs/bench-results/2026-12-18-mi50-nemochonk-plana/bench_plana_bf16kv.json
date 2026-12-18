@@ -1,0 +1,378 @@
+{
+  "tag": "plana_bf16kv",
+  "timestamp": "2026-12-18T02:55:27Z",
+  "base_url": "http://127.0.0.1:8089",
+  "health": {
+    "status": "ok",
+    "ok": true,
+    "loaded": true,
+    "service": "strata",
+    "model": "nemochonk-nano-95b",
+    "family": "nemochonk",
+    "arch": "nemochonk95b",
+    "images": false,
+    "image_generation": false,
+    "api_key": false,
+    "tokenizer": "tekken-v15",
+    "vocab_size": 262144,
+    "max_context": 262144,
+    "default_reasoning_effort": "high",
+    "default_sampling": {
+      "temperature": 1.0,
+      "top_p": 1.0,
+      "min_p": 0.005
+    },
+    "busy": false,
+    "uptime_s": 7.1,
+    "engine": {
+      "engine": "strata-nemochonk-0.1",
+      "arch": "nemochonk95b",
+      "backend": "hip-gfx906",
+      "ctx": "262144",
+      "kv_resident": "65536",
+      "chunk": "512",
+      "spec": "3",
+      "draft_conf": "0.250",
+      "vram_slots": "7870/14848",
+      "pool_workers": "18",
+      "conv_cache": "16384",
+      "conv_spill": "0"
+    }
+  },
+  "prefill": {
+    "4k": {
+      "rows": [
+        {
+          "prompt_n": 4138,
+          "cache_n": 0,
+          "prompt_ms": 4252.7,
+          "prompt_per_second": 973.03,
+          "ttft_ms": 4257.51,
+          "wall_ms": 4263.95
+        },
+        {
+          "prompt_n": 4138,
+          "cache_n": 0,
+          "prompt_ms": 4259.3,
+          "prompt_per_second": 971.52,
+          "ttft_ms": 4311.12,
+          "wall_ms": 4316.76
+        }
+      ],
+      "median_pp": 972.27
+    },
+    "16k": {
+      "rows": [
+        {
+          "prompt_n": 16423,
+          "cache_n": 0,
+          "prompt_ms": 17366.1,
+          "prompt_per_second": 945.69,
+          "ttft_ms": 17424.14,
+          "wall_ms": 17442.5
+        },
+        {
+          "prompt_n": 16423,
+          "cache_n": 0,
+          "prompt_ms": 17373.5,
+          "prompt_per_second": 945.29,
+          "ttft_ms": 17507.63,
+          "wall_ms": 17525.79
+        }
+      ],
+      "median_pp": 945.49
+    },
+    "32k": {
+      "rows": [
+        {
+          "prompt_n": 32812,
+          "cache_n": 0,
+          "prompt_ms": 36152.4,
+          "prompt_per_second": 907.6,
+          "ttft_ms": 36294.66,
+          "wall_ms": 36329.78
+        }
+      ],
+      "median_pp": 907.6
+    }
+  },
+  "greedy": {
+    "code_py": {
+      "effort": "high",
+      "predicted_n": 384,
+      "predicted_ms": 5142.0,
+      "predicted_per_second": 74.68,
+      "ms_per_tok": 13.391,
+      "draft_n": 423,
+      "draft_n_accepted": 219,
+      "accept_rate": 0.5177,
+      "vram_hit_rate": 0.7416,
+      "reasoning_chars": 1566,
+      "content_chars": 0,
+      "finish_reason": "length",
+      "sha16": "d3e70b665b24c9d4",
+      "sample": "I need respond to user request: \"Write a clean, well-typed Python 3.12 implementation of a thread-safe LRU cache with TTL expiration using `collections.OrderedDict` and `threading."
+    },
+    "math_low": {
+      "effort": "low",
+      "predicted_n": 329,
+      "predicted_ms": 3820.6,
+      "predicted_per_second": 86.11,
+      "ms_per_tok": 11.613,
+      "draft_n": 331,
+      "draft_n_accepted": 211,
+      "accept_rate": 0.6375,
+      "vram_hit_rate": 0.7418,
+      "reasoning_chars": 438,
+      "content_chars": 485,
+      "finish_reason": "stop",
+      "sha16": "4bfa5f391a5d7db7",
+      "sample": "By 09:00, the first train has traveled for 45 minutes (0.75 h):\n\n\\[\n84 \\times 0.75 = 63\\text{ km}\n\\]\n\nSo the remaining distance is \\(378-63=315\\) km. The trains approach each other"
+    },
+    "math_high": {
+      "effort": "high",
+      "predicted_n": 384,
+      "predicted_ms": 4404.7,
+      "predicted_per_second": 87.18,
+      "ms_per_tok": 11.471,
+      "draft_n": 404,
+      "draft_n_accepted": 243,
+      "accept_rate": 0.6015,
+      "vram_hit_rate": 0.7615,
+      "reasoning_chars": 948,
+      "content_chars": 0,
+      "finish_reason": "length",
+      "sha16": "81dbf29ead56d53a",
+      "sample": "I need find all positive integers n such that n+2 divides n^2+3n+11, sum. Should show steps clearly. Should solve. I'll analyze thoroughly to ensure no mistakes.\n\nI need n+2 | n^2+"
+    },
+    "math_max": {
+      "effort": "max",
+      "predicted_n": 384,
+      "predicted_ms": 4082.7,
+      "predicted_per_second": 94.06,
+      "ms_per_tok": 10.632,
+      "draft_n": 388,
+      "draft_n_accepted": 249,
+      "accept_rate": 0.6418,
+      "vram_hit_rate": 0.7715,
+      "reasoning_chars": 883,
+      "content_chars": 0,
+      "finish_reason": "length",
+      "sha16": "5d43c8c4a20a0193",
+      "sample": "I need solve problem carefully. Should prove Nesbitt inequality for positive a,b,c sum 3: a/(b+c)+... >=3/2 equality a=b=c=1. Then evaluate exact minimum of a^2/(b+c)+... under sam"
+    },
+    "json_struct": {
+      "effort": "low",
+      "predicted_n": 384,
+      "predicted_ms": 4763.7,
+      "predicted_per_second": 80.61,
+      "ms_per_tok": 12.405,
+      "draft_n": 404,
+      "draft_n_accepted": 225,
+      "accept_rate": 0.5569,
+      "vram_hit_rate": 0.7744,
+      "reasoning_chars": 732,
+      "content_chars": 896,
+      "finish_reason": "length",
+      "sha16": "651b5e3395b3b0c1",
+      "sample": "{\n  \"pipeline_name\": \"gpu-kernel-ci\",\n  \"target_arch\": \"NVIDIA sm_90\",\n  \"stages\": [\n    {\n      \"id\": \"compile\",\n      \"name\": \"Compile and Static Analysis\",\n      \"gate\": \"Kernel"
+    },
+    "zh_prose": {
+      "effort": "low",
+      "predicted_n": 384,
+      "predicted_ms": 5403.5,
+      "predicted_per_second": 71.07,
+      "ms_per_tok": 14.072,
+      "draft_n": 391,
+      "draft_n_accepted": 164,
+      "accept_rate": 0.4194,
+      "vram_hit_rate": 0.8186,
+      "reasoning_chars": 536,
+      "content_chars": 0,
+      "finish_reason": "length",
+      "sha16": "66acc929f051f1e1",
+      "sample": "用户要求用流畅、严谨的中文撰写一段约300字的科普短文，解释为什么混合专家模型（MoE）配合稀疏注意力机制能在有限显存下实现超长上下文的高效推理。\n\n我需要：\n1. 约300字（中文）\n2. 流畅、严谨的中文\n3. 科普短文\n4. 解释为什么MoE配合稀疏注意力能在有限显存下实现超长上下文高效推理\n\n关键技术点：\n- MoE（混合专家模型）：只激活部分专家（"
+    },
+    "_summary": {
+      "mean_tg": 82.28,
+      "median_tg": 83.36
+    }
+  },
+  "daily_sampling": {
+    "code_py_s101": {
+      "effort": "high",
+      "seed": 101,
+      "predicted_n": 384,
+      "predicted_ms": 6018.4,
+      "predicted_per_second": 63.8,
+      "ms_per_tok": 15.673,
+      "draft_n": 408,
+      "draft_n_accepted": 228,
+      "accept_rate": 0.5588,
+      "vram_hit_rate": 0.766,
+      "reasoning_chars": 1607,
+      "content_chars": 0,
+      "tool_calls": [],
+      "finish_reason": "length",
+      "sha16": "ef1d505c2b51d826",
+      "sample": "I need craft response to user: \"Write a clean, well-typed Python 3.12 implementation of a thread-safe LRU cache with TTL expiration using `collections.OrderedDict` and `threading.R"
+    },
+    "math_low_s102": {
+      "effort": "low",
+      "seed": 102,
+      "predicted_n": 279,
+      "predicted_ms": 3916.9,
+      "predicted_per_second": 71.23,
+      "ms_per_tok": 14.039,
+      "draft_n": 293,
+      "draft_n_accepted": 179,
+      "accept_rate": 0.6109,
+      "vram_hit_rate": 0.7974,
+      "reasoning_chars": 319,
+      "content_chars": 480,
+      "tool_calls": [],
+      "finish_reason": "stop",
+      "sha16": "202b1659d28a8b61",
+      "sample": "By 09:00, the first train has traveled for 45 minutes (0.75 hours):\n\n\\[\n84 \\times 0.75 = 63\\text{ km}\n\\]\n\nThe remaining distance is \\(378 - 63 = 315\\) km. The trains approach each "
+    },
+    "math_high_s103": {
+      "effort": "high",
+      "seed": 103,
+      "predicted_n": 384,
+      "predicted_ms": 5265.1,
+      "predicted_per_second": 72.93,
+      "ms_per_tok": 13.711,
+      "draft_n": 416,
+      "draft_n_accepted": 241,
+      "accept_rate": 0.5793,
+      "vram_hit_rate": 0.8403,
+      "reasoning_chars": 1127,
+      "content_chars": 0,
+      "tool_calls": [],
+      "finish_reason": "length",
+      "sha16": "e7cadd3afd542557",
+      "sample": "I need solve. Should show steps clearly. Should think thoroughly ensure all positive integers. I need n+2 divides n^2+3n+11. Polynomial division: n^2+3n+11 = (n+2)(n+1)+9? (n+2)(n+"
+    },
+    "math_max_s104": {
+      "effort": "max",
+      "seed": 104,
+      "predicted_n": 384,
+      "predicted_ms": 5442.9,
+      "predicted_per_second": 70.55,
+      "ms_per_tok": 14.174,
+      "draft_n": 428,
+      "draft_n_accepted": 236,
+      "accept_rate": 0.5514,
+      "vram_hit_rate": 0.834,
+      "reasoning_chars": 920,
+      "content_chars": 0,
+      "tool_calls": [],
+      "finish_reason": "length",
+      "sha16": "c36689c1100a2397",
+      "sample": "I need solve. Should be careful: a,b,c positive sum3. First Nesbitt inequality a/(b+c)+... >=3/2 equality a=b=c=1. Then exact minimum of S2 = a^2/(b+c)+...? Should determine. Likel"
+    },
+    "json_s105": {
+      "effort": "low",
+      "seed": 105,
+      "predicted_n": 384,
+      "predicted_ms": 5997.4,
+      "predicted_per_second": 64.03,
+      "ms_per_tok": 15.618,
+      "draft_n": 419,
+      "draft_n_accepted": 221,
+      "accept_rate": 0.5274,
+      "vram_hit_rate": 0.8046,
+      "reasoning_chars": 907,
+      "content_chars": 655,
+      "tool_calls": [],
+      "finish_reason": "length",
+      "sha16": "2daadb5c17869379",
+      "sample": "{\n  \"pipeline_name\": \"gpu-kernel-ci\",\n  \"target_arch\": \"sm_90\",\n  \"stages\": [\n    {\n      \"id\": \"compile\",\n      \"name\": \"Build CUDA kernels\",\n      \"gate\": \"Compile successfully f"
+    },
+    "zh_prose_s106": {
+      "effort": "low",
+      "seed": 106,
+      "predicted_n": 384,
+      "predicted_ms": 7471.6,
+      "predicted_per_second": 51.39,
+      "ms_per_tok": 19.457,
+      "draft_n": 478,
+      "draft_n_accepted": 150,
+      "accept_rate": 0.3138,
+      "vram_hit_rate": 0.8527,
+      "reasoning_chars": 607,
+      "content_chars": 0,
+      "tool_calls": [],
+      "finish_reason": "length",
+      "sha16": "ea59a5912adeb448",
+      "sample": "用户要求用流畅、严谨的中文撰写一段约300字的科普短文，解释为什么混合专家模型（MoE）配合稀疏注意力机制能在有限显存下实现超长上下文的高效推理。\n\n这是一个技术科普写作任务。我需要：\n1. 约300字中文\n2. 流畅、严谨\n3. 解释MoE配合稀疏注意力为何能在有限显存下实现超长上下文高效推理\n\n技术要点需要准确：\n- note: MoE本身主要降低参数激"
+    },
+    "tool_call_s107": {
+      "effort": "low",
+      "seed": 107,
+      "predicted_n": 59,
+      "predicted_ms": 715.3,
+      "predicted_per_second": 82.48,
+      "ms_per_tok": 12.124,
+      "draft_n": 53,
+      "draft_n_accepted": 41,
+      "accept_rate": 0.7736,
+      "vram_hit_rate": 0.7792,
+      "reasoning_chars": 102,
+      "content_chars": 0,
+      "tool_calls": [
+        {
+          "id": "c7iRIvHtc",
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "arguments": "{\"location\": \"Tokyo\", \"unit\": \"celsius\"}"
+          }
+        },
+        {
+          "id": "hzkaSsCmI",
+          "type": "function",
+          "function": {
+            "name": "calculator",
+            "arguments": "{\"expression\": \"173 * 294\"}"
+          }
+        }
+      ],
+      "finish_reason": "tool_calls",
+      "sha16": "a7e4187024e809c5",
+      "sample": "I need call weather Tokyo celsius and calculator 173*294 parallel. I'll respond with results. I'll do."
+    },
+    "_summary": {
+      "mean_tg": 68.06,
+      "median_tg": 70.55,
+      "mean_accept_rate": 0.5593
+    }
+  },
+  "resume": {
+    "turn1": {
+      "prompt_n": 12340,
+      "cache_n": 0,
+      "prompt_ms": 12971.5,
+      "ttft_ms": 12979.99,
+      "tg": 79.03
+    },
+    "turn2": {
+      "prompt_n": 12373,
+      "cache_n": 12357,
+      "prompt_ms": 107.5,
+      "ttft_ms": 115.97,
+      "tg": 102.65,
+      "sample": ""
+    }
+  },
+  "niah_32k": {
+    "target_tokens": 32768,
+    "needle": "NC95B-7419-ZEPHYR",
+    "pass": true,
+    "prompt_n": 32863,
+    "prompt_per_second": 902.41,
+    "ttft_ms": 36560.7,
+    "predicted_per_second": 93.17,
+    "content": "NC95B-7419-ZEPHYR"
+  }
+}

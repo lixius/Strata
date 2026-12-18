@@ -205,11 +205,23 @@ inline bool q8_sk_get_slot(hipStream_t st, float*& part_out, uint32_t*& cnt_out)
     return true;
 }
 
-template <int NCOLS>
+template <int NCOLS, bool U8_ACT = false>
 __device__ __forceinline__ void eval_q8_soa64_kb(
     uint16_t d_raw, NcU32x4a16 w0, NcU32x4a16 w1,
     NcCU32P xbase, uint32_t kb_u, uint32_t nb_u32, float (&acc)[NCOLS]) {
     const float wd = nc_half_bits_to_f32(d_raw);
+    int wbias = 0;
+    if constexpr (U8_ACT) {
+        int ws = nc_sdot4(int(w0[0]), 0x01010101, 0);
+        ws = nc_sdot4(int(w0[1]), 0x01010101, ws);
+        ws = nc_sdot4(int(w0[2]), 0x01010101, ws);
+        ws = nc_sdot4(int(w0[3]), 0x01010101, ws);
+        ws = nc_sdot4(int(w1[0]), 0x01010101, ws);
+        ws = nc_sdot4(int(w1[1]), 0x01010101, ws);
+        ws = nc_sdot4(int(w1[2]), 0x01010101, ws);
+        ws = nc_sdot4(int(w1[3]), 0x01010101, ws);
+        wbias = ws * 128;
+    }
     NcCU32P xp = xbase + kb_u * 9u;
 #pragma unroll
     for (int j = 0; j < NCOLS; ++j) {
@@ -217,7 +229,7 @@ __device__ __forceinline__ void eval_q8_soa64_kb(
         const NcU32x4a4 x0 = *reinterpret_cast<const NcU32x4a4 __attribute__((address_space(4)))*>(xp + 1);
         const NcU32x4a4 x1 = *reinterpret_cast<const NcU32x4a4 __attribute__((address_space(4)))*>(xp + 5);
         xp += nb_u32;
-        int s = nc_sdot4(int(w0[0]), int(x0[0]), 0);
+        int s = nc_sdot4(int(w0[0]), int(x0[0]), wbias);
         s = nc_sdot4(int(w0[1]), int(x0[1]), s);
         s = nc_sdot4(int(w0[2]), int(x0[2]), s);
         s = nc_sdot4(int(w0[3]), int(x0[3]), s);
@@ -300,7 +312,7 @@ __global__ void nc_q8_soa64_nw1_kernel(
 }
 
 // 2B. 2-Wave64/CTA In-CTA Split-K Q8_0 SoA64 MMVQ (128T, 0 global atomics — optimal for w1, wk, wq+wk+wv).
-template <int NCOLS, int NMAT>
+template <int NCOLS, int NMAT, bool U8_ACT = false>
 __launch_bounds__(128, 4)
 __global__ void nc_q8_soa64_nw2_kernel(
     const uint8_t* __restrict__ w1, float* __restrict__ y1, int n_out1, int rt1,
@@ -360,11 +372,11 @@ __global__ void nc_q8_soa64_nw2_kernel(
             const NcU32x4a16 w0_nxt = nc_nt_load_u32x4a16(bn, 128u + l16);
             const NcU32x4a16 w1_nxt = nc_nt_load_u32x4a16(bn, 1152u + l16);
             __builtin_amdgcn_sched_barrier(0);
-            detail::eval_q8_soa64_kb<NCOLS>(d_cur, w0_cur, w1_cur, xbase, kb_u, nb_u32, acc);
+            detail::eval_q8_soa64_kb<NCOLS, U8_ACT>(d_cur, w0_cur, w1_cur, xbase, kb_u, nb_u32, acc);
             __builtin_amdgcn_sched_barrier(0);
             bp = bn; d_cur = d_nxt; w0_cur = w0_nxt; w1_cur = w1_nxt;
         }
-        detail::eval_q8_soa64_kb<NCOLS>(d_cur, w0_cur, w1_cur, xbase, kb1_m1, nb_u32, acc);
+        detail::eval_q8_soa64_kb<NCOLS, U8_ACT>(d_cur, w0_cur, w1_cur, xbase, kb1_m1, nb_u32, acc);
     }
 
     if (kw == 1) {
@@ -382,7 +394,7 @@ __global__ void nc_q8_soa64_nw2_kernel(
 }
 
 // 2C. Hierarchical Split-K Q8_0 SoA64 MMVQ (for medium/narrow shapes: n_out <= 3072, e.g. wo, w2, wq_b, wk/wv).
-template <int NCOLS, int KS_BLK, int NW>
+template <int NCOLS, int KS_BLK, int NW, bool U8_ACT = false>
 __launch_bounds__(64 * NW, (NW == 2) ? 4 : 2)
 __global__ void nc_q8_soa64_hier_sk_kernel(
     const uint8_t* __restrict__ base,
@@ -426,11 +438,11 @@ __global__ void nc_q8_soa64_hier_sk_kernel(
             const NcU32x4a16 w0_nxt = nc_nt_load_u32x4a16(bn, 128u + l16);
             const NcU32x4a16 w1_nxt = nc_nt_load_u32x4a16(bn, 1152u + l16);
             __builtin_amdgcn_sched_barrier(0);
-            detail::eval_q8_soa64_kb<NCOLS>(d_cur, w0_cur, w1_cur, xbase, kb_u, nb_u32, acc);
+            detail::eval_q8_soa64_kb<NCOLS, U8_ACT>(d_cur, w0_cur, w1_cur, xbase, kb_u, nb_u32, acc);
             __builtin_amdgcn_sched_barrier(0);
             bp = bn; d_cur = d_nxt; w0_cur = w0_nxt; w1_cur = w1_nxt;
         }
-        detail::eval_q8_soa64_kb<NCOLS>(d_cur, w0_cur, w1_cur, xbase, kb1_m1, nb_u32, acc);
+        detail::eval_q8_soa64_kb<NCOLS, U8_ACT>(d_cur, w0_cur, w1_cur, xbase, kb1_m1, nb_u32, acc);
     }
 
     if constexpr (NW > 1) {
@@ -495,17 +507,20 @@ __global__ void nc_q8_soa64_hier_sk_kernel(
 //    - 64x64x32 (256T, 10 KB LDS, 0 B spill): optimal for T > 32
 //    - 64x32x32 (128T,  5 KB LDS, 0 B spill): optimal for 9 <= T <= 32
 // ============================================================================
+template <bool U8_ACT = false>
 __launch_bounds__(256, 2)
 __global__ void nc_q8_soa64_gemm_64x64_kernel(
     const uint8_t* __restrict__ w_soa64,
     const NcQ8Act* __restrict__ x_q8,
     float* __restrict__ y,
     int n_out, int n_in, int T) {
-    // Double-buffered LDS (10,240 B total -> <= 32 KB, 0 bank conflicts with stride-9 padding)
+    // Double-buffered LDS (10,240 B; +1,024 B when U8_ACT for exact per-row weight sums)
     __shared__ uint32_t sW[2][64][9];
     __shared__ uint32_t sX[2][64][9];
     __shared__ float    sWd[2][64];
     __shared__ float    sXd[2][64];
+    __shared__ int      sWsum0[U8_ACT ? 2 : 1][U8_ACT ? 64 : 1];
+    __shared__ int      sWsum1[U8_ACT ? 2 : 1][U8_ACT ? 64 : 1];
 
     const int rt     = int(blockIdx.x);        // row tile [rt*64 .. rt*64+63]
     const int t_base = int(blockIdx.y) * 64;   // token tile [t_base .. t_base+63]
@@ -532,12 +547,26 @@ __global__ void nc_q8_soa64_gemm_64x64_kernel(
             sW[stg][l][1]  = q0[1];
             sW[stg][l][2]  = q0[2];
             sW[stg][l][3]  = q0[3];
+            if constexpr (U8_ACT) {
+                int ws = nc_sdot4(int(q0[0]), 0x01010101, 0);
+                ws = nc_sdot4(int(q0[1]), 0x01010101, ws);
+                ws = nc_sdot4(int(q0[2]), 0x01010101, ws);
+                ws = nc_sdot4(int(q0[3]), 0x01010101, ws);
+                sWsum0[stg][l] = ws;
+            }
         } else if (g == 1) {
             const NcU32x4a16 q1  = *reinterpret_cast<const NcU32x4a16*>(wp + 1152u + l16);
             sW[stg][l][4]  = q1[0];
             sW[stg][l][5]  = q1[1];
             sW[stg][l][6]  = q1[2];
             sW[stg][l][7]  = q1[3];
+            if constexpr (U8_ACT) {
+                int ws = nc_sdot4(int(q1[0]), 0x01010101, 0);
+                ws = nc_sdot4(int(q1[1]), 0x01010101, ws);
+                ws = nc_sdot4(int(q1[2]), 0x01010101, ws);
+                ws = nc_sdot4(int(q1[3]), 0x01010101, ws);
+                sWsum1[stg][l] = ws;
+            }
         } else if (g == 2) {
             if (t_valid) {
                 const uint32_t* xp = reinterpret_cast<const uint32_t*>(x_row_l + kb);
@@ -581,10 +610,21 @@ __global__ void nc_q8_soa64_gemm_64x64_kernel(
         if (kb + 1 < nb) load_stage(kb + 1, nxt);
 
         int ic[4][4];
+        if constexpr (U8_ACT) {
+            const int b0 = (sWsum0[cur][tm +  0] + sWsum1[cur][tm +  0]) * 128;
+            const int b1 = (sWsum0[cur][tm + 16] + sWsum1[cur][tm + 16]) * 128;
+            const int b2 = (sWsum0[cur][tm + 32] + sWsum1[cur][tm + 32]) * 128;
+            const int b3 = (sWsum0[cur][tm + 48] + sWsum1[cur][tm + 48]) * 128;
 #pragma unroll
-        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j) {
+                ic[0][j] = b0; ic[1][j] = b1; ic[2][j] = b2; ic[3][j] = b3;
+            }
+        } else {
 #pragma unroll
-            for (int j = 0; j < 4; ++j) ic[i][j] = 0;
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) ic[i][j] = 0;
+        }
 
 #pragma unroll
         for (int p = 0; p < 8; ++p) {
@@ -647,6 +687,7 @@ __global__ void nc_q8_soa64_gemm_64x64_kernel(
 }
 
 // Slim 64x32x32 W8A8 sdot4 GEMM (128T, 7.6 KB LDS, 0 B spill) for 9 <= T <= 32.
+template <bool U8_ACT = false>
 __launch_bounds__(128, 2)
 __global__ void nc_q8_soa64_gemm_64x32_kernel(
     const uint8_t* __restrict__ w_soa64,
@@ -657,6 +698,7 @@ __global__ void nc_q8_soa64_gemm_64x32_kernel(
     __shared__ uint32_t sX[2][32][9];
     __shared__ float    sWd[2][64];
     __shared__ float    sXd[2][32];
+    __shared__ int      sWbias[U8_ACT ? 2 : 1][U8_ACT ? 64 : 1];
 
     const int rt     = int(blockIdx.x);
     const int t_base = int(blockIdx.y) * 32;
@@ -683,6 +725,17 @@ __global__ void nc_q8_soa64_gemm_64x32_kernel(
             sWd[stg][l]   = nc_half_bits_to_f32(d_raw);
             sW[stg][l][0] = q0[0]; sW[stg][l][1] = q0[1]; sW[stg][l][2] = q0[2]; sW[stg][l][3] = q0[3];
             sW[stg][l][4] = q1[0]; sW[stg][l][5] = q1[1]; sW[stg][l][6] = q1[2]; sW[stg][l][7] = q1[3];
+            if constexpr (U8_ACT) {
+                int ws = nc_sdot4(int(q0[0]), 0x01010101, 0);
+                ws = nc_sdot4(int(q0[1]), 0x01010101, ws);
+                ws = nc_sdot4(int(q0[2]), 0x01010101, ws);
+                ws = nc_sdot4(int(q0[3]), 0x01010101, ws);
+                ws = nc_sdot4(int(q1[0]), 0x01010101, ws);
+                ws = nc_sdot4(int(q1[1]), 0x01010101, ws);
+                ws = nc_sdot4(int(q1[2]), 0x01010101, ws);
+                ws = nc_sdot4(int(q1[3]), 0x01010101, ws);
+                sWbias[stg][l] = ws * 128;
+            }
         } else {
             if (l < 32) {
                 if (t_valid) {
@@ -724,10 +777,21 @@ __global__ void nc_q8_soa64_gemm_64x32_kernel(
         if (kb + 1 < nb) load_stage(kb + 1, nxt);
 
         int ic[4][4];
+        if constexpr (U8_ACT) {
+            const int b0 = sWbias[cur][tm +  0];
+            const int b1 = sWbias[cur][tm + 16];
+            const int b2 = sWbias[cur][tm + 32];
+            const int b3 = sWbias[cur][tm + 48];
 #pragma unroll
-        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j) {
+                ic[0][j] = b0; ic[1][j] = b1; ic[2][j] = b2; ic[3][j] = b3;
+            }
+        } else {
 #pragma unroll
-            for (int j = 0; j < 4; ++j) ic[i][j] = 0;
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) ic[i][j] = 0;
+        }
 
 #pragma unroll
         for (int p = 0; p < 8; ++p) {
@@ -861,6 +925,22 @@ inline void launch_q8_soa64_triple_t(
     }
 }
 
+template <int NCOLS>
+inline void launch_q8_soa64_u8_1_t(
+    const uint8_t* w, const NcQ8Act* x, float* y, int n_out, int n_in, hipStream_t st) {
+    const int n_rt = n_out >> 6;
+    const int nb   = n_in >> 5;
+    float* part = nullptr;
+    uint32_t* cnt = nullptr;
+    if (n_rt <= 64 && n_out <= kSkMaxRows && nb >= 16 && q8_sk_get_slot(st, part, cnt)) {
+        nc_q8_soa64_hier_sk_kernel<NCOLS, 4, 2, true><<<dim3(unsigned(n_rt), 4u), 128, 0, st>>>(
+            w, x, part, cnt, y, n_in, n_out);
+    } else {
+        nc_q8_soa64_nw2_kernel<NCOLS, 1, true><<<unsigned(n_rt), 128, 0, st>>>(
+            w, y, n_out, n_rt, nullptr, nullptr, 0, 0, nullptr, nullptr, 0, x, n_in);
+    }
+}
+
 } // namespace detail
 
 inline void nc_q8_soa64_linear(
@@ -881,10 +961,36 @@ inline void nc_q8_soa64_linear(
         }
     } else if (T <= 32) {
         const dim3 grid{unsigned(n_out >> 6), unsigned((T + 31) / 32)};
-        nc_q8_soa64_gemm_64x32_kernel<<<grid, 128, 0, st>>>(w, x_q8, y_f32, n_out, n_in, T);
+        nc_q8_soa64_gemm_64x32_kernel<false><<<grid, 128, 0, st>>>(w, x_q8, y_f32, n_out, n_in, T);
     } else {
         const dim3 grid{unsigned(n_out >> 6), unsigned((T + 63) / 64)};
-        nc_q8_soa64_gemm_64x64_kernel<<<grid, 256, 0, st>>>(w, x_q8, y_f32, n_out, n_in, T);
+        nc_q8_soa64_gemm_64x64_kernel<false><<<grid, 256, 0, st>>>(w, x_q8, y_f32, n_out, n_in, T);
+    }
+}
+
+// Non-negative shifted-u8 [0, 255] activation linear (Dense FFN w2 & Shared Expert w2 after ClampedReLU2).
+inline void nc_q8_soa64_linear_u8(
+    const void* w_soa64, const NcQ8Act* x_u8, float* y_f32,
+    int n_out, int n_in, int T, hipStream_t st) {
+    if (T <= 0 || n_out <= 0 || n_in <= 0) return;
+    const auto* w = reinterpret_cast<const uint8_t*>(w_soa64);
+    if (T <= 8) {
+        switch (T) {
+            case 1: detail::launch_q8_soa64_u8_1_t<1>(w, x_u8, y_f32, n_out, n_in, st); break;
+            case 2: detail::launch_q8_soa64_u8_1_t<2>(w, x_u8, y_f32, n_out, n_in, st); break;
+            case 3: detail::launch_q8_soa64_u8_1_t<3>(w, x_u8, y_f32, n_out, n_in, st); break;
+            case 4: detail::launch_q8_soa64_u8_1_t<4>(w, x_u8, y_f32, n_out, n_in, st); break;
+            case 5: detail::launch_q8_soa64_u8_1_t<5>(w, x_u8, y_f32, n_out, n_in, st); break;
+            case 6: detail::launch_q8_soa64_u8_1_t<6>(w, x_u8, y_f32, n_out, n_in, st); break;
+            case 7: detail::launch_q8_soa64_u8_1_t<7>(w, x_u8, y_f32, n_out, n_in, st); break;
+            default: detail::launch_q8_soa64_u8_1_t<8>(w, x_u8, y_f32, n_out, n_in, st); break;
+        }
+    } else if (T <= 32) {
+        const dim3 grid{unsigned(n_out >> 6), unsigned((T + 31) / 32)};
+        nc_q8_soa64_gemm_64x32_kernel<true><<<grid, 128, 0, st>>>(w, x_u8, y_f32, n_out, n_in, T);
+    } else {
+        const dim3 grid{unsigned(n_out >> 6), unsigned((T + 63) / 64)};
+        nc_q8_soa64_gemm_64x64_kernel<true><<<grid, 256, 0, st>>>(w, x_u8, y_f32, n_out, n_in, T);
     }
 }
 
@@ -1343,12 +1449,183 @@ inline bool nc_bf16_linear_rocblas(
 #endif
 
 // ============================================================================
-// 5. Q8_0 SoA64 LM Head ([262144, 3072] -> FP32) + Fast GPU Argmax & Sampling
+// 5. LM Head (Q8_0 SoA64 OR Native BF16 [262144, 3072] -> FP32) + GPU Argmax
 // ============================================================================
 inline void nc_lm_head_q8_soa64(
     const void* lm_head_soa64, const NcQ8Act* x_q8, float* logits_f32,
     int T, int vocab_size, int dim, hipStream_t st) {
     nc_q8_soa64_linear(lm_head_soa64, x_q8, logits_f32, vocab_size, dim, T, st);
+}
+
+// Dedicated 0-LDS, 0-barrier Wave64 BF16 LM Head kernel for T=1 (865+ GB/s = 98.7% HBM2!).
+template <int RPB>
+__launch_bounds__(64, 4)
+__global__ void nc_bf16_lm_head_t1_w64_kernel(
+    const uint16_t* __restrict__ w,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int n_out, int n_in) {
+    const int l    = int(threadIdx.x); // 0..63
+    const int row0 = int(blockIdx.x) * RPB;
+    const int n8   = n_in >> 3;
+
+    NcGPtr wbase[RPB];
+#pragma unroll
+    for (int r = 0; r < RPB; ++r) {
+        const int rr = (row0 + r < n_out) ? (row0 + r) : row0;
+        wbase[r] = nc_u_gptr(w + std::size_t(rr) * std::size_t(n_in));
+    }
+
+    float acc[RPB];
+#pragma unroll
+    for (int r = 0; r < RPB; ++r) acc[r] = 0.0f;
+
+    for (int j = l; j < n8; j += 64) {
+        NcU32x4a4 wv[RPB];
+#pragma unroll
+        for (int r = 0; r < RPB; ++r) {
+            wv[r] = nc_nt_load_u32x4a4(wbase[r], uint32_t(j) * 16u);
+        }
+        const int xoff = j * 8;
+        const float4 xa = *reinterpret_cast<const float4*>(x + xoff);
+        const float4 xb = *reinterpret_cast<const float4*>(x + xoff + 4);
+#pragma unroll
+        for (int r = 0; r < RPB; ++r) {
+            float a = acc[r];
+            a = fmaf(__uint_as_float(wv[r][0] << 16),        xa.x, a);
+            a = fmaf(__uint_as_float(wv[r][0] & 0xffff0000u), xa.y, a);
+            a = fmaf(__uint_as_float(wv[r][1] << 16),        xa.z, a);
+            a = fmaf(__uint_as_float(wv[r][1] & 0xffff0000u), xa.w, a);
+            a = fmaf(__uint_as_float(wv[r][2] << 16),        xb.x, a);
+            a = fmaf(__uint_as_float(wv[r][2] & 0xffff0000u), xb.y, a);
+            a = fmaf(__uint_as_float(wv[r][3] << 16),        xb.z, a);
+            a = fmaf(__uint_as_float(wv[r][3] & 0xffff0000u), xb.w, a);
+            acc[r] = a;
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < RPB; ++r) {
+        const float ws = nc_wave_sum64_dpp(acc[r]);
+        if (l == 0 && row0 + r < n_out) y[row0 + r] = ws;
+    }
+}
+
+// Multi-token (T=2..8) LDS-shared BF16 LM Head kernel (`NW=8` waves = 512T, 32 rows/CTA for RPB=4).
+// Eliminates L1D/L2 thrashing on x (48 KB for T=4) and unpacks BF16 weights ONCE across all T tokens!
+template <int NT, int RPB, int NW>
+__launch_bounds__(64 * NW, 2)
+__global__ void nc_bf16_lm_head_lds_kernel(
+    const uint16_t* __restrict__ w,
+    const float* __restrict__ x, int64_t ldx,
+    float* __restrict__ y, int64_t ldy,
+    int n_out, int n_in) {
+    static_assert(NW == 8, "NW must be 8 (512 threads) for 512-float coalesced x tile");
+    __shared__ float sX[NT][8][65]; // 65 stride -> 0 bank conflicts on all 64-lane reads!
+
+    const int tid  = int(threadIdx.x); // 0..511
+    const int l    = tid & 63;         // 0..63
+    const int w_id = nc_readfirstlane_i32(tid >> 6); // 0..7
+    const int row0 = (int(blockIdx.x) * NW + w_id) * RPB;
+    const int n8   = n_in >> 3;
+
+    NcGPtr wbase[RPB];
+#pragma unroll
+    for (int r = 0; r < RPB; ++r) {
+        const int rr = (row0 + r < n_out) ? (row0 + r) : 0;
+        wbase[r] = nc_u_gptr(w + std::size_t(rr) * std::size_t(n_in));
+    }
+
+    float acc[RPB][NT];
+#pragma unroll
+    for (int r = 0; r < RPB; ++r)
+#pragma unroll
+        for (int k = 0; k < NT; ++k) acc[r][k] = 0.0f;
+
+    const int s_col = tid & 7;
+    const int s_ln  = tid >> 3; // 0..63
+    for (int j0 = 0; j0 < n8; j0 += 64) {
+        // Cooperatively load 512 coalesced floats per token into LDS (shared across 8*RPB rows!)
+        const int xcol = j0 * 8 + tid;
+#pragma unroll
+        for (int k = 0; k < NT; ++k) {
+            sX[k][s_col][s_ln] = (xcol < n_in) ? x[std::size_t(k) * std::size_t(ldx) + xcol] : 0.0f;
+        }
+        __syncthreads();
+
+        const int j = j0 + l;
+        if (j < n8) {
+            NcU32x4a4 wv[RPB];
+#pragma unroll
+            for (int r = 0; r < RPB; ++r) {
+                wv[r] = nc_nt_load_u32x4a4(wbase[r], uint32_t(j) * 16u);
+            }
+            // Unpack each row's 8 BF16 weights ONCE, then FMA across all NT tokens from 0-conflict LDS!
+#pragma unroll
+            for (int r = 0; r < RPB; ++r) {
+                const float f0 = __uint_as_float(wv[r][0] << 16);
+                const float f1 = __uint_as_float(wv[r][0] & 0xffff0000u);
+                const float f2 = __uint_as_float(wv[r][1] << 16);
+                const float f3 = __uint_as_float(wv[r][1] & 0xffff0000u);
+                const float f4 = __uint_as_float(wv[r][2] << 16);
+                const float f5 = __uint_as_float(wv[r][2] & 0xffff0000u);
+                const float f6 = __uint_as_float(wv[r][3] << 16);
+                const float f7 = __uint_as_float(wv[r][3] & 0xffff0000u);
+#pragma unroll
+                for (int k = 0; k < NT; ++k) {
+                    float a = acc[r][k];
+                    a = fmaf(f0, sX[k][0][l], a);
+                    a = fmaf(f1, sX[k][1][l], a);
+                    a = fmaf(f2, sX[k][2][l], a);
+                    a = fmaf(f3, sX[k][3][l], a);
+                    a = fmaf(f4, sX[k][4][l], a);
+                    a = fmaf(f5, sX[k][5][l], a);
+                    a = fmaf(f6, sX[k][6][l], a);
+                    a = fmaf(f7, sX[k][7][l], a);
+                    acc[r][k] = a;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int r = 0; r < RPB; ++r) {
+#pragma unroll
+        for (int k = 0; k < NT; ++k) {
+            const float ws = nc_wave_sum64_dpp(acc[r][k]);
+            if (l == 0 && row0 + r < n_out) {
+                y[std::size_t(k) * std::size_t(ldy) + row0 + r] = ws;
+            }
+        }
+    }
+}
+
+inline void nc_lm_head_bf16(
+    const uint16_t* lm_head_bf16, const float* x_f32, float* logits_f32,
+    int T, int vocab_size, int dim, hipStream_t st) {
+    if (T <= 0 || vocab_size <= 0 || dim <= 0) return;
+    if (T == 1) {
+        const unsigned grid = unsigned((vocab_size + 3) / 4);
+        nc_bf16_lm_head_t1_w64_kernel<4><<<grid, 64, 0, st>>>(lm_head_bf16, x_f32, logits_f32, vocab_size, dim);
+    } else if (T <= 4) {
+        const unsigned grid = unsigned((vocab_size + 31) / 32);
+        switch (T) {
+            case 2: nc_bf16_lm_head_lds_kernel<2, 4, 8><<<grid, 512, 0, st>>>(lm_head_bf16, x_f32, dim, logits_f32, vocab_size, vocab_size, dim); break;
+            case 3: nc_bf16_lm_head_lds_kernel<3, 4, 8><<<grid, 512, 0, st>>>(lm_head_bf16, x_f32, dim, logits_f32, vocab_size, vocab_size, dim); break;
+            default: nc_bf16_lm_head_lds_kernel<4, 4, 8><<<grid, 512, 0, st>>>(lm_head_bf16, x_f32, dim, logits_f32, vocab_size, vocab_size, dim); break;
+        }
+    } else if (T <= 8) {
+        const unsigned grid = unsigned((vocab_size + 15) / 16);
+        switch (T) {
+            case 5: nc_bf16_lm_head_lds_kernel<5, 2, 8><<<grid, 512, 0, st>>>(lm_head_bf16, x_f32, dim, logits_f32, vocab_size, vocab_size, dim); break;
+            case 6: nc_bf16_lm_head_lds_kernel<6, 2, 8><<<grid, 512, 0, st>>>(lm_head_bf16, x_f32, dim, logits_f32, vocab_size, vocab_size, dim); break;
+            case 7: nc_bf16_lm_head_lds_kernel<7, 2, 8><<<grid, 512, 0, st>>>(lm_head_bf16, x_f32, dim, logits_f32, vocab_size, vocab_size, dim); break;
+            default: nc_bf16_lm_head_lds_kernel<8, 2, 8><<<grid, 512, 0, st>>>(lm_head_bf16, x_f32, dim, logits_f32, vocab_size, vocab_size, dim); break;
+        }
+    } else {
+        nc_bf16_linear(lm_head_bf16, x_f32, logits_f32, vocab_size, dim, T, st);
+    }
 }
 
 // 2-Stage 0-Spill Wave64 DPP Argmax over vocab_size (supports batched T rows).

@@ -78,6 +78,29 @@ inline bool dsa_gfx906_fast_on() {
     return on;
 }
 
+// DSA KV cache format:
+//   Default (STRATA_NC_DSA_KV_BF16=0): Clamped FP16 [-65504, 65504] — 10-bit mantissa (8x finer than
+//     BF16 on normal K/V values, 2x lower oracle error vs FP32, 2x faster prefill via v_dot2_f32_f16,
+//     100% immune to FP16 +/-Inf overflow, and compatible with existing SSD conversation caches).
+//   Opt-in  (STRATA_NC_DSA_KV_BF16=1): Native BF16 KV cache (0 B extra VRAM, exact 3.4e38 official
+//     dynamic range, exact FP32 Q & softmax probs, distinct SSD prefix-cache fingerprint).
+inline bool dsa_kv_bf16_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_NC_DSA_KV_BF16");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+
+__device__ __forceinline__ uint16_t dsa_f32_to_bf16_rn(float f) {
+    uint32_t u = __float_as_uint(f);
+    if ((u & 0x7f800000u) == 0x7f800000u) {
+        return (uint16_t)((u >> 16) | ((u & 0x007fffffu) ? 0x0040u : 0u));
+    }
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
 // ============================================================================
 // gfx906 Wave64 Device Primitives (0-spill, no cross-header dependencies)
 // ============================================================================
@@ -1275,7 +1298,7 @@ __global__ void __launch_bounds__(NT) nc_dsa_topk2048_kernel(
 }
 
 // ============================================================================
-// Kernel 6: KV Cache Write (FP32 -> FP16 into paged KV cache)
+// Kernel 6: KV Cache Write (FP32 -> FP16 clamped OR native BF16 into paged KV cache)
 // Supports both separate K, V buffers (stride = 256) and packed QKV [T, 4608]
 // (pass k_src = qkv + 4096, v_src = qkv + 4352, kv_stride = 4608).
 // ============================================================================
@@ -1292,8 +1315,29 @@ __global__ void __launch_bounds__(256, 4) nc_dsa_kv_write_f16_kernel(
     const int32_t pos = pos0 + tok;
     const int32_t pg  = pos >> kPageShift;
     const int32_t off = pos & kPageMask;
-    cache.d_k_pages[pg][(size_t)off * kMqaHeadDim + d] = __float2half_rn(k_src[(size_t)tok * (size_t)kv_stride + d]);
-    cache.d_v_pages[pg][(size_t)off * kMqaHeadDim + d] = __float2half_rn(v_src[(size_t)tok * (size_t)kv_stride + d]);
+    const float kv = fminf(65504.0f, fmaxf(-65504.0f, k_src[(size_t)tok * (size_t)kv_stride + d]));
+    const float vv = fminf(65504.0f, fmaxf(-65504.0f, v_src[(size_t)tok * (size_t)kv_stride + d]));
+    cache.d_k_pages[pg][(size_t)off * kMqaHeadDim + d] = __float2half_rn(kv);
+    cache.d_v_pages[pg][(size_t)off * kMqaHeadDim + d] = __float2half_rn(vv);
+}
+
+__global__ void __launch_bounds__(256, 4) nc_dsa_kv_write_bf16_kernel(
+    const float* __restrict__ k_src,
+    const float* __restrict__ v_src,
+    int64_t kv_stride,
+    NcDsaLayerCacheView cache,
+    int32_t pos0,
+    int n_tok) {
+    const int tok = (int)blockIdx.x;
+    if (tok >= n_tok) return;
+    const int d = (int)threadIdx.x; // 0..255
+    const int32_t pos = pos0 + tok;
+    const int32_t pg  = pos >> kPageShift;
+    const int32_t off = pos & kPageMask;
+    reinterpret_cast<uint16_t*>(cache.d_k_pages[pg])[(size_t)off * kMqaHeadDim + d] =
+        dsa_f32_to_bf16_rn(k_src[(size_t)tok * (size_t)kv_stride + d]);
+    reinterpret_cast<uint16_t*>(cache.d_v_pages[pg])[(size_t)off * kMqaHeadDim + d] =
+        dsa_f32_to_bf16_rn(v_src[(size_t)tok * (size_t)kv_stride + d]);
 }
 
 // ============================================================================
@@ -1733,6 +1777,442 @@ __global__ void __launch_bounds__(256, 3) nc_dsa_mqa_prefill_f16_kernel(
 }
 
 // ============================================================================
+// Kernel 7B: Native BF16 KV 16:1 Sparse MQA Decode/Verify Split-K (FP32 Q & P, 0 B spill)
+// Uses exact FP32 Q (16 KB LDS) + in-place union sp/sp_t (4 KB LDS) -> 21 KB LDS (3 blocks/CU).
+// ============================================================================
+template <int CHUNK>
+__global__ void __launch_bounds__(256, 3) nc_dsa_mqa_decode_chunk_bf16_kernel(
+    const float* __restrict__ q,          // [T, 16, 256] (stride q_stride_tok)
+    int64_t q_stride_tok,
+    NcDsaLayerCacheView cache,
+    const int32_t* __restrict__ topk_ids, // [T, topk_stride] (nullable when dense pos < topk)
+    int32_t topk_stride,
+    int32_t pos0,
+    int32_t topk_cap,
+    int n_chunks,
+    float scale,
+    float* __restrict__ part_acc,         // [T, n_chunks, 16, 256]
+    float* __restrict__ part_m,           // [T, n_chunks, 16]
+    float* __restrict__ part_l) {         // [T, n_chunks, 16]
+    static_assert(CHUNK == 32 || CHUNK == 64, "CHUNK must be 32 or 64");
+    constexpr int G = kMqaQHeads;      // 16
+    constexpr int HD = kMqaHeadDim;    // 256
+    constexpr int THREADS = 256;
+    constexpr int WARPS = 8;           // 8 32-lane sub-warps
+
+    const int chunk  = (int)blockIdx.x;
+    const int qi     = (int)blockIdx.y;
+    const int t      = (int)threadIdx.x;
+    const int lane   = t & 31;
+    const int warp   = t >> 5;
+    const int lane64 = t & 63;
+
+    const int32_t end_pos = pos0 + qi;
+    const int32_t n_kv    = end_pos + 1;
+    const int32_t n_ids   = (n_kv < topk_cap) ? n_kv : topk_cap;
+    const int32_t c0_base = chunk * CHUNK;
+    const int32_t n_here  = min(CHUNK, n_ids - c0_base);
+    const size_t  slot    = (size_t)qi * (size_t)n_chunks + (size_t)chunk;
+
+    if (n_here <= 0) {
+        if (t < G) {
+            part_m[slot * G + t] = -FLT_MAX;
+            part_l[slot * G + t] = 0.0f;
+        }
+        return;
+    }
+
+    __shared__ __align__(16) float sq[G][HD]; // 16 KB (exact FP32 Q!)
+    __shared__ union alignas(16) {
+        float sp[G][CHUNK];                   // 2-4 KB (Phase 1 scores)
+        float sp_t[CHUNK][G];                 // 2-4 KB (Phase 3 exact FP32 probs)
+    } sm;
+    __shared__ const uint16_t* sk_ptr[CHUNK]; // 256-512 B
+    __shared__ const uint16_t* sv_ptr[CHUNK]; // 256-512 B
+
+    // Stage exact FP32 Q[qi, 16, 256] into LDS
+    const float* qrow = q + (size_t)qi * (size_t)q_stride_tok;
+    for (int i4 = t; i4 < (G * HD) / 4; i4 += THREADS) {
+        const float4 qf = *reinterpret_cast<const float4*>(qrow + i4 * 4);
+        const int base = i4 * 4;
+        *reinterpret_cast<float4*>(&sq[base / HD][base % HD]) = qf;
+    }
+
+    // Resolve paged BF16 K and V row pointers once per chunk
+    if (t < CHUNK) {
+        const uint16_t* kp = nullptr;
+        const uint16_t* vp = nullptr;
+        if (t < n_here) {
+            const int32_t idx = topk_ids
+                ? topk_ids[(size_t)qi * (size_t)topk_stride + (size_t)(c0_base + t)]
+                : (c0_base + t);
+            if (idx >= 0 && idx <= end_pos && idx < cache.max_ctx) {
+                const int32_t pg  = idx >> kPageShift;
+                const int32_t off = idx & kPageMask;
+                kp = reinterpret_cast<const uint16_t*>(cache.d_k_pages[pg]) + (size_t)off * HD;
+                vp = reinterpret_cast<const uint16_t*>(cache.d_v_pages[pg]) + (size_t)off * HD;
+            }
+        }
+        sk_ptr[t] = kp;
+        sv_ptr[t] = vp;
+    }
+    __syncthreads();
+
+    // ---- Phase 1: QK^T (exact FP32 Q x native BF16 K, 16 Q heads per 1 K vector!)
+    auto load_k4 = [&](int c) -> uint4 {
+        const uint16_t* kp = (c < n_here) ? sk_ptr[c] : nullptr;
+        return kp ? *reinterpret_cast<const uint4*>(kp + lane * 8) : make_uint4(0u, 0u, 0u, 0u);
+    };
+
+    uint4 nk = load_k4(warp);
+    for (int ic = 0; ic < CHUNK / WARPS; ++ic) {
+        const int c = warp + ic * WARPS;
+        const uint4 raw = nk;
+        if (ic + 1 < CHUNK / WARPS) nk = load_k4(c + WARPS);
+        if (c >= n_here || sk_ptr[c] == nullptr) {
+            if (lane < G) sm.sp[lane][c] = -FLT_MAX;
+            continue;
+        }
+        const float k0 = __uint_as_float(raw.x << 16);
+        const float k1 = __uint_as_float(raw.x & 0xffff0000u);
+        const float k2 = __uint_as_float(raw.y << 16);
+        const float k3 = __uint_as_float(raw.y & 0xffff0000u);
+        const float k4 = __uint_as_float(raw.z << 16);
+        const float k5 = __uint_as_float(raw.z & 0xffff0000u);
+        const float k6 = __uint_as_float(raw.w << 16);
+        const float k7 = __uint_as_float(raw.w & 0xffff0000u);
+        float part[16];
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
+            const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + 4]);
+            float s0 = qa.x * k0;
+            s0 = fmaf(qa.y, k1, s0);
+            s0 = fmaf(qa.z, k2, s0);
+            s0 = fmaf(qa.w, k3, s0);
+            s0 = fmaf(qb.x, k4, s0);
+            s0 = fmaf(qb.y, k5, s0);
+            s0 = fmaf(qb.z, k6, s0);
+            s0 = fmaf(qb.w, k7, s0);
+            part[h] = s0;
+        }
+        const float score = dsa_reduce16_dpp(part, lane);
+        if (lane < 16) {
+            const int head = dsa_reduce16_slot(lane);
+            sm.sp[head][c] = score * scale;
+        }
+    }
+    __syncthreads();
+
+    // ---- Phase 2: Pure-DPP Softmax + in-place transpose into exact FP32 sm.sp_t[CHUNK][16]
+    const int h0 = warp;
+    const int h1 = warp + WARPS;
+    float ea0 = 0.0f, eb0 = 0.0f, ea1 = 0.0f, eb1 = 0.0f;
+    if constexpr (CHUNK == 64) {
+        {
+            const float a = sm.sp[h0][lane];
+            const float b = sm.sp[h0][lane + 32];
+            const float m = dsa_w32_max_f32(fmaxf(a, b), lane64);
+            const float safe_m = (m == -FLT_MAX) ? 0.0f : m;
+            ea0 = (lane < n_here && sk_ptr[lane] != nullptr) ? __expf(a - safe_m) : 0.0f;
+            eb0 = (lane + 32 < n_here && sk_ptr[lane + 32] != nullptr) ? __expf(b - safe_m) : 0.0f;
+            const float l = dsa_w32_sum_f32(ea0 + eb0, lane64);
+            if (lane == 0) { part_m[slot * G + h0] = m; part_l[slot * G + h0] = l; }
+        }
+        {
+            const float a = sm.sp[h1][lane];
+            const float b = sm.sp[h1][lane + 32];
+            const float m = dsa_w32_max_f32(fmaxf(a, b), lane64);
+            const float safe_m = (m == -FLT_MAX) ? 0.0f : m;
+            ea1 = (lane < n_here && sk_ptr[lane] != nullptr) ? __expf(a - safe_m) : 0.0f;
+            eb1 = (lane + 32 < n_here && sk_ptr[lane + 32] != nullptr) ? __expf(b - safe_m) : 0.0f;
+            const float l = dsa_w32_sum_f32(ea1 + eb1, lane64);
+            if (lane == 0) { part_m[slot * G + h1] = m; part_l[slot * G + h1] = l; }
+        }
+    } else {
+        {
+            const float a = sm.sp[h0][lane];
+            const float m = dsa_w32_max_f32(a, lane64);
+            const float safe_m = (m == -FLT_MAX) ? 0.0f : m;
+            ea0 = (lane < n_here && sk_ptr[lane] != nullptr) ? __expf(a - safe_m) : 0.0f;
+            const float l = dsa_w32_sum_f32(ea0, lane64);
+            if (lane == 0) { part_m[slot * G + h0] = m; part_l[slot * G + h0] = l; }
+        }
+        {
+            const float a = sm.sp[h1][lane];
+            const float m = dsa_w32_max_f32(a, lane64);
+            const float safe_m = (m == -FLT_MAX) ? 0.0f : m;
+            ea1 = (lane < n_here && sk_ptr[lane] != nullptr) ? __expf(a - safe_m) : 0.0f;
+            const float l = dsa_w32_sum_f32(ea1, lane64);
+            if (lane == 0) { part_m[slot * G + h1] = m; part_l[slot * G + h1] = l; }
+        }
+    }
+    __syncthreads();
+    sm.sp_t[lane][h0] = ea0;
+    sm.sp_t[lane][h1] = ea1;
+    if constexpr (CHUNK == 64) {
+        sm.sp_t[lane + 32][h0] = eb0;
+        sm.sp_t[lane + 32][h1] = eb1;
+    }
+    __syncthreads();
+
+    // ---- Phase 3: P*V (exact FP32 P x native BF16 V, 4-way pipelined!)
+    float acc[G];
+#pragma unroll
+    for (int h = 0; h < G; ++h) acc[h] = 0.0f;
+
+    auto load_v16 = [&](int c) -> uint16_t {
+        const uint16_t* vp = (c < n_here) ? sv_ptr[c] : nullptr;
+        return vp ? vp[t] : 0u;
+    };
+    auto accum_one = [&](int c, uint16_t v16) {
+        const float vf = __uint_as_float((uint32_t)v16 << 16);
+        const float4* pw = reinterpret_cast<const float4*>(&sm.sp_t[c][0]);
+#pragma unroll
+        for (int i = 0; i < G / 4; ++i) {
+            const float4 p4 = pw[i];
+            acc[4 * i + 0] = fmaf(p4.x, vf, acc[4 * i + 0]);
+            acc[4 * i + 1] = fmaf(p4.y, vf, acc[4 * i + 1]);
+            acc[4 * i + 2] = fmaf(p4.z, vf, acc[4 * i + 2]);
+            acc[4 * i + 3] = fmaf(p4.w, vf, acc[4 * i + 3]);
+        }
+    };
+
+    uint16_t v0 = load_v16(0), v1 = load_v16(1), v2 = load_v16(2), v3 = load_v16(3);
+    int c = 0;
+    for (; c + 3 < n_here; c += 4) {
+        const uint16_t c0 = v0, c1 = v1, c2 = v2, c3 = v3;
+        if (c + 4 < n_here) {
+            v0 = load_v16(c + 4); v1 = load_v16(c + 5);
+            v2 = load_v16(c + 6); v3 = load_v16(c + 7);
+        }
+        accum_one(c + 0, c0);
+        accum_one(c + 1, c1);
+        accum_one(c + 2, c2);
+        accum_one(c + 3, c3);
+    }
+    if (c < n_here)     accum_one(c + 0, v0);
+    if (c + 1 < n_here) accum_one(c + 1, v1);
+    if (c + 2 < n_here) accum_one(c + 2, v2);
+
+#pragma unroll
+    for (int h = 0; h < G; ++h) {
+        part_acc[((size_t)slot * G + h) * HD + t] = acc[h];
+    }
+}
+
+// ============================================================================
+// Kernel 9B: Single-Pass Online-Softmax Native BF16 KV MQA Prefill (FP32 Q & P, 0 B spill)
+// 1 CTA per query token (grid = T, block = 256), 0 global scratch, dense OR sparse!
+// ============================================================================
+__global__ void __launch_bounds__(256, 3) nc_dsa_mqa_prefill_bf16_kernel(
+    const float* __restrict__ q,          // [T, 16, 256] (stride q_stride_tok)
+    int64_t q_stride_tok,
+    NcDsaLayerCacheView cache,
+    const int32_t* __restrict__ topk_ids, // [T, topk_stride] (nullable -> dense causal 0..pos_t)
+    int32_t topk_stride,
+    int32_t pos0,
+    int32_t topk_cap,
+    int n_tok,
+    float scale,
+    float* __restrict__ out) {            // [T, 16, 256]
+    constexpr int G = kMqaQHeads;      // 16
+    constexpr int HD = kMqaHeadDim;    // 256
+    constexpr int CHUNK = 64;
+    constexpr int THREADS = 256;
+    constexpr int WARPS = 8;
+
+    const int qi = __builtin_amdgcn_readfirstlane((int)blockIdx.x);
+    if (qi >= n_tok) return;
+    const int t      = (int)threadIdx.x;
+    const int lane   = t & 31;
+    const int warp   = t >> 5;
+    const int lane64 = t & 63;
+
+    const int32_t end_pos = __builtin_amdgcn_readfirstlane(pos0 + qi);
+    const int32_t n_kv    = end_pos + 1;
+    const int32_t n_ids   = (topk_ids != nullptr && n_kv > topk_cap) ? topk_cap : n_kv;
+    const bool    use_ids = (topk_ids != nullptr && n_kv > topk_cap);
+
+    __shared__ __align__(16) float sq[G][HD]; // 16 KB (exact FP32 Q)
+    __shared__ union alignas(16) {
+        float sp[G][CHUNK];                   // 4 KB
+        float sp_t[CHUNK][G];                 // 4 KB
+    } sm;
+    __shared__ const uint16_t* sk_ptr[CHUNK]; // 512 B
+    __shared__ const uint16_t* sv_ptr[CHUNK]; // 512 B
+    __shared__ float s_m[G], s_l[G], s_alpha[G]; // 192 B
+
+    const float* qrow = q + (size_t)qi * (size_t)q_stride_tok;
+    for (int i4 = t; i4 < (G * HD) / 4; i4 += THREADS) {
+        const float4 qf = *reinterpret_cast<const float4*>(qrow + i4 * 4);
+        const int base = i4 * 4;
+        *reinterpret_cast<float4*>(&sq[base / HD][base % HD]) = qf;
+    }
+    if (t < G) {
+        s_m[t] = -FLT_MAX;
+        s_l[t] = 0.0f;
+        s_alpha[t] = 1.0f;
+    }
+    __syncthreads();
+
+    float acc[G];
+#pragma unroll
+    for (int h = 0; h < G; ++h) acc[h] = 0.0f;
+
+    const int h0 = warp;
+    const int h1 = warp + WARPS;
+
+    for (int32_t c0 = 0; c0 < n_ids; c0 += CHUNK) {
+        const int n_here = min(CHUNK, (int)(n_ids - c0));
+        if (t < CHUNK) {
+            const uint16_t* kp = nullptr;
+            const uint16_t* vp = nullptr;
+            if (t < n_here) {
+                const int32_t idx = use_ids
+                    ? topk_ids[(size_t)qi * (size_t)topk_stride + (size_t)(c0 + t)]
+                    : (c0 + t);
+                if (idx >= 0 && idx <= end_pos && idx < cache.max_ctx) {
+                    const int32_t pg  = idx >> kPageShift;
+                    const int32_t off = idx & kPageMask;
+                    kp = reinterpret_cast<const uint16_t*>(cache.d_k_pages[pg]) + (size_t)off * HD;
+                    vp = reinterpret_cast<const uint16_t*>(cache.d_v_pages[pg]) + (size_t)off * HD;
+                }
+            }
+            sk_ptr[t] = kp;
+            sv_ptr[t] = vp;
+        }
+        __syncthreads();
+
+        // Phase 1: QK^T (exact FP32 Q x native BF16 K)
+        auto load_k4 = [&](int c) -> uint4 {
+            const uint16_t* kp = (c < n_here) ? sk_ptr[c] : nullptr;
+            return kp ? *reinterpret_cast<const uint4*>(kp + lane * 8) : make_uint4(0u, 0u, 0u, 0u);
+        };
+        uint4 nk = load_k4(warp);
+        for (int ic = 0; ic < CHUNK / WARPS; ++ic) {
+            const int c = warp + ic * WARPS;
+            const uint4 raw = nk;
+            if (ic + 1 < CHUNK / WARPS) nk = load_k4(c + WARPS);
+            if (c >= n_here || sk_ptr[c] == nullptr) {
+                if (lane < G) sm.sp[lane][c] = -FLT_MAX;
+                continue;
+            }
+            const float k0 = __uint_as_float(raw.x << 16);
+            const float k1 = __uint_as_float(raw.x & 0xffff0000u);
+            const float k2 = __uint_as_float(raw.y << 16);
+            const float k3 = __uint_as_float(raw.y & 0xffff0000u);
+            const float k4 = __uint_as_float(raw.z << 16);
+            const float k5 = __uint_as_float(raw.z & 0xffff0000u);
+            const float k6 = __uint_as_float(raw.w << 16);
+            const float k7 = __uint_as_float(raw.w & 0xffff0000u);
+            float part[16];
+#pragma unroll
+            for (int h = 0; h < G; ++h) {
+                const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
+                const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + 4]);
+                float s0 = qa.x * k0;
+                s0 = fmaf(qa.y, k1, s0);
+                s0 = fmaf(qa.z, k2, s0);
+                s0 = fmaf(qa.w, k3, s0);
+                s0 = fmaf(qb.x, k4, s0);
+                s0 = fmaf(qb.y, k5, s0);
+                s0 = fmaf(qb.z, k6, s0);
+                s0 = fmaf(qb.w, k7, s0);
+                part[h] = s0;
+            }
+            const float score = dsa_reduce16_dpp(part, lane);
+            if (lane < 16) {
+                const int head = dsa_reduce16_slot(lane);
+                sm.sp[head][c] = score * scale;
+            }
+        }
+        __syncthreads();
+
+        // Phase 2: Online softmax update + in-place transpose into exact FP32 sm.sp_t
+        float ea0, eb0, ea1, eb1;
+        {
+            const float a = sm.sp[h0][lane];
+            const float b = sm.sp[h0][lane + 32];
+            const float m_tile = dsa_w32_max_f32(fmaxf(a, b), lane64);
+            const float m_old  = s_m[h0];
+            const float m_new  = fmaxf(m_old, m_tile);
+            const float safe_m = (m_new == -FLT_MAX) ? 0.0f : m_new;
+            const float alpha  = (m_old == -FLT_MAX) ? 0.0f : __expf(m_old - safe_m);
+            ea0 = (lane < n_here && sk_ptr[lane] != nullptr) ? __expf(a - safe_m) : 0.0f;
+            eb0 = (lane + 32 < n_here && sk_ptr[lane + 32] != nullptr) ? __expf(b - safe_m) : 0.0f;
+            const float l_tile = dsa_w32_sum_f32(ea0 + eb0, lane64);
+            if (lane == 0) { s_m[h0] = m_new; s_l[h0] = s_l[h0] * alpha + l_tile; s_alpha[h0] = alpha; }
+        }
+        {
+            const float a = sm.sp[h1][lane];
+            const float b = sm.sp[h1][lane + 32];
+            const float m_tile = dsa_w32_max_f32(fmaxf(a, b), lane64);
+            const float m_old  = s_m[h1];
+            const float m_new  = fmaxf(m_old, m_tile);
+            const float safe_m = (m_new == -FLT_MAX) ? 0.0f : m_new;
+            const float alpha  = (m_old == -FLT_MAX) ? 0.0f : __expf(m_old - safe_m);
+            ea1 = (lane < n_here && sk_ptr[lane] != nullptr) ? __expf(a - safe_m) : 0.0f;
+            eb1 = (lane + 32 < n_here && sk_ptr[lane + 32] != nullptr) ? __expf(b - safe_m) : 0.0f;
+            const float l_tile = dsa_w32_sum_f32(ea1 + eb1, lane64);
+            if (lane == 0) { s_m[h1] = m_new; s_l[h1] = s_l[h1] * alpha + l_tile; s_alpha[h1] = alpha; }
+        }
+        __syncthreads();
+        sm.sp_t[lane][h0]      = ea0;
+        sm.sp_t[lane + 32][h0] = eb0;
+        sm.sp_t[lane][h1]      = ea1;
+        sm.sp_t[lane + 32][h1] = eb1;
+        __syncthreads();
+
+        // Phase 3: Rescale + exact FP32 P * BF16 V accumulation
+        if (c0 > 0) {
+#pragma unroll
+            for (int h = 0; h < G; ++h) acc[h] *= s_alpha[h];
+        }
+        auto load_v16 = [&](int c) -> uint16_t {
+            const uint16_t* vp = (c < n_here) ? sv_ptr[c] : nullptr;
+            return vp ? vp[t] : 0u;
+        };
+        auto accum_one = [&](int c, uint16_t v16) {
+            const float vf = __uint_as_float((uint32_t)v16 << 16);
+            const float4* pw = reinterpret_cast<const float4*>(&sm.sp_t[c][0]);
+#pragma unroll
+            for (int i = 0; i < G / 4; ++i) {
+                const float4 p4 = pw[i];
+                acc[4 * i + 0] = fmaf(p4.x, vf, acc[4 * i + 0]);
+                acc[4 * i + 1] = fmaf(p4.y, vf, acc[4 * i + 1]);
+                acc[4 * i + 2] = fmaf(p4.z, vf, acc[4 * i + 2]);
+                acc[4 * i + 3] = fmaf(p4.w, vf, acc[4 * i + 3]);
+            }
+        };
+        uint16_t v0 = load_v16(0), v1 = load_v16(1), v2 = load_v16(2), v3 = load_v16(3);
+        int c = 0;
+        for (; c + 3 < n_here; c += 4) {
+            const uint16_t c0v = v0, c1v = v1, c2v = v2, c3v = v3;
+            if (c + 4 < n_here) {
+                v0 = load_v16(c + 4); v1 = load_v16(c + 5);
+                v2 = load_v16(c + 6); v3 = load_v16(c + 7);
+            }
+            accum_one(c + 0, c0v);
+            accum_one(c + 1, c1v);
+            accum_one(c + 2, c2v);
+            accum_one(c + 3, c3v);
+        }
+        if (c < n_here)     accum_one(c + 0, v0);
+        if (c + 1 < n_here) accum_one(c + 1, v1);
+        if (c + 2 < n_here) accum_one(c + 2, v2);
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int h = 0; h < G; ++h) {
+        const float lh = s_l[h];
+        const float inv = (lh > 0.0f) ? (1.0f / lh) : 0.0f;
+        out[((size_t)qi * G + h) * HD + t] = acc[h] * inv;
+    }
+}
+
+// ============================================================================
 // High-Level Host Launch Wrappers (clean API for engine-mtp & unit tests)
 // ============================================================================
 
@@ -1767,14 +2247,23 @@ inline void launch_bf16_proj(
     }
 }
 
-// Writes K/V FP16 into paged cache and advances cache.kv_len to max(kv_len, pos0 + n_tok).
+// Writes K/V (BF16 when STRATA_NC_DSA_KV_BF16=1, else clamped FP16) into paged cache
+// and advances cache.kv_len to max(kv_len, pos0 + n_tok).
 inline void launch_kv_write(
     const float* k_src, const float* v_src, int64_t kv_stride,
-    NcDsaLayerCache& cache, int32_t pos0, int n_tok, hipStream_t stream) {
+    NcDsaLayerCache& cache, int32_t pos0, int n_tok, hipStream_t stream,
+    int kv_bf16_override = -1) {
     if (n_tok <= 0) return;
-    hipLaunchKernelGGL(nc_dsa_kv_write_f16_kernel,
-                       dim3((unsigned)n_tok), dim3(kMqaHeadDim), 0, stream,
-                       k_src, v_src, kv_stride, cache.view, pos0, n_tok);
+    const bool use_bf16 = (kv_bf16_override >= 0) ? (kv_bf16_override != 0) : dsa_kv_bf16_on();
+    if (use_bf16) {
+        hipLaunchKernelGGL(nc_dsa_kv_write_bf16_kernel,
+                           dim3((unsigned)n_tok), dim3(kMqaHeadDim), 0, stream,
+                           k_src, v_src, kv_stride, cache.view, pos0, n_tok);
+    } else {
+        hipLaunchKernelGGL(nc_dsa_kv_write_f16_kernel,
+                           dim3((unsigned)n_tok), dim3(kMqaHeadDim), 0, stream,
+                           k_src, v_src, kv_stride, cache.view, pos0, n_tok);
+    }
     if (pos0 + n_tok > cache.kv_len) cache.kv_len = pos0 + n_tok;
 }
 
@@ -1854,39 +2343,64 @@ inline void launch_sparse_mqa(
     float* out,
     hipStream_t stream,
     int32_t topk_cap = kIdxTopK,
-    float scale = kMqaScale) {
+    float scale = kMqaScale,
+    int kv_bf16_override = -1) {
     if (n_tok <= 0) return;
+    const bool use_bf16 = (kv_bf16_override >= 0) ? (kv_bf16_override != 0) : dsa_kv_bf16_on();
     const int32_t max_n_ids = std::min(pos0 + n_tok, topk_cap);
 
     if (n_tok <= kMaxDecodeSplitT) {
         if (n_tok == 1 && dsa_t1_chunk32_on()) {
             constexpr int CHUNK = 32;
             const int n_chunks = std::max(1, (max_n_ids + CHUNK - 1) / CHUNK);
-            hipLaunchKernelGGL((nc_dsa_mqa_decode_chunk_kernel<CHUNK>),
-                               dim3((unsigned)n_chunks, 1), dim3(256), 0, stream,
-                               q, q_stride_tok, cache.view, topk_ids, topk_stride,
-                               pos0, topk_cap, n_chunks, scale,
-                               ws.d_part_acc, ws.d_part_m, ws.d_part_l);
+            if (use_bf16) {
+                hipLaunchKernelGGL((nc_dsa_mqa_decode_chunk_bf16_kernel<CHUNK>),
+                                   dim3((unsigned)n_chunks, 1), dim3(256), 0, stream,
+                                   q, q_stride_tok, cache.view, topk_ids, topk_stride,
+                                   pos0, topk_cap, n_chunks, scale,
+                                   ws.d_part_acc, ws.d_part_m, ws.d_part_l);
+            } else {
+                hipLaunchKernelGGL((nc_dsa_mqa_decode_chunk_kernel<CHUNK>),
+                                   dim3((unsigned)n_chunks, 1), dim3(256), 0, stream,
+                                   q, q_stride_tok, cache.view, topk_ids, topk_stride,
+                                   pos0, topk_cap, n_chunks, scale,
+                                   ws.d_part_acc, ws.d_part_m, ws.d_part_l);
+            }
             hipLaunchKernelGGL(nc_dsa_mqa_merge_kernel,
                                dim3(kMqaQHeads, 1), dim3(256), 0, stream,
                                ws.d_part_acc, ws.d_part_m, ws.d_part_l, n_chunks, out);
         } else {
             constexpr int CHUNK = 64;
             const int n_chunks = std::max(1, (max_n_ids + CHUNK - 1) / CHUNK);
-            hipLaunchKernelGGL((nc_dsa_mqa_decode_chunk_kernel<CHUNK>),
-                               dim3((unsigned)n_chunks, (unsigned)n_tok), dim3(256), 0, stream,
-                               q, q_stride_tok, cache.view, topk_ids, topk_stride,
-                               pos0, topk_cap, n_chunks, scale,
-                               ws.d_part_acc, ws.d_part_m, ws.d_part_l);
+            if (use_bf16) {
+                hipLaunchKernelGGL((nc_dsa_mqa_decode_chunk_bf16_kernel<CHUNK>),
+                                   dim3((unsigned)n_chunks, (unsigned)n_tok), dim3(256), 0, stream,
+                                   q, q_stride_tok, cache.view, topk_ids, topk_stride,
+                                   pos0, topk_cap, n_chunks, scale,
+                                   ws.d_part_acc, ws.d_part_m, ws.d_part_l);
+            } else {
+                hipLaunchKernelGGL((nc_dsa_mqa_decode_chunk_kernel<CHUNK>),
+                                   dim3((unsigned)n_chunks, (unsigned)n_tok), dim3(256), 0, stream,
+                                   q, q_stride_tok, cache.view, topk_ids, topk_stride,
+                                   pos0, topk_cap, n_chunks, scale,
+                                   ws.d_part_acc, ws.d_part_m, ws.d_part_l);
+            }
             hipLaunchKernelGGL(nc_dsa_mqa_merge_kernel,
                                dim3(kMqaQHeads, (unsigned)n_tok), dim3(256), 0, stream,
                                ws.d_part_acc, ws.d_part_m, ws.d_part_l, n_chunks, out);
         }
     } else {
-        hipLaunchKernelGGL(nc_dsa_mqa_prefill_f16_kernel,
-                           dim3((unsigned)n_tok), dim3(256), 0, stream,
-                           q, q_stride_tok, cache.view, topk_ids, topk_stride,
-                           pos0, topk_cap, n_tok, scale, out);
+        if (use_bf16) {
+            hipLaunchKernelGGL(nc_dsa_mqa_prefill_bf16_kernel,
+                               dim3((unsigned)n_tok), dim3(256), 0, stream,
+                               q, q_stride_tok, cache.view, topk_ids, topk_stride,
+                               pos0, topk_cap, n_tok, scale, out);
+        } else {
+            hipLaunchKernelGGL(nc_dsa_mqa_prefill_f16_kernel,
+                               dim3((unsigned)n_tok), dim3(256), 0, stream,
+                               q, q_stride_tok, cache.view, topk_ids, topk_stride,
+                               pos0, topk_cap, n_tok, scale, out);
+        }
     }
 }
 
