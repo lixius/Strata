@@ -52,6 +52,13 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
 
+/// Same as qsa_decode_attn_batch, with optional event wait `merge_after` between chunks and merge and optional fused
+/// output SiLU gate + q8_1 quantization directly into `xq` (skipping `attn` global round-trip and separate gate /
+/// quantize launches). When `q_full` and `xq` are non-null, `attn` is not written.
+void qsa_decode_attn_batch_gated(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                                 int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
+                                 const float* q_full, void* xq, void* merge_after);
+
 /// Up to this many queries of different slots in one qsa_decode_attn_slots call.
 constexpr int kQsaAttnMaxSlots = kWindowMaxT;
 
@@ -67,6 +74,13 @@ static_assert(sizeof(QsaAttnSlotPools) <= 2048, "sm_86 4KB kernel param limit");
 /// (n_q > kQsaAttnMaxSlots, mixed formats, the pre-sm_75 / gfx103x or gfx906 variants): the caller loops instead.
 bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
+
+/// Multi-slot equivalent of qsa_decode_attn_batch_gated: when `q_full` and `xq` are non-null, fuses merge + output
+/// SiLU gate + q8_1 quantization directly into `xq` (skipping `attn`). Returns false (nothing launched) when
+/// qsa_decode_attn_slots would decline.
+bool qsa_decode_attn_slots_gated(const float* q, const QsaAttnSlotPools& pools, const int32_t* ids,
+                                 const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch, float* attn,
+                                 int64_t n_q, void* stream, const float* q_full, void* xq);
 /// For src/kernels/qsa_merge_daily_parity.cpp only: qsa_decode_attn_batch's two passes apart, whatever the environment
 /// says.  `chunks_only` runs the chunk pass into `scratch` with `daily_chunk` 0: attn_chunk_kernel (upstream's default),
 /// 1: the Daily's (attn_chunk_kernel_pre75, what STRATA_ATTN_DAILY=1 picks on CUDA).  `merge_only` merges those

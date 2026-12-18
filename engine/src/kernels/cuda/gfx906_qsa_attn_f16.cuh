@@ -286,3 +286,106 @@ __global__ void __launch_bounds__(THREADS, 4) gfx906_attn_f16_dot2_slots_kernel(
     gfx906_attn_f16_dot2_body(q, ps.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale,
                               part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
 }
+
+// Stage Q4-13 P2: Wave64 0-ULP fused attn_merge_v2 + output SiLU gate + Q8_1 quantization into `xq`.
+// Works with BOTH STRATA_QSA_ATTN_F16_DOT2=1 and =0 (STRATA_BIT_EXACT=1) and all KV chunk kernels.
+__device__ __forceinline__ float attn906_sload_f32(const float* p) {
+    return __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, *p)));
+}
+
+__device__ __forceinline__ float attn906_xor32_sum(float v) {
+#if defined(__HIPCC__)
+#pragma clang fp contract(off)
+#endif
+    v += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x401f));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x201f));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x101f));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4e, 0xf, 0xf, true));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xb1, 0xf, 0xf, true));
+    return v;
+}
+
+__device__ __forceinline__ float attn906_xor32_max(float v) {
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x401f)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x201f)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x101f)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4e, 0xf, 0xf, true)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xb1, 0xf, 0xf, true)));
+    return v;
+}
+
+template <int U, bool TAIL>
+__device__ __forceinline__ void gfx906_merge_max_block(const float* __restrict__ pm, int c0, int n_act, float& M) {
+    float mm[U];
+#pragma unroll
+    for (int u = 0; u < U; ++u)
+        mm[u] = (!TAIL || c0 + u < n_act) ? attn906_sload_f32(pm + (size_t) (c0 + u) * G) : -FLT_MAX;
+#pragma unroll
+    for (int u = 0; u < U; ++u)
+        if (!TAIL || c0 + u < n_act) M = fmaxf(M, mm[u]);
+}
+
+template <int U, bool TAIL>
+__device__ __forceinline__ void gfx906_merge_sum_block(const float* __restrict__ pm, const float* __restrict__ pl,
+                                                       const float* __restrict__ pa, int c0, int n_act, float M,
+                                                       float& L, float& acc) {
+    float mm[U], ll[U], aa[U];
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+        const bool in = !TAIL || c0 + u < n_act;
+        mm[u] = in ? attn906_sload_f32(pm + (size_t) (c0 + u) * G) : -FLT_MAX;
+        ll[u] = in ? attn906_sload_f32(pl + (size_t) (c0 + u) * G) : 0.0f;
+        aa[u] = in ? pa[(size_t) (c0 + u) * G * HD] : 0.0f;
+    }
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+        const float w = __expf(mm[u] - M);
+        const float L_next = fmaf(ll[u], w, L);
+        const float acc_next = fmaf(aa[u], w, acc);
+        const bool live = !(mm[u] == -FLT_MAX);
+        L = live ? L_next : L;
+        acc = live ? acc_next : acc;
+    }
+}
+
+template <int U>
+__global__ void __launch_bounds__(HD, 4) gfx906_attn_merge_v2_gated_q8_kernel(
+    const float* __restrict__ part_acc, const float* __restrict__ part_m, const float* __restrict__ part_l,
+    int n_chunks, const int32_t* __restrict__ steps, const float* __restrict__ q_full, AttnQ81Block* __restrict__ xq,
+    long long scratch_stride = 0) {
+    const int q_idx = (int) blockIdx.y;
+    const int h = (int) blockIdx.x;
+    const int d = (int) threadIdx.x;
+    part_acc += (size_t) q_idx * (size_t) scratch_stride;
+    part_m += (size_t) q_idx * (size_t) scratch_stride;
+    part_l += (size_t) q_idx * (size_t) scratch_stride;
+    const int width = __builtin_amdgcn_readfirstlane(__ldg(steps + (size_t) q_idx * kStepCount + kStepWidth));
+    const int n_act = width > 0 ? min(n_chunks, (width - 1) / CHUNK + 1) : 0;
+    const int kvh = h / G, hl = h % G;
+    const size_t base = (size_t) kvh * (size_t) n_chunks * G + (size_t) hl;
+    const float* pm = part_m + base;
+    const float* pl = part_l + base;
+    const float* pa = part_acc + base * HD + (size_t) d;
+    const int n_full = n_act - n_act % U;
+    float M = -FLT_MAX;
+    for (int c0 = 0; c0 < n_full; c0 += U) gfx906_merge_max_block<U, false>(pm, c0, n_act, M);
+    if (n_full < n_act) gfx906_merge_max_block<U, true>(pm, n_full, n_act, M);
+    float L = 0.0f, acc = 0.0f;
+    for (int c0 = 0; c0 < n_full; c0 += U) gfx906_merge_sum_block<U, false>(pm, pl, pa, c0, n_act, M, L, acc);
+    if (n_full < n_act) gfx906_merge_sum_block<U, true>(pm, pl, pa, n_full, n_act, M, L, acc);
+    const float val = L > 0.0f ? acc / L : 0.0f;
+    const size_t head_global = (size_t) q_idx * (size_t) gridDim.x + (size_t) h;
+    const float raw = q_full[head_global * (2 * HD) + HD + d];
+    // Matches native_qsa.cu::gate on HIP (no --use_fast_math: expf + IEEE div + rounded mul).
+    const float sig = 1.0f / (1.0f + expf(-raw));
+    const float gated = __fmul_rn(val, sig);
+    // Matches native_mmvq.cu::native_quantize_q8_1_kernel (0-ULP XOR-tree max & sum, q8_1_finite).
+    const float amax = attn906_xor32_max(fabsf(gated));
+    const float sum = attn906_xor32_sum(gated);
+    const float sc = q8_1_finite(q81_div(amax, 127.0f));
+    const int8_t qv = q8_1_quant(gated, sc, amax);
+    AttnQ81Block* const dst = xq + head_global * (HD / 32) + (d >> 5);
+    const int lane32 = d & 31;
+    dst->qs[lane32] = qv;
+    if (lane32 == 0) dst->ds = q8_1_ds(sc, sum);
+}
