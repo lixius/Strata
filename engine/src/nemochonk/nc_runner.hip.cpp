@@ -759,6 +759,10 @@ struct NcRunner::Impl {
                 info.experts_file_bytes = static_cast<uint64_t>(st_exp.st_size);
                 fp = fnv1a_bytes(fp, &info.experts_file_bytes, sizeof(info.experts_file_bytes));
             }
+            if (nc_dsa::dsa_kv_bf16_on()) {
+                static constexpr char kKvBf16Tag[] = "KV_BF16_V1";
+                fp = fnv1a_bytes(fp, kKvBf16Tag, sizeof(kKvBf16Tag) - 1);
+            }
             info.pack_fingerprint = fp;
         }
 
@@ -790,8 +794,9 @@ struct NcRunner::Impl {
                 return false;
             }
         }
-        std::fprintf(stderr, "[kv] %d DSA caches (ctx=%d, resident=%d): %.1f MiB VRAM, %.1f MiB pinned host\n",
+        std::fprintf(stderr, "[kv] %d DSA caches (ctx=%d, resident=%d, kv=%s): %.1f MiB VRAM, %.1f MiB pinned host\n",
                      n_dsa_total, info.max_ctx, info.kv_resident,
+                     nc_dsa::dsa_kv_bf16_on() ? "BF16" : "FP16(clamped)",
                      total_kv_vram / (1024.0 * 1024.0), total_kv_host / (1024.0 * 1024.0));
 
         // Activation scratch buffers

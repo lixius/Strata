@@ -262,8 +262,9 @@ static bool test_dsa_oracle(const std::string& oracle_dir, hipStream_t stream) {
                            d_kf16, d_vf16, cache.view, S_KV);
         cache.kv_len = S_KV;
 
-        // Decode Split-K T=4 (CHUNK=64) using oracle exact topk_ids
-        nc_dsa::launch_sparse_mqa(d_qmqa, 4096, cache, ws, d_oracle_ids, TOPK, POS0, T, d_mqa_out, stream);
+        // Decode Split-K T=4 (CHUNK=64) using oracle exact topk_ids (explicit FP16 KV oracle test)
+        nc_dsa::launch_sparse_mqa(d_qmqa, 4096, cache, ws, d_oracle_ids, TOPK, POS0, T, d_mqa_out, stream,
+                                  nc_dsa::kIdxTopK, nc_dsa::kMqaScale, /*kv_bf16_override=*/0);
         HIP_CHECK(hipStreamSynchronize(stream));
         std::vector<float> h_mqa_got(T * 4096);
         HIP_CHECK(hipMemcpy(h_mqa_got.data(), d_mqa_out, T * 4096 * sizeof(float), hipMemcpyDeviceToHost));
@@ -274,7 +275,8 @@ static bool test_dsa_oracle(const std::string& oracle_dir, hipStream_t stream) {
 
         // Decode Split-K T=1 (CHUNK=32) on token 3
         nc_dsa::launch_sparse_mqa(d_qmqa + 3 * 4096, 4096, cache, ws, d_oracle_ids + 3 * TOPK, TOPK,
-                                  POS0 + 3, 1, d_mqa_out, stream);
+                                  POS0 + 3, 1, d_mqa_out, stream,
+                                  nc_dsa::kIdxTopK, nc_dsa::kMqaScale, /*kv_bf16_override=*/0);
         HIP_CHECK(hipStreamSynchronize(stream));
         HIP_CHECK(hipMemcpy(h_mqa_got.data(), d_mqa_out, 4096 * sizeof(float), hipMemcpyDeviceToHost));
         auto st_mqa1 = compare_f32(h_mqa_got.data(), h_mqa_ref + 3 * 4096, 4096);
@@ -322,8 +324,9 @@ static bool test_dsa_oracle(const std::string& oracle_dir, hipStream_t stream) {
         HIP_CHECK(hipMemcpy(d_sq, h_short_q, TS * 4096 * sizeof(float), hipMemcpyHostToDevice));
         hipLaunchKernelGGL(nc_test_seed_kv_f16_kernel, dim3((unsigned)TS), dim3(256), 0, stream,
                            d_sk, d_sv, scache.view, TS);
-        // Test BOTH decode split-K path (T=16) AND online-softmax prefill kernel (dense causal)
-        nc_dsa::launch_sparse_mqa(d_sq, 4096, scache, sws, nullptr, 0, 0, TS, d_so, stream);
+        // Test BOTH decode split-K path (T=16) AND online-softmax prefill kernel (dense causal, FP16 KV)
+        nc_dsa::launch_sparse_mqa(d_sq, 4096, scache, sws, nullptr, 0, 0, TS, d_so, stream,
+                                  nc_dsa::kIdxTopK, nc_dsa::kMqaScale, /*kv_bf16_override=*/0);
         HIP_CHECK(hipStreamSynchronize(stream));
         std::vector<float> h_so(TS * 4096);
         HIP_CHECK(hipMemcpy(h_so.data(), d_so, TS * 4096 * sizeof(float), hipMemcpyDeviceToHost));
@@ -340,6 +343,145 @@ static bool test_dsa_oracle(const std::string& oracle_dir, hipStream_t stream) {
         if (st_sh1.max_abs > 1e-3f || st_sh2.max_abs > 1e-3f) ok = false;
 
         HIP_CHECK(hipFree(d_sk)); HIP_CHECK(hipFree(d_sv)); HIP_CHECK(hipFree(d_sq)); HIP_CHECK(hipFree(d_so));
+    }
+
+    // 1E. Plan A: Native BF16 KV Cache (write + decode T=4/T=1 + prefill + >65504 outlier immunity)
+    {
+        auto host_f32_to_bf16_rn = [](float f) -> uint16_t {
+            uint32_t u = 0;
+            std::memcpy(&u, &f, 4);
+            if ((u & 0x7f800000u) == 0x7f800000u) return (uint16_t)((u >> 16) | ((u & 0x007fffffu) ? 0x0040u : 0u));
+            u += 0x7fffu + ((u >> 16) & 1u);
+            return (uint16_t)(u >> 16);
+        };
+        auto host_bf16_to_f32 = [](uint16_t b) -> float {
+            uint32_t u = (uint32_t)b << 16;
+            float f = 0.0f;
+            std::memcpy(&f, &u, 4);
+            return f;
+        };
+
+        // Convert oracle FP16 K/V -> FP32 and test sparse T=4 + T=1 + prefill on BF16 KV cache
+        std::vector<float> h_kf32(S_KV * 256), h_vf32(S_KV * 256);
+        for (int i = 0; i < S_KV * 256; ++i) {
+            h_kf32[i] = __half2float(h_k_f16[i]);
+            h_vf32[i] = __half2float(h_v_f16[i]);
+        }
+        // CPU exact reference on BF16-rounded K/V + exact FP32 Q & softmax
+        std::vector<float> h_kf32_q(S_KV * 256), h_vf32_q(S_KV * 256);
+        for (int i = 0; i < S_KV * 256; ++i) {
+            h_kf32_q[i] = host_bf16_to_f32(host_f32_to_bf16_rn(h_kf32[i]));
+            h_vf32_q[i] = host_bf16_to_f32(host_f32_to_bf16_rn(h_vf32[i]));
+        }
+        std::vector<float> h_bf16_ref(T * 4096, 0.0f);
+        for (int qi = 0; qi < T; ++qi) {
+            const int32_t* ids = h_idx_topk + qi * TOPK;
+            for (int h = 0; h < 16; ++h) {
+                const float* qh = h_q_mqa + (qi * 16 + h) * 256;
+                std::vector<float> sc(TOPK);
+                float mx = -FLT_MAX;
+                for (int k = 0; k < TOPK; ++k) {
+                    const float* kh = h_kf32_q.data() + (size_t)ids[k] * 256;
+                    double dot = 0.0;
+                    for (int d = 0; d < 256; ++d) dot += (double)qh[d] * (double)kh[d];
+                    sc[k] = (float)(dot * (double)nc_dsa::kMqaScale);
+                    if (sc[k] > mx) mx = sc[k];
+                }
+                double lsum = 0.0;
+                std::vector<double> pr(TOPK);
+                for (int k = 0; k < TOPK; ++k) { pr[k] = std::exp((double)sc[k] - (double)mx); lsum += pr[k]; }
+                for (int d = 0; d < 256; ++d) {
+                    double acc = 0.0;
+                    for (int k = 0; k < TOPK; ++k) acc += pr[k] * (double)h_vf32_q[(size_t)ids[k] * 256 + d];
+                    h_bf16_ref[(qi * 16 + h) * 256 + d] = (float)(acc / lsum);
+                }
+            }
+        }
+
+        nc_dsa::NcDsaLayerCache bcache;
+        nc_dsa::NcDsaWorkspace bws;
+        HIP_CHECK(bcache.init(4096, 1536)); // test hybrid VRAM+PinnedHost with BF16 KV!
+        HIP_CHECK(bws.init(32, 4096, 8));
+        float *d_kf = nullptr, *d_vf = nullptr, *d_qm = nullptr, *d_bo = nullptr;
+        int32_t *d_oids = nullptr;
+        HIP_CHECK(hipMalloc(&d_kf, S_KV * 256 * sizeof(float)));
+        HIP_CHECK(hipMalloc(&d_vf, S_KV * 256 * sizeof(float)));
+        HIP_CHECK(hipMalloc(&d_qm, T * 4096 * sizeof(float)));
+        HIP_CHECK(hipMalloc(&d_bo, T * 4096 * sizeof(float)));
+        HIP_CHECK(hipMalloc(&d_oids, T * TOPK * sizeof(int32_t)));
+        HIP_CHECK(hipMemcpy(d_kf, h_kf32.data(), S_KV * 256 * sizeof(float), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_vf, h_vf32.data(), S_KV * 256 * sizeof(float), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_qm, h_q_mqa, T * 4096 * sizeof(float), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_oids, h_idx_topk, T * TOPK * sizeof(int32_t), hipMemcpyHostToDevice));
+
+        nc_dsa::launch_kv_write(d_kf, d_vf, 256, bcache, 0, S_KV, stream, /*kv_bf16_override=*/1);
+        nc_dsa::launch_sparse_mqa(d_qm, 4096, bcache, bws, d_oids, TOPK, POS0, T, d_bo, stream,
+                                  nc_dsa::kIdxTopK, nc_dsa::kMqaScale, /*kv_bf16_override=*/1);
+        HIP_CHECK(hipStreamSynchronize(stream));
+        std::vector<float> h_bo(T * 4096);
+        HIP_CHECK(hipMemcpy(h_bo.data(), d_bo, T * 4096 * sizeof(float), hipMemcpyDeviceToHost));
+        auto st_b4 = compare_f32(h_bo.data(), h_bf16_ref.data(), T * 4096);
+
+        nc_dsa::launch_sparse_mqa(d_qm + 3 * 4096, 4096, bcache, bws, d_oids + 3 * TOPK, TOPK,
+                                  POS0 + 3, 1, d_bo, stream,
+                                  nc_dsa::kIdxTopK, nc_dsa::kMqaScale, /*kv_bf16_override=*/1);
+        HIP_CHECK(hipStreamSynchronize(stream));
+        HIP_CHECK(hipMemcpy(h_bo.data(), d_bo, 4096 * sizeof(float), hipMemcpyDeviceToHost));
+        auto st_b1 = compare_f32(h_bo.data(), h_bf16_ref.data() + 3 * 4096, 4096);
+
+        hipLaunchKernelGGL(nc_dsa::nc_dsa_mqa_prefill_bf16_kernel, dim3((unsigned)T), dim3(256), 0, stream,
+                           d_qm, (int64_t)4096, bcache.view, d_oids, TOPK, POS0, TOPK, T,
+                           nc_dsa::kMqaScale, d_bo);
+        HIP_CHECK(hipStreamSynchronize(stream));
+        HIP_CHECK(hipMemcpy(h_bo.data(), d_bo, T * 4096 * sizeof(float), hipMemcpyDeviceToHost));
+        auto st_bp = compare_f32(h_bo.data(), h_bf16_ref.data(), T * 4096);
+
+        std::printf("  [PlanA BF16 KV MQA T=4 ] max_abs=%.2e cos=%.8f | T=1 max=%.2e | Prefill max=%.2e cos=%.8f\n",
+                    st_b4.max_abs, st_b4.cos_sim, st_b1.max_abs, st_bp.max_abs, st_bp.cos_sim);
+        if (st_b4.max_abs > 1e-4f || st_b1.max_abs > 1e-4f || st_bp.max_abs > 1e-4f ||
+            st_b4.cos_sim < 0.999999 || st_bp.cos_sim < 0.999999) ok = false;
+
+        // Outlier >65504 immunity test (both BF16 exact range and clamped FP16 non-Inf!)
+        constexpr int TO = 8;
+        std::vector<float> h_ok(TO * 256, 0.0f), h_ov(TO * 256, 0.0f), h_oq(TO * 4096, 0.01f);
+        for (int t = 0; t < TO; ++t) {
+            h_ok[t * 256 + 0] = (t == 3) ? 120000.0f : (float)(t + 1);
+            h_ov[t * 256 + 0] = (t == 3) ? -95000.0f : (float)(t - 3);
+            h_ov[t * 256 + 1] = 1.0f;
+        }
+        nc_dsa::NcDsaLayerCache ocache;
+        nc_dsa::NcDsaWorkspace ows;
+        HIP_CHECK(ocache.init(256, 0));
+        HIP_CHECK(ows.init(16, 256, 8));
+        HIP_CHECK(hipMemcpy(d_kf, h_ok.data(), TO * 256 * sizeof(float), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_vf, h_ov.data(), TO * 256 * sizeof(float), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_qm, h_oq.data(), 4 * 4096 * sizeof(float), hipMemcpyHostToDevice));
+
+        // BF16 preserves -95000.0f without clamping or Inf
+        nc_dsa::launch_kv_write(d_kf, d_vf, 256, ocache, 0, TO, stream, /*kv_bf16_override=*/1);
+        nc_dsa::launch_sparse_mqa(d_qm, 4096, ocache, ows, nullptr, 0, 4, 4, d_bo, stream,
+                                  nc_dsa::kIdxTopK, nc_dsa::kMqaScale, /*kv_bf16_override=*/1);
+        HIP_CHECK(hipStreamSynchronize(stream));
+        HIP_CHECK(hipMemcpy(h_bo.data(), d_bo, 4 * 4096 * sizeof(float), hipMemcpyDeviceToHost));
+        const float bf16_v0 = h_bo[0];
+        bool bf16_ok = std::isfinite(bf16_v0) && std::fabs(bf16_v0 - (-95000.0f)) < 512.0f;
+        for (int i = 0; i < 4 * 4096; ++i) if (!std::isfinite(h_bo[i])) bf16_ok = false;
+
+        // Legacy FP16 clamped to [-65504, 65504] -> zero NaN/Inf!
+        nc_dsa::launch_kv_write(d_kf, d_vf, 256, ocache, 0, TO, stream, /*kv_bf16_override=*/0);
+        nc_dsa::launch_sparse_mqa(d_qm, 4096, ocache, ows, nullptr, 0, 4, 4, d_bo, stream,
+                                  nc_dsa::kIdxTopK, nc_dsa::kMqaScale, /*kv_bf16_override=*/0);
+        HIP_CHECK(hipStreamSynchronize(stream));
+        HIP_CHECK(hipMemcpy(h_bo.data(), d_bo, 4 * 4096 * sizeof(float), hipMemcpyDeviceToHost));
+        bool f16_clamp_ok = std::isfinite(h_bo[0]) && std::fabs(h_bo[0] - (-65504.0f)) < 256.0f;
+        for (int i = 0; i < 4 * 4096; ++i) if (!std::isfinite(h_bo[i])) f16_clamp_ok = false;
+        std::printf("  [PlanA Outlier >65504  ] BF16_val=%.1f (%s) | FP16_clamped=%.1f (%s)\n",
+                    bf16_v0, bf16_ok ? "PASS" : "FAIL",
+                    h_bo[0], f16_clamp_ok ? "PASS" : "FAIL");
+        if (!bf16_ok || !f16_clamp_ok) ok = false;
+
+        HIP_CHECK(hipFree(d_kf)); HIP_CHECK(hipFree(d_vf));
+        HIP_CHECK(hipFree(d_qm)); HIP_CHECK(hipFree(d_bo)); HIP_CHECK(hipFree(d_oids));
     }
 
     HIP_CHECK(hipFree(d_x)); HIP_CHECK(hipFree(d_qln_w)); HIP_CHECK(hipFree(d_qln_b)); HIP_CHECK(hipFree(d_qin));
@@ -804,20 +946,31 @@ static void run_microbenchmarks(hipStream_t stream) {
                 const float ms_idx = bench_gpu([&]() {
                     nc_dsa::launch_indexer_select(d_q, d_k, d_w, d_knw, d_knb, cache, ws, ctx - t, t, stream);
                 }, 5, 30);
-                const float ms_mqa = bench_gpu([&]() {
-                    nc_dsa::launch_sparse_mqa(d_qmqa, 4096, cache, ws, ws.d_topk_ids, 2048, ctx - t, t, d_omqa, stream);
+                const float ms_mqa_f16 = bench_gpu([&]() {
+                    nc_dsa::launch_sparse_mqa(d_qmqa, 4096, cache, ws, ws.d_topk_ids, 2048, ctx - t, t, d_omqa, stream,
+                                              nc_dsa::kIdxTopK, nc_dsa::kMqaScale, /*kv_bf16_override=*/0);
+                }, 5, 30);
+                const float ms_mqa_bf16 = bench_gpu([&]() {
+                    nc_dsa::launch_sparse_mqa(d_qmqa, 4096, cache, ws, ws.d_topk_ids, 2048, ctx - t, t, d_omqa, stream,
+                                              nc_dsa::kIdxTopK, nc_dsa::kMqaScale, /*kv_bf16_override=*/1);
                 }, 5, 30);
                 const double idx_bw = ((double)ctx * 132.0) / (ms_idx * 1e6);
-                std::printf("  [DSA ctx=%5d T=%d] indexer=%.3f ms (8L=%.2f ms, eff=%.0f GB/s) | MQA16:1=%.3f ms (8L=%.2f ms)\n",
-                            ctx, t, ms_idx, ms_idx * 8.0f, idx_bw, ms_mqa, ms_mqa * 8.0f);
+                std::printf("  [DSA ctx=%5d T=%d] indexer=%.3f ms (8L=%.2f ms, eff=%.0f GB/s) | MQA FP16=%.3f ms (8L=%.2f) | BF16=%.3f ms (8L=%.2f)\n",
+                            ctx, t, ms_idx, ms_idx * 8.0f, idx_bw,
+                            ms_mqa_f16, ms_mqa_f16 * 8.0f, ms_mqa_bf16, ms_mqa_bf16 * 8.0f);
             }
         }
-        // Prefill MQA T=64 @ 2048 sparse keys
-        const float ms_pre64 = bench_gpu([&]() {
-            nc_dsa::launch_sparse_mqa(d_qmqa, 4096, cache, ws, ws.d_topk_ids, 2048, 8192, 64, d_omqa, stream);
+        // Prefill MQA T=64 @ 2048 sparse keys (FP16 vs BF16)
+        const float ms_pre64_f16 = bench_gpu([&]() {
+            nc_dsa::launch_sparse_mqa(d_qmqa, 4096, cache, ws, ws.d_topk_ids, 2048, 8192, 64, d_omqa, stream,
+                                      nc_dsa::kIdxTopK, nc_dsa::kMqaScale, /*kv_bf16_override=*/0);
         }, 3, 15);
-        std::printf("  [DSA MQA Prefill T=64 @2048] %.3f ms (8L=%.2f ms, %.0f tok/s attn)\n",
-                    ms_pre64, ms_pre64 * 8.0f, 64.0 * 1000.0 / (ms_pre64 * 8.0f));
+        const float ms_pre64_bf16 = bench_gpu([&]() {
+            nc_dsa::launch_sparse_mqa(d_qmqa, 4096, cache, ws, ws.d_topk_ids, 2048, 8192, 64, d_omqa, stream,
+                                      nc_dsa::kIdxTopK, nc_dsa::kMqaScale, /*kv_bf16_override=*/1);
+        }, 3, 15);
+        std::printf("  [DSA MQA Prefill T=64 @2048] FP16=%.3f ms (8L=%.2f ms) | BF16=%.3f ms (8L=%.2f ms)\n",
+                    ms_pre64_f16, ms_pre64_f16 * 8.0f, ms_pre64_bf16, ms_pre64_bf16 * 8.0f);
 
         HIP_CHECK(hipFree(d_q)); HIP_CHECK(hipFree(d_k)); HIP_CHECK(hipFree(d_w));
         HIP_CHECK(hipFree(d_knw)); HIP_CHECK(hipFree(d_knb)); HIP_CHECK(hipFree(d_qmqa)); HIP_CHECK(hipFree(d_omqa));
