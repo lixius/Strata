@@ -179,7 +179,8 @@ All `:8089` runs used `CONV_SPILL_MIB=0 CONV_SPILL_PERSIST=0` and clean `EXPERT_
     - `reasoning_effort="high"`: `222` tok, **`79.84 tok/s`**, `365` reasoning chars, `253` answer chars (`acc = 58.3%`)
     - `reasoning_effort="max"`: `325` tok, **`83.14 tok/s`**, **`705` reasoning chars**, `285` answer chars (`acc = 60.1%`)
 - **Live `:8082` Endpoints Verified**:
-  - `GET /health` & `GET /v1/models` (`nemochonk-nano-95b`, `tekken-v15`, `262,144` max context) — **PASS**
+  - `GET /` (Strata Web UI: Chat with `low | high | max` `reasoning_effort`, Monitor with live AMD MI50 `amdgpu` telemetry / 60s sparklines / context fill / request history / conversation cache, 29×512 Experts heatmap, About, Load/Unload) — **PASS**
+  - `GET /health`, `GET /metrics` (`?requests=all`), `GET /status`, `GET /slots`, `GET /api/expert-heat`, `GET/POST /settings`, `POST /unload`, `POST /load`, `GET /v1/models` (`nemochonk-nano-95b`, `tekken-v15`, `262,144` max context) — **PASS**
   - `POST /v1/chat/completions` streaming SSE (`reasoning_content` + `content` deltas) — **PASS**
   - Native Mistral v15 tool calling (`[TOOL_CALLS]name[ARGS]{...}` -> 9-char alphanumeric `id`, both single `get_weather` at **`84.91 tok/s`** and parallel 2-tool `get_weather + calculator` at **`89.46 tok/s`**) — **PASS**
   - Chinese generation at daily `temp=1.0, top_p=1.0, min_p=0.005` — **PASS** (`73.99 tok/s`, `94.94%` VRAM hit; `100.13 tok/s` greedy)

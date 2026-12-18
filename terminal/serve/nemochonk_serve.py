@@ -33,15 +33,38 @@ import json
 import logging
 import os
 import random
+import re
 import signal
 import string
+import struct
 import sys
 import time
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator
+from urllib.parse import parse_qs, urlsplit
+
+_SERVE_DIR = Path(__file__).resolve().parent
+_TERMINAL_DIR = _SERVE_DIR.parent
+if str(_TERMINAL_DIR) not in sys.path:
+    sys.path.insert(0, str(_TERMINAL_DIR))
+
+try:
+    from serve.webfiles import subtree_file as _web_subtree_file
+except Exception:  # pragma: no cover
+    _web_subtree_file = None
+
+try:
+    from serve.telemetry import Telemetry as _StrataTelemetry
+except Exception:  # pragma: no cover
+    _StrataTelemetry = None
+
+PAGE_CSP = "frame-src 'none'"
+NC_EXPERT_BYTES = 3342336  # 4096*(768/32)*17 + 768*(4096/32)*17
+RATE_WINDOW_S = 2.5
+MAX_REQUEST_HISTORY = 500
 
 try:
     import regex as _regex_mod
@@ -892,6 +915,506 @@ class EngineError(RuntimeError):
     pass
 
 
+# ---------------------------------------------------------------------------
+# Web UI telemetry, request history, conversation cache log & expert heat
+# ---------------------------------------------------------------------------
+
+
+def _extract_cli_arg(args: list[str], flag: str) -> str | None:
+    for i, tok in enumerate(args):
+        if tok == flag and i + 1 < len(args):
+            return args[i + 1]
+        if tok.startswith(flag + "="):
+            return tok.split("=", 1)[1]
+    return None
+
+
+def _parse_int_opt(val: Any) -> int | None:
+    if val is None or val == "":
+        return None
+    try:
+        return int(str(val).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_vram_slots(raw: str | None) -> tuple[int | None, int | None]:
+    if not raw:
+        return None, None
+    if "/" in raw:
+        a, b = raw.split("/", 1)
+        return _parse_int_opt(a), _parse_int_opt(b)
+    return _parse_int_opt(raw), None
+
+
+class NemochonkConvLog:
+    """Incrementally tails `[convcache]` lines from `nemochonk-engine.log` for the Monitor card."""
+
+    _RE_INIT = re.compile(
+        r"\[convcache\]\s+RAM tier:\s*(\d+)\s*MiB\s*\((\d+)\s*slots\)\s*\|\s*SSD tier:\s*(.+?)\s*\((\d+)\s*MiB,\s*(\d+)\s*adopted"
+    )
+    _RE_PARK = re.compile(r"\[convcache\]\s+parked\s+(\d+)\s+tok\s+\(([\d.]+)\s+MiB\)")
+    _RE_RESTORE = re.compile(r"\[convcache\]\s+restored\s+(\d+)\s+tok\s+from\s+(RAM|SSD)")
+    _RE_EVICT = re.compile(r"\[convcache\]\s+evict", re.IGNORECASE)
+
+    def __init__(self) -> None:
+        self._path: str | None = None
+        self._pos: int = 0
+        self._state: dict[str, Any] = self._empty()
+
+    @staticmethod
+    def _empty() -> dict[str, Any]:
+        return {
+            "parked": 0,
+            "bytes": 0,
+            "parks": 0,
+            "restores": 0,
+            "evictions": 0,
+            "ssd_adopted": 0,
+            "last_event": None,
+            "last_tokens": None,
+            "last_at": None,
+        }
+
+    def reset(self, path: str | None, start_offset: int = 0) -> None:
+        self._path = path
+        self._pos = max(0, int(start_offset))
+        self._state = self._empty()
+
+    def poll(self, budget_mib: int | None = None, max_slots: int | None = None) -> dict[str, Any]:
+        if not self._path:
+            return dict(self._state)
+        try:
+            st = os.stat(self._path)
+            if st.st_size < self._pos:
+                self._pos = 0
+                self._state = self._empty()
+            if st.st_size > self._pos:
+                with open(self._path, "rb") as f:
+                    f.seek(self._pos)
+                    chunk = f.read(min(st.st_size - self._pos, 4 << 20))
+                    self._pos += len(chunk)
+                now = time.time()
+                for line in chunk.decode("utf-8", errors="replace").splitlines():
+                    if "[convcache]" not in line:
+                        continue
+                    m = self._RE_INIT.search(line)
+                    if m:
+                        self._state["ssd_adopted"] = int(m.group(5))
+                        continue
+                    m = self._RE_PARK.search(line)
+                    if m:
+                        tok = int(m.group(1))
+                        mib = float(m.group(2))
+                        self._state["parks"] += 1
+                        self._state["parked"] += 1
+                        self._state["bytes"] += int(mib * 1048576.0)
+                        if max_slots and self._state["parked"] > max_slots:
+                            self._state["parked"] = max_slots
+                            self._state["evictions"] += 1
+                        if budget_mib and self._state["bytes"] > budget_mib * 1048576:
+                            self._state["bytes"] = budget_mib * 1048576
+                        self._state["last_event"] = "parked"
+                        self._state["last_tokens"] = tok
+                        self._state["last_at"] = now
+                        continue
+                    m = self._RE_RESTORE.search(line)
+                    if m:
+                        tok = int(m.group(1))
+                        self._state["restores"] += 1
+                        self._state["last_event"] = "restored"
+                        self._state["last_tokens"] = tok
+                        self._state["last_at"] = now
+                        continue
+                    if self._RE_EVICT.search(line):
+                        self._state["evictions"] += 1
+        except OSError:
+            pass
+        return dict(self._state)
+
+
+class NemochonkExpertHeat:
+    """Serves GET /api/expert-heat from NemoChonk's `NCPR` (or Strata `STRP`) profile file."""
+
+    _MAX_LAYERS = 512
+    _MAX_EXPERTS = 4096
+    _MAX_PAIRS = 1 << 20
+
+    def __init__(self, profile_path: str | None) -> None:
+        self.profile_path = profile_path.strip() if isinstance(profile_path, str) and profile_path.strip() else None
+        self._cache_key: tuple[str, int, int] | None = None
+        self._cache_parsed: dict[str, Any] | None = None
+
+    @classmethod
+    def parse(cls, blob: bytes) -> dict[str, Any] | None:
+        if len(blob) < 16:
+            return None
+        magic_u32 = struct.unpack_from("<I", blob, 0)[0]
+        # NemoChonk NCPR v1: <4I (magic=0x4E435052, ver=1, nl, ne) + float32[nl*ne] EMA scores
+        if magic_u32 == 0x4E435052:
+            _, ver, nl, ne = struct.unpack_from("<4I", blob, 0)
+            total = nl * ne
+            if ver != 1 or not (0 < nl <= cls._MAX_LAYERS and 0 < ne <= cls._MAX_EXPERTS):
+                return None
+            if len(blob) < 16 + 4 * total:
+                return None
+            emas = struct.unpack_from(f"<{total}f", blob, 16)
+            scored = [(ema, idx) for idx, ema in enumerate(emas) if ema > 0.0]
+            scored.sort(key=lambda item: (-item[0], item[1]))
+            rank = [-1] * total
+            for r_idx, (_, idx) in enumerate(scored):
+                rank[idx] = r_idx
+            return {"layers": nl, "experts": ne, "ranked": len(scored), "rank": rank}
+        # Strata STRP compatibility
+        if len(blob) >= 24 and blob[:4] == b"STRP":
+            _, nl, ne, _, n = struct.unpack_from("<5I", blob, 4)
+            if not (0 < nl <= cls._MAX_LAYERS and 0 < ne <= cls._MAX_EXPERTS and n <= min(cls._MAX_PAIRS, nl * ne)):
+                return None
+            if len(blob) < 24 + 4 * n:
+                return None
+            rank = [-1] * (nl * ne)
+            ranked = 0
+            for layer, expert in struct.iter_unpack("<HH", blob[24 : 24 + 4 * n]):
+                if layer < nl and expert < ne and rank[layer * ne + expert] < 0:
+                    rank[layer * ne + expert] = ranked
+                    ranked += 1
+            return {"layers": nl, "experts": ne, "ranked": ranked, "rank": rank}
+        return None
+
+    def view(self) -> tuple[int, dict[str, Any]]:
+        if not self.profile_path:
+            return 404, {"error": {"message": "this model does not save its expert profile"}}
+        head: dict[str, Any] = {"configured": True, "every_min": 0, "saved_at": None}
+        try:
+            st = os.stat(self.profile_path)
+        except OSError:
+            return 200, head
+        max_bytes = 24 + 4 * self._MAX_PAIRS
+        if st.st_size > max_bytes:
+            return 200, {**head, "saved_at": st.st_mtime, "error": "the saved profile is too large to show"}
+        key = (self.profile_path, st.st_size, st.st_mtime_ns)
+        if self._cache_key != key:
+            try:
+                with open(self.profile_path, "rb") as f:
+                    blob = f.read(max_bytes)
+            except OSError:
+                return 200, head
+            self._cache_key = key
+            self._cache_parsed = self.parse(blob)
+        if self._cache_parsed is None:
+            return 200, {**head, "saved_at": st.st_mtime, "error": "the saved file is not an expert profile"}
+        return 200, {**head, "saved_at": st.st_mtime, **self._cache_parsed}
+
+
+class RuntimeStats:
+    """Tracks live generation progress, sliding-window tok/s, request history, and lifetime totals."""
+
+    def __init__(self) -> None:
+        now = time.time()
+        self.since = now
+        self.queued = 0
+        self.busy = False
+        self.started_wall: float | None = None
+        self.started_mono: float | None = None
+        self.first_token_mono: float | None = None
+        self.prompt_tokens = 0
+        self.prompt_read = 0
+        self.prompt_total = 0
+        self.reused = 0
+        self.generated = 0
+        self.max_tokens = 0
+        self.phase: str | None = None
+        self.prefill_tok_s_mean: float | None = None
+        self._tok_times: deque[float] = deque()
+        self._last_prompt_tokens = 0
+        self._next_id = 1
+        self.history: deque[dict[str, Any]] = deque(maxlen=MAX_REQUEST_HISTORY)
+        self.totals: dict[str, Any] = {
+            "since": now,
+            "requests": 0,
+            "prompt_tokens": 0,
+            "reused": 0,
+            "output_tokens": 0,
+            "prompt_ms": 0.0,
+            "decode_ms": 0.0,
+            "drafts_offered": 0,
+            "drafts_accepted": 0,
+        }
+
+    def enter_queue(self) -> None:
+        self.queued += 1
+
+    def leave_queue(self) -> None:
+        self.queued = max(0, self.queued - 1)
+
+    def begin_request(self, prompt_tokens: int, max_tokens: int) -> None:
+        self.busy = True
+        self.started_wall = time.time()
+        self.started_mono = time.monotonic()
+        self.first_token_mono = None
+        self.prompt_tokens = int(prompt_tokens)
+        self.prompt_read = 0
+        self.prompt_total = int(prompt_tokens)
+        self.reused = 0
+        self.generated = 0
+        self.max_tokens = int(max_tokens)
+        self.phase = "reading"
+        self.prefill_tok_s_mean = None
+        self._tok_times.clear()
+
+    def on_resume(self, reused: int) -> None:
+        self.reused = int(reused)
+        self.prompt_read = max(self.prompt_read, self.reused)
+
+    def on_pp(self, read: int, total: int, ms: float, tok_s: float) -> None:
+        self.prompt_read = int(read)
+        self.prompt_total = int(total)
+        if tok_s > 0:
+            self.prefill_tok_s_mean = float(tok_s)
+        elif ms > 0 and read > self.reused:
+            self.prefill_tok_s_mean = (read - self.reused) / (ms / 1000.0)
+
+    def on_token(self, phase: str | None = None) -> None:
+        now = time.monotonic()
+        if self.first_token_mono is None:
+            self.first_token_mono = now
+            self.prompt_read = self.prompt_total
+            if self.prefill_tok_s_mean is None and self.started_mono is not None:
+                dt = max(1e-6, now - self.started_mono)
+                fresh = max(0, self.prompt_tokens - self.reused)
+                if fresh > 0:
+                    self.prefill_tok_s_mean = fresh / dt
+        self.generated += 1
+        if phase:
+            self.phase = phase
+        elif self.phase == "reading":
+            self.phase = "generating"
+        self._tok_times.append(now)
+        cutoff = now - RATE_WINDOW_S
+        while len(self._tok_times) > 2 and self._tok_times[0] < cutoff:
+            self._tok_times.popleft()
+
+    def set_phase(self, phase: str) -> None:
+        if self.busy:
+            self.phase = phase
+
+    def live_tok_s_mean(self) -> float | None:
+        if not self.busy or self.first_token_mono is None or self.generated <= 0:
+            return None
+        dt = time.monotonic() - self.first_token_mono
+        if dt <= 0.05:
+            return None
+        return self.generated / dt
+
+    def live_tok_s(self) -> float | None:
+        if not self.busy or self.first_token_mono is None or self.generated <= 0:
+            return None
+        now = time.monotonic()
+        cutoff = now - RATE_WINDOW_S
+        while len(self._tok_times) > 2 and self._tok_times[0] < cutoff:
+            self._tok_times.popleft()
+        if len(self._tok_times) >= 2:
+            span = now - self._tok_times[0]
+            if span >= 0.1:
+                return (len(self._tok_times) - 1) / span
+        return self.live_tok_s_mean()
+
+    def finish_request(
+        self,
+        done: GenDone,
+        *,
+        finish: str | None = None,
+        gen: int = 1,
+    ) -> None:
+        now = time.time()
+        dur = max(0.0, time.monotonic() - self.started_mono) if self.started_mono is not None else (
+            (done.prompt_ms + done.decode_ms) / 1000.0
+        )
+        decode_tok_s = (
+            round(done.generated / (done.decode_ms / 1000.0), 2)
+            if done.generated > 0 and done.decode_ms > 0
+            else None
+        )
+        hit_rate = (
+            round(done.vram_hits / done.vram_lookups, 4)
+            if done.vram_lookups > 0
+            else None
+        )
+        eff_finish = finish or done.finish or "stop"
+        rec: dict[str, Any] = {
+            "id": self._next_id,
+            "time": now,
+            "finish": eff_finish,
+            "prompt_tokens": done.prompt_tokens,
+            "reused": done.reused,
+            "output_tokens": done.generated,
+            "prompt_ms": round(done.prompt_ms, 2),
+            "decode_ms": round(done.decode_ms, 2),
+            "decode_tok_s": decode_tok_s,
+            "hit_rate": hit_rate,
+            "drafts_accepted": done.drafts_accepted,
+            "drafts_offered": done.drafts_offered,
+            "duration_s": round(dur, 2),
+            "gen": gen,
+        }
+        self._next_id += 1
+        self.history.append(rec)
+        self._last_prompt_tokens = done.prompt_tokens
+        self.totals["requests"] += 1
+        self.totals["prompt_tokens"] += done.prompt_tokens
+        self.totals["reused"] += done.reused
+        self.totals["output_tokens"] += done.generated
+        self.totals["prompt_ms"] += done.prompt_ms
+        self.totals["decode_ms"] += done.decode_ms
+        self.totals["drafts_offered"] += done.drafts_offered
+        self.totals["drafts_accepted"] += done.drafts_accepted
+        self._clear_live()
+
+    def abort_request(self, finish: str = "error", gen: int = 1) -> None:
+        if not self.busy:
+            return
+        now = time.time()
+        dur = max(0.0, time.monotonic() - self.started_mono) if self.started_mono is not None else 0.0
+        decode_ms = (
+            max(0.0, (time.monotonic() - self.first_token_mono) * 1000.0)
+            if self.first_token_mono is not None
+            else 0.0
+        )
+        prompt_ms = (
+            max(0.0, (self.first_token_mono - self.started_mono) * 1000.0)
+            if self.first_token_mono is not None and self.started_mono is not None
+            else dur * 1000.0
+        )
+        rec = {
+            "id": self._next_id,
+            "time": now,
+            "finish": finish,
+            "prompt_tokens": self.prompt_tokens,
+            "reused": self.reused,
+            "output_tokens": self.generated,
+            "prompt_ms": round(prompt_ms, 2),
+            "decode_ms": round(decode_ms, 2),
+            "decode_tok_s": round(self.generated / (decode_ms / 1000.0), 2) if self.generated > 0 and decode_ms > 0 else None,
+            "hit_rate": None,
+            "drafts_accepted": 0,
+            "drafts_offered": 0,
+            "duration_s": round(dur, 2),
+            "gen": gen,
+        }
+        self._next_id += 1
+        self.history.append(rec)
+        self.totals["requests"] += 1
+        self.totals["prompt_tokens"] += self.prompt_tokens
+        self.totals["reused"] += self.reused
+        self.totals["output_tokens"] += self.generated
+        self.totals["prompt_ms"] += prompt_ms
+        self.totals["decode_ms"] += decode_ms
+        self._clear_live()
+
+    def _clear_live(self) -> None:
+        self.busy = False
+        self.started_wall = None
+        self.started_mono = None
+        self.first_token_mono = None
+        self.phase = None
+        self._tok_times.clear()
+
+    def state_name(self, loaded: bool) -> str:
+        if self.busy and self.first_token_mono is None:
+            return "reading"
+        if self.busy:
+            return "generating"
+        if not loaded:
+            return "unloaded"
+        return "idle"
+
+    def telemetry_extra(self) -> dict[str, Any]:
+        if not self.busy:
+            return {"tok_s": None, "prefill_tok_s_mean": None}
+        return {
+            "tok_s": round(self.live_tok_s(), 2) if self.live_tok_s() is not None else None,
+            "prefill_tok_s_mean": (
+                round(self.prefill_tok_s_mean, 2) if self.prefill_tok_s_mean is not None else None
+            ),
+        }
+
+    def live_dict(self, loaded: bool) -> dict[str, Any]:
+        state = self.state_name(loaded)
+        tok_s = self.live_tok_s() if state == "generating" else None
+        tok_s_mean = self.live_tok_s_mean() if state == "generating" else None
+        out: dict[str, Any] = {
+            "state": state,
+            "queued": self.queued,
+            "phase": self.phase if self.busy else None,
+            "prompt_tokens": self.prompt_tokens if self.busy else None,
+            "prompt_read": self.prompt_read if state == "reading" else None,
+            "prompt_total": self.prompt_total if state == "reading" else None,
+            "generated": self.generated if self.busy else None,
+            "max_tokens": self.max_tokens if self.busy else None,
+            "elapsed_s": (
+                round(time.monotonic() - self.started_mono, 1)
+                if self.busy and self.started_mono is not None
+                else None
+            ),
+            "tok_s": round(tok_s, 1) if tok_s is not None else None,
+            "tok_s_mean": round(tok_s_mean, 1) if tok_s_mean is not None else None,
+            "prefill_tok_s_mean": (
+                round(self.prefill_tok_s_mean, 1)
+                if self.busy and self.prefill_tok_s_mean is not None
+                else None
+            ),
+            "reused": self.reused if self.busy else None,
+            "tok_s_window_s": RATE_WINDOW_S if state == "generating" else None,
+        }
+        return out
+
+    def status_dict(self, model: str, loaded: bool) -> dict[str, Any]:
+        state = self.state_name(loaded)
+        tok_s = self.live_tok_s() if state == "generating" else None
+        tok_s_mean = self.live_tok_s_mean() if state == "generating" else None
+        out: dict[str, Any] = {
+            "model": model,
+            "loaded": loaded,
+            "state": state,
+            "busy": self.busy,
+            "queued": self.queued,
+            "phase": self.phase if self.busy else None,
+            "prompt_tokens": self.prompt_tokens if self.busy else self._last_prompt_tokens,
+            "reused": self.reused if self.busy else 0,
+            "generated": self.generated if self.busy else 0,
+            "max_tokens": self.max_tokens if self.busy else 0,
+        }
+        if self.busy and self.started_mono is not None:
+            out["elapsed_s"] = round(time.monotonic() - self.started_mono, 1)
+        if tok_s is not None:
+            out["tokens_per_s"] = round(tok_s, 1)
+        if tok_s_mean is not None:
+            out["tokens_per_s_mean"] = round(tok_s_mean, 1)
+        return out
+
+
+def _conversation_cache_view(
+    engine_meta: dict[str, Any],
+    hist: list[dict[str, Any]],
+    totals: dict[str, Any],
+    parked: dict[str, Any],
+) -> dict[str, Any]:
+    mib = engine_meta.get("conversation_cache_mib")
+    last = hist[-1] if hist else None
+    return {
+        "enabled": isinstance(mib, int) and mib > 0,
+        "budget_mib": mib if isinstance(mib, int) else None,
+        "slots": engine_meta.get("conversation_cache_slots"),
+        **parked,
+        "requests": len(hist),
+        "requests_reused": sum(1 for r in hist if (r.get("reused") or 0) > 0),
+        "reused_tokens": totals.get("reused", 0),
+        "prompt_tokens": totals.get("prompt_tokens", 0),
+        "last_reused": last.get("reused") if last else None,
+        "last_prompt": last.get("prompt_tokens") if last else None,
+    }
+
+
 class NemochonkEngine:
     """Drives `strata-nemochonk --serve` over async stdin/stdout pipes."""
 
@@ -904,6 +1427,7 @@ class NemochonkEngine:
         cwd: str | None = None,
         engine_log: str | None = None,
         ready_timeout_s: float = 900.0,
+        stats: RuntimeStats | None = None,
     ):
         self.exe = exe
         self.engine_args = list(engine_args)
@@ -911,15 +1435,25 @@ class NemochonkEngine:
         self.cwd = cwd
         self.engine_log = engine_log
         self.ready_timeout_s = ready_timeout_s
+        self.stats = stats or RuntimeStats()
+        self.conv_log = NemochonkConvLog()
 
         self.proc: asyncio.subprocess.Process | None = None
         self._log_file = None
         self._lock = asyncio.Lock()
+        self._lifecycle_lock = asyncio.Lock()
         self.ready = False
-        self.max_context = 65536
+        self.unloaded = False
+        self.gen = 0
+        self.max_context = _parse_int_opt(_extract_cli_arg(self.engine_args, "--ctx")) or 65536
         self.can_stop = True
         self.info: dict[str, str] = {}
         self.start_time = time.monotonic()
+
+        self.expert_profile_path = _extract_cli_arg(self.engine_args, "--expert-profile")
+        self.conv_cache_slots = _parse_int_opt(_extract_cli_arg(self.engine_args, "--conversation-cache-slots"))
+        self.conv_cache_mib = _parse_int_opt(_extract_cli_arg(self.engine_args, "--conversation-cache-mib"))
+        self.conv_spill_mib = _parse_int_opt(_extract_cli_arg(self.engine_args, "--conversation-spill-mib"))
 
     @property
     def alive(self) -> bool:
@@ -930,11 +1464,22 @@ class NemochonkEngine:
         return self._lock.locked()
 
     async def start(self) -> None:
+        async with self._lifecycle_lock:
+            if self.alive:
+                return
+            await self._start_unlocked()
+
+    async def _start_unlocked(self) -> None:
         cmd = [self.exe, "--serve", *self.engine_args]
         LOGGER.info("Starting engine: %s", " ".join(cmd))
         stderr_target: Any = sys.stderr
+        log_start = 0
         if self.engine_log:
             Path(self.engine_log).parent.mkdir(parents=True, exist_ok=True)
+            try:
+                log_start = os.path.getsize(self.engine_log)
+            except OSError:
+                log_start = 0
             self._log_file = open(self.engine_log, "ab", buffering=0)
             stderr_target = self._log_file
 
@@ -956,12 +1501,12 @@ class NemochonkEngine:
         while True:
             rem = deadline - time.monotonic()
             if rem <= 0:
-                await self.close()
+                await self._close_unlocked()
                 raise EngineError(f"Engine did not emit READY within {self.ready_timeout_s:.0f}s")
             try:
                 raw = await asyncio.wait_for(self.proc.stdout.readline(), timeout=rem)
             except asyncio.TimeoutError:
-                await self.close()
+                await self._close_unlocked()
                 raise EngineError(f"Engine timed out waiting for READY after {self.ready_timeout_s:.0f}s")
             if not raw:
                 rc = await self.proc.wait()
@@ -981,12 +1526,72 @@ class NemochonkEngine:
                     self.max_context = int(parts[1])
                 self.can_stop = "stop" in parts[2:] or len(parts) <= 2
                 self.ready = True
-                LOGGER.info("Engine READY (max_context=%d, can_stop=%s)", self.max_context, self.can_stop)
+                self.unloaded = False
+                self.gen += 1
+                self.conv_log.reset(self.engine_log, log_start)
+                LOGGER.info("Engine READY (gen=%d, max_context=%d, can_stop=%s)", self.gen, self.max_context, self.can_stop)
                 return
             elif line.startswith("ERR "):
                 raise EngineError(line[4:])
             else:
                 LOGGER.debug("Engine startup line: %s", line)
+
+    async def unload(self) -> str:
+        if self.busy:
+            return "busy"
+        async with self._lifecycle_lock:
+            if self.busy:
+                return "busy"
+            if not self.alive:
+                self.unloaded = True
+                return "not loaded"
+            async with self._lock:
+                await self._close_unlocked()
+                self.unloaded = True
+            return "unloaded"
+
+    async def load(self) -> str:
+        if self.alive:
+            return "loaded"
+        await self.start()
+        return "loaded"
+
+    def engine_meta(self, model_name: str) -> dict[str, Any]:
+        info = self.info
+        vram_slots, total_slots = _parse_vram_slots(info.get("vram_slots"))
+        spec_k = _parse_int_opt(info.get("spec")) or 0
+        kv_res = _parse_int_opt(info.get("kv_resident")) or 0
+        conv_mib = _parse_int_opt(info.get("conv_cache"))
+        if conv_mib is None:
+            conv_mib = self.conv_cache_mib
+        conv_spill = _parse_int_opt(info.get("conv_spill"))
+        if conv_spill is None:
+            conv_spill = self.conv_spill_mib
+        ver_raw = info.get("engine", "strata-nemochonk-0.1")
+        ver = ver_raw.removeprefix("strata-")
+        meta: dict[str, Any] = {
+            "model": model_name,
+            "version": ver,
+            "arch": info.get("arch", "nemochonk95b"),
+            "backend": info.get("backend", "hip-gfx906"),
+            "max_context": self.max_context,
+            "kv": "fp16",
+            "kv_resident": kv_res if kv_res > 0 else None,
+            "expert_slots": vram_slots,
+            "expert_total_slots": total_slots,
+            "expert_cache_mib": round(vram_slots * NC_EXPERT_BYTES / 1048576.0, 1) if vram_slots else None,
+            "spec": spec_k + 1 if spec_k > 0 else 0,
+            "mtp_max": spec_k + 1 if spec_k > 0 else 0,
+            "drafting": "mtp" if spec_k > 0 else None,
+            "draft_conf": info.get("draft_conf"),
+            "pool_workers": _parse_int_opt(info.get("pool_workers")),
+            "images": False,
+            "gen": self.gen,
+            "conversation_cache_mib": conv_mib,
+            "conversation_cache_slots": self.conv_cache_slots,
+            "conversation_spill_mib": conv_spill,
+        }
+        return meta
 
     async def _send_line(self, line: str) -> None:
         if self.proc is None or self.proc.stdin is None or self.proc.returncode is not None:
@@ -1046,104 +1651,145 @@ class NemochonkEngine:
             )
         max_new = max(1, min(int(max_new), self.max_context - len(prompt_ids)))
 
-        async with self._lock:
-            if not self.alive:
-                raise EngineError("Engine is not alive")
-            assert self.proc is not None and self.proc.stdout is not None
+        in_queue = True
+        self.stats.enter_queue()
+        try:
+            async with self._lock:
+                self.stats.leave_queue()
+                in_queue = False
+                if not self.alive:
+                    if self.unloaded:
+                        await self.start()
+                    else:
+                        raise EngineError("Engine is not alive")
+                assert self.proc is not None and self.proc.stdout is not None
 
-            kv_parts: list[str] = []
-            for key in (
-                "temperature",
-                "top_p",
-                "top_k",
-                "min_p",
-                "penalty_repeat",
-                "penalty_freq",
-                "penalty_present",
-                "penalty_last_n",
-                "seed",
-                "spec",
-                "draft_conf",
-            ):
-                val = sampling.get(key)
-                if val is not None:
-                    kv_parts.append(f"{key}={val}")
+                kv_parts: list[str] = []
+                for key in (
+                    "temperature",
+                    "top_p",
+                    "top_k",
+                    "min_p",
+                    "penalty_repeat",
+                    "penalty_freq",
+                    "penalty_present",
+                    "penalty_last_n",
+                    "seed",
+                    "spec",
+                    "draft_conf",
+                ):
+                    val = sampling.get(key)
+                    if val is not None:
+                        kv_parts.append(f"{key}={val}")
 
-            ids_str = ",".join(str(t) for t in prompt_ids)
-            cmd = f"GEN {max_new}" + (" " + " ".join(kv_parts) if kv_parts else "") + f" {ids_str}"
-            t_req0 = time.monotonic()
-            await self._send_line(cmd)
+                ids_str = ",".join(str(t) for t in prompt_ids)
+                cmd = f"GEN {max_new}" + (" " + " ".join(kv_parts) if kv_parts else "") + f" {ids_str}"
+                t_req0 = time.monotonic()
+                self.stats.begin_request(len(prompt_ids), max_new)
+                await self._send_line(cmd)
 
-            stop_sent = False
-            reused = 0
-            first_token_ms = 0.0
-            saw_first_token = False
-            finished = False
+                stop_sent = False
+                reused = 0
+                first_token_ms = 0.0
+                saw_first_token = False
+                finished = False
+                recorded = False
 
-            try:
-                while True:
-                    if cancel_event is not None and cancel_event.is_set() and not stop_sent:
-                        stop_sent = True
-                        await self.send_stop()
+                try:
+                    while True:
+                        if cancel_event is not None and cancel_event.is_set() and not stop_sent:
+                            stop_sent = True
+                            await self.send_stop()
 
-                    raw = await self.proc.stdout.readline()
-                    if not raw:
-                        self.ready = False
-                        raise EngineError("Engine stdout closed unexpectedly during generation")
-                    line = raw.decode("utf-8", errors="replace").strip()
-                    if not line:
-                        continue
-                    if line.startswith("T "):
-                        tid = int(line[2:])
-                        if not saw_first_token:
-                            saw_first_token = True
-                            first_token_ms = (time.monotonic() - t_req0) * 1000.0
-                        yield ("token", tid)
-                    elif line.startswith("RESUME "):
-                        reused = int(line[7:].split()[0])
-                        yield ("resume", reused)
-                    elif line.startswith("PP "):
-                        parts = line.split()
-                        if len(parts) >= 5:
-                            yield (
-                                "pp",
-                                {
-                                    "read": int(parts[1]),
-                                    "total": int(parts[2]),
-                                    "ms": float(parts[3]),
-                                    "tok_s": float(parts[4]),
-                                },
-                            )
-                    elif line.startswith("DONE "):
-                        finished = True
-                        if not saw_first_token:
-                            first_token_ms = (time.monotonic() - t_req0) * 1000.0
-                        done = self._parse_done(line, reused, first_token_ms)
-                        yield ("done", done)
-                        return
-                    elif line.startswith("ERR "):
-                        finished = True
-                        raise EngineError(line[4:])
-            finally:
-                # If consumer exited early (e.g. client disconnect or stop-string match),
-                # send STOP and drain until DONE so the pipe never gets out of sync!
-                if not finished and self.proc is not None and self.proc.returncode is None:
-                    if not stop_sent:
-                        await self.send_stop()
-                    try:
-                        while True:
-                            raw = await asyncio.wait_for(self.proc.stdout.readline(), timeout=60.0)
-                            if not raw:
-                                self.ready = False
-                                break
-                            ln = raw.decode("utf-8", errors="replace").strip()
-                            if ln.startswith(("DONE ", "ERR ")):
-                                break
-                    except Exception:
-                        LOGGER.warning("Failed draining engine after cancel; terminating engine")
-                        await self.close()
+                        raw = await self.proc.stdout.readline()
+                        if not raw:
+                            self.ready = False
+                            raise EngineError("Engine stdout closed unexpectedly during generation")
+                        line = raw.decode("utf-8", errors="replace").strip()
+                        if not line:
+                            continue
+                        if line.startswith("T "):
+                            tid = int(line[2:])
+                            if not saw_first_token:
+                                saw_first_token = True
+                                first_token_ms = (time.monotonic() - t_req0) * 1000.0
+                            self.stats.on_token()
+                            yield ("token", tid)
+                        elif line.startswith("RESUME "):
+                            reused = int(line[7:].split()[0])
+                            self.stats.on_resume(reused)
+                            yield ("resume", reused)
+                        elif line.startswith("PP "):
+                            parts = line.split()
+                            if len(parts) >= 5:
+                                pp_read = int(parts[1])
+                                pp_total = int(parts[2])
+                                pp_ms = float(parts[3])
+                                pp_tps = float(parts[4])
+                                self.stats.on_pp(pp_read, pp_total, pp_ms, pp_tps)
+                                yield (
+                                    "pp",
+                                    {
+                                        "read": pp_read,
+                                        "total": pp_total,
+                                        "ms": pp_ms,
+                                        "tok_s": pp_tps,
+                                    },
+                                )
+                        elif line.startswith("DONE "):
+                            finished = True
+                            if not saw_first_token:
+                                first_token_ms = (time.monotonic() - t_req0) * 1000.0
+                            done = self._parse_done(line, reused, first_token_ms)
+                            self.stats.finish_request(done, gen=self.gen)
+                            recorded = True
+                            yield ("done", done)
+                            return
+                        elif line.startswith("ERR "):
+                            finished = True
+                            self.stats.abort_request("error", gen=self.gen)
+                            recorded = True
+                            raise EngineError(line[4:])
+                finally:
+                    # If consumer exited early (e.g. client disconnect or stop-string match),
+                    # send STOP and drain until DONE so the pipe never gets out of sync!
+                    if not finished and self.proc is not None and self.proc.returncode is None:
+                        if not stop_sent:
+                            await self.send_stop()
+                        drained_done: GenDone | None = None
+                        try:
+                            while True:
+                                raw = await asyncio.wait_for(self.proc.stdout.readline(), timeout=60.0)
+                                if not raw:
+                                    self.ready = False
+                                    break
+                                ln = raw.decode("utf-8", errors="replace").strip()
+                                if ln.startswith("DONE "):
+                                    drained_done = self._parse_done(ln, reused, first_token_ms)
+                                    break
+                                if ln.startswith("ERR "):
+                                    break
+                        except Exception:
+                            LOGGER.warning("Failed draining engine after cancel; terminating engine")
+                            await self._close_unlocked()
+                        if not recorded:
+                            if drained_done is not None:
+                                self.stats.finish_request(drained_done, finish="cancel", gen=self.gen)
+                            else:
+                                self.stats.abort_request("cancel", gen=self.gen)
+                            recorded = True
+                    elif not recorded:
+                        self.stats.abort_request("error", gen=self.gen)
+                        recorded = True
+        finally:
+            if in_queue:
+                self.stats.leave_queue()
 
     async def close(self) -> None:
+        async with self._lifecycle_lock:
+            await self._close_unlocked()
+
+    async def _close_unlocked(self) -> None:
         self.ready = False
         proc = self.proc
         self.proc = None
@@ -1176,14 +1822,34 @@ class NemochonkEngine:
 class MockNemochonkEngine:
     """In-process mock implementing the exact same interface as NemochonkEngine."""
 
-    def __init__(self, tokenizer: TekkenV15Tokenizer):
+    def __init__(self, tokenizer: TekkenV15Tokenizer, *, stats: RuntimeStats | None = None, expert_profile_path: str | None = None):
         self.tok = tokenizer
+        self.stats = stats or RuntimeStats()
+        self.conv_log = NemochonkConvLog()
         self.max_context = 262144
         self.ready = True
-        self.info = {"engine": "mock-nemochonk", "arch": "nemochonk95b", "spec": "3"}
+        self.unloaded = False
+        self.gen = 1
+        self.info = {
+            "engine": "mock-nemochonk-0.1",
+            "arch": "nemochonk95b",
+            "backend": "mock",
+            "ctx": "262144",
+            "kv_resident": "65536",
+            "spec": "3",
+            "draft_conf": "0.250",
+            "vram_slots": "8100/14848",
+            "pool_workers": "18",
+            "conv_cache": "16384",
+            "conv_spill": "102400",
+        }
         self.start_time = time.monotonic()
         self._lock = asyncio.Lock()
         self._last_ids: list[int] = []
+        self.expert_profile_path = expert_profile_path
+        self.conv_cache_slots = 16
+        self.conv_cache_mib = 16384
+        self.conv_spill_mib = 102400
 
     @property
     def alive(self) -> bool:
@@ -1195,9 +1861,30 @@ class MockNemochonkEngine:
 
     async def start(self) -> None:
         self.ready = True
+        self.unloaded = False
+        self.gen += 1
 
     async def close(self) -> None:
         self.ready = False
+
+    async def unload(self) -> str:
+        if self.busy:
+            return "busy"
+        if not self.ready:
+            self.unloaded = True
+            return "not loaded"
+        self.ready = False
+        self.unloaded = True
+        return "unloaded"
+
+    async def load(self) -> str:
+        if self.ready:
+            return "loaded"
+        await self.start()
+        return "loaded"
+
+    def engine_meta(self, model_name: str) -> dict[str, Any]:
+        return NemochonkEngine.engine_meta(self, model_name)  # type: ignore[arg-type]
 
     async def generate(
         self,
@@ -1206,7 +1893,12 @@ class MockNemochonkEngine:
         sampling: dict[str, Any],
         cancel_event: asyncio.Event | None = None,
     ) -> AsyncIterator[tuple[str, Any]]:
+        self.stats.enter_queue()
         async with self._lock:
+            self.stats.leave_queue()
+            if not self.ready and self.unloaded:
+                await self.start()
+            self.stats.begin_request(len(prompt_ids), max_new)
             reused = 0
             for a, b in zip(self._last_ids, prompt_ids):
                 if a == b:
@@ -1214,7 +1906,9 @@ class MockNemochonkEngine:
                 else:
                     break
             if reused > 0:
+                self.stats.on_resume(reused)
                 yield ("resume", reused)
+            self.stats.on_pp(len(prompt_ids), len(prompt_ids), 10.0, max(1.0, (len(prompt_ids) - reused) / 0.01))
             decoded_prompt = self.tok.decode(prompt_ids, skip_special_tokens=False)
             if "[AVAILABLE_TOOLS]" in decoded_prompt and "weather" in decoded_prompt.lower():
                 out_ids = [
@@ -1246,25 +1940,29 @@ class MockNemochonkEngine:
                     self.tok.eos_id,
                 ]
             out_ids = out_ids[:max_new]
+            emitted: list[int] = []
             for tid in out_ids:
                 if cancel_event is not None and cancel_event.is_set():
                     break
+                emitted.append(tid)
+                self.stats.on_token()
                 yield ("token", tid)
                 await asyncio.sleep(0)
-            self._last_ids = list(prompt_ids) + out_ids
+            self._last_ids = list(prompt_ids) + emitted
             done = GenDone(
-                generated=len(out_ids),
+                generated=len(emitted),
                 prompt_tokens=len(prompt_ids),
                 prompt_ms=10.0,
-                decode_ms=max(1.0, len(out_ids) * 5.0),
-                finish="stop" if out_ids and out_ids[-1] == self.tok.eos_id else "length",
-                drafts_accepted=max(0, len(out_ids) - 2),
-                drafts_offered=len(out_ids),
+                decode_ms=max(1.0, len(emitted) * 5.0),
+                finish="stop" if emitted and emitted[-1] == self.tok.eos_id else "length",
+                drafts_accepted=max(0, len(emitted) - 2),
+                drafts_offered=len(emitted),
                 reused=reused,
                 vram_hits=80,
                 vram_lookups=100,
                 ttft_ms=12.0,
             )
+            self.stats.finish_request(done, gen=self.gen)
             yield ("done", done)
 
 
@@ -1444,7 +2142,7 @@ def _anthropic_to_openai_messages(body: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 class NemochonkHTTPServer:
-    """Zero-dependency asyncio HTTP/1.1 server for NemoChonk-95B."""
+    """Zero-dependency asyncio HTTP/1.1 server for NemoChonk-95B + Strata Web UI."""
 
     def __init__(
         self,
@@ -1458,6 +2156,9 @@ class NemochonkHTTPServer:
         default_top_p: float = DEFAULT_TOP_P,
         default_min_p: float = DEFAULT_MIN_P,
         exact_reply_cache: bool = True,
+        web_dir: Path | None = None,
+        telemetry: Any = None,
+        expert_heat: NemochonkExpertHeat | None = None,
     ):
         self.engine = engine
         self.tokenizer = tokenizer
@@ -1468,24 +2169,41 @@ class NemochonkHTTPServer:
         self.default_top_p = default_top_p
         self.default_min_p = default_min_p
         self.reply_cache = ExactReplyCache(max_entries=256 if exact_reply_cache else 0)
+        self.web_dir = web_dir or (_SERVE_DIR / "web")
+        self.telemetry = telemetry
+        self.expert_heat = expert_heat or NemochonkExpertHeat(getattr(engine, "expert_profile_path", None))
+        self.shared_defaults: dict[str, Any] = {}
+        self.started_at = int(time.time())
         self._server: asyncio.AbstractServer | None = None
 
     async def start(self, host: str, port: int) -> None:
         self._server = await asyncio.start_server(self._handle_client, host, port, limit=16 * 1024 * 1024)
-        LOGGER.info("HTTP server listening on http://%s:%d (model=%s)", host, port, self.model_name)
+        LOGGER.info(
+            "HTTP server listening on http://%s:%d (model=%s, web_ui=%s)",
+            host,
+            port,
+            self.model_name,
+            "on" if (self.web_dir / "index.html").is_file() else "missing",
+        )
 
     async def stop(self) -> None:
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()
             self._server = None
+        if self.telemetry is not None:
+            try:
+                self.telemetry.close()
+            except Exception:
+                pass
+            self.telemetry = None
 
     # ---- HTTP/1.1 framing ----
 
     @staticmethod
     async def _read_http_request(
         reader: asyncio.StreamReader,
-    ) -> tuple[str, str, dict[str, str], bytes] | None:
+    ) -> tuple[str, str, str, dict[str, str], bytes] | None:
         try:
             req_line = await asyncio.wait_for(reader.readline(), timeout=30.0)
         except asyncio.TimeoutError:
@@ -1499,7 +2217,8 @@ class NemochonkHTTPServer:
         if len(parts) < 2:
             raise ValueError("Malformed HTTP request line")
         method = parts[0].upper()
-        target = parts[1].split("?", 1)[0]
+        raw_target = parts[1]
+        path, _, query = raw_target.partition("?")
 
         headers: dict[str, str] = {}
         while True:
@@ -1532,11 +2251,33 @@ class NemochonkHTTPServer:
             if cl > 0:
                 body = await reader.readexactly(cl)
 
-        return method, target, headers, body
+        return method, path, query, headers, body
+
+    @staticmethod
+    async def _send_bytes(
+        writer: asyncio.StreamWriter,
+        status: int,
+        reason: str,
+        content_type: str,
+        raw: bytes,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        lines = [
+            f"HTTP/1.1 {status} {reason}",
+            f"Content-Type: {content_type}",
+            f"Content-Length: {len(raw)}",
+        ]
+        if extra_headers:
+            for k, v in extra_headers.items():
+                lines.append(f"{k}: {v}")
+        lines.append("Connection: close")
+        hdr = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
+        writer.write(hdr + raw)
+        await writer.drain()
 
     @staticmethod
     async def _send_json(
-        writer: asyncio.StreamWriter, status: int, reason: str, payload: dict[str, Any]
+        writer: asyncio.StreamWriter, status: int, reason: str, payload: Any
     ) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         hdr = (
@@ -1587,6 +2328,62 @@ class NemochonkHTTPServer:
             return True
         return False
 
+    @staticmethod
+    def _is_own_origin(headers: dict[str, str]) -> bool:
+        origin = headers.get("origin", "").strip()
+        if not origin:
+            return True
+        host = headers.get("host", "").strip().lower()
+        if not host:
+            return False
+        parsed = urlsplit(origin)
+        return parsed.netloc.lower() == host
+
+    def _serve_static_asset(self, path: str) -> tuple[bytes, str, dict[str, str]] | None:
+        if path in ("", "/", "/index.html"):
+            f = self.web_dir / "index.html"
+            if f.is_file():
+                return (
+                    f.read_bytes(),
+                    "text/html; charset=utf-8",
+                    {"Content-Security-Policy": PAGE_CSP, "Cache-Control": "no-cache"},
+                )
+            return None
+        if path == "/favicon.ico":
+            f = self.web_dir / "favicon.svg"
+            if f.is_file():
+                return f.read_bytes(), "image/svg+xml", {"Cache-Control": "max-age=86400"}
+            return None
+        if path.startswith("/fonts/"):
+            name = path[len("/fonts/") :]
+            if "/" in name or "\\" in name or ".." in name or not name.endswith(".woff2"):
+                return None
+            f = self.web_dir / "fonts" / name
+            if f.is_file():
+                return f.read_bytes(), "font/woff2", {"Cache-Control": "max-age=86400"}
+            return None
+        if path.startswith(("/web/locales/", "/web/vendor/")):
+            if _web_subtree_file is not None:
+                sub = _web_subtree_file(path, web=self.web_dir)
+                if sub is not None:
+                    return sub[0].read_bytes(), sub[1], {"Cache-Control": "no-cache"}
+            return None
+        if path.startswith("/web/"):
+            name = path[len("/web/") :]
+            types = {
+                ".css": "text/css; charset=utf-8",
+                ".js": "text/javascript; charset=utf-8",
+                ".svg": "image/svg+xml",
+            }
+            ext = os.path.splitext(name)[1]
+            if "/" in name or "\\" in name or ".." in name or ext not in types:
+                return None
+            f = self.web_dir / name
+            if f.is_file():
+                return f.read_bytes(), types[ext], {"Cache-Control": "no-cache"}
+            return None
+        return None
+
     async def _handle_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
@@ -1594,14 +2391,32 @@ class NemochonkHTTPServer:
             req = await self._read_http_request(reader)
             if req is None:
                 return
-            method, path, headers, body_bytes = req
+            method, path, query, headers, body_bytes = req
+            norm_path = path.rstrip("/") if path != "/" else "/"
 
             if method == "OPTIONS":
                 await self._send_json(writer, 200, "OK", {"ok": True})
                 return
 
-            if method == "GET" and path in ("/health", "/healthz"):
+            if method == "GET" and norm_path in ("/health", "/healthz", "/api/health"):
                 await self._handle_health(writer)
+                return
+
+            if method == "GET" and (
+                norm_path in ("/", "/index.html", "/favicon.ico")
+                or path.startswith(("/web/", "/fonts/"))
+            ):
+                asset = self._serve_static_asset(path if path.startswith(("/web/", "/fonts/")) else norm_path)
+                if asset is not None:
+                    raw, ctype, extra = asset
+                    await self._send_bytes(writer, 200, "OK", ctype, raw, extra)
+                    return
+                await self._send_json(
+                    writer,
+                    404,
+                    "Not Found",
+                    {"error": {"message": f"Static asset not found: {path}", "type": "not_found"}},
+                )
                 return
 
             if not self._check_auth(headers):
@@ -1613,13 +2428,39 @@ class NemochonkHTTPServer:
                 )
                 return
 
-            if method == "GET" and path in ("/v1/models", "/models"):
-                await self._handle_models(writer)
-            elif method == "POST" and path in ("/v1/chat/completions", "/chat/completions"):
+            if method == "GET" and norm_path == "/metrics":
+                await self._handle_metrics(writer, query)
+            elif method == "GET" and norm_path == "/status":
+                await self._handle_status(writer)
+            elif method == "GET" and norm_path == "/slots":
+                await self._handle_slots(writer)
+            elif method == "GET" and norm_path == "/api/expert-heat":
+                await self._handle_expert_heat(writer)
+            elif method == "GET" and norm_path == "/settings":
+                await self._send_json(
+                    writer,
+                    200,
+                    "OK",
+                    {"shared": bool(self.shared_defaults), "defaults": dict(self.shared_defaults)},
+                )
+            elif method == "POST" and norm_path == "/settings":
+                await self._handle_settings_post(writer, headers, body_bytes)
+            elif method == "GET" and norm_path == "/mcp":
+                await self._send_json(writer, 200, "OK", {"servers": [], "tools": 0})
+            elif method == "POST" and norm_path == "/unload":
+                await self._handle_unload(writer, headers)
+            elif method == "POST" and norm_path == "/load":
+                await self._handle_load(writer, headers)
+            elif method == "GET" and (
+                norm_path in ("/v1/models", "/models")
+                or norm_path.startswith(("/v1/models/", "/models/"))
+            ):
+                await self._handle_models(writer, norm_path)
+            elif method == "POST" and norm_path in ("/v1/chat/completions", "/chat/completions"):
                 await self._handle_chat_completions(writer, body_bytes)
-            elif method == "POST" and path in ("/v1/completions", "/completions"):
+            elif method == "POST" and norm_path in ("/v1/completions", "/completions"):
                 await self._handle_completions(writer, body_bytes)
-            elif method == "POST" and path in ("/v1/messages", "/messages"):
+            elif method == "POST" and norm_path in ("/v1/messages", "/messages"):
                 await self._handle_anthropic_messages(writer, body_bytes)
             else:
                 await self._send_json(
@@ -1664,12 +2505,19 @@ class NemochonkHTTPServer:
     # ---- Route handlers ----
 
     async def _handle_health(self, writer: asyncio.StreamWriter) -> None:
-        ok = self.engine.alive
+        loaded = self.engine.alive
+        healthy = loaded or bool(getattr(self.engine, "unloaded", False))
         payload = {
-            "status": "ok" if ok else "loading",
-            "ok": ok,
+            "status": "ok" if healthy else "loading",
+            "ok": loaded,
+            "loaded": loaded,
+            "service": "strata",
             "model": self.model_name,
+            "family": "nemochonk",
             "arch": "nemochonk95b",
+            "images": False,
+            "image_generation": False,
+            "api_key": bool(self.api_key),
             "tokenizer": f"tekken-{self.tokenizer.version}",
             "vocab_size": self.tokenizer.vocab_size,
             "max_context": self.engine.max_context,
@@ -1683,28 +2531,194 @@ class NemochonkHTTPServer:
             "uptime_s": round(time.monotonic() - self.engine.start_time, 1),
             "engine": self.engine.info,
         }
-        await self._send_json(writer, 200 if ok else 503, "OK" if ok else "Service Unavailable", payload)
+        await self._send_json(
+            writer,
+            200 if healthy else 503,
+            "OK" if healthy else "Service Unavailable",
+            payload,
+        )
 
-    async def _handle_models(self, writer: asyncio.StreamWriter) -> None:
-        now = int(time.time())
+    async def _handle_metrics(self, writer: asyncio.StreamWriter, query: str) -> None:
+        qs = parse_qs(query)
+        all_requests = qs.get("requests", [""])[0] == "all"
+        loaded = self.engine.alive
+        eng_meta = self.engine.engine_meta(self.model_name)
+        stats = self.engine.stats
+        hist = list(stats.history)
+        totals = dict(stats.totals)
+        parked = self.engine.conv_log.poll(
+            budget_mib=eng_meta.get("conversation_cache_mib"),
+            max_slots=eng_meta.get("conversation_cache_slots"),
+        )
+        tel = (
+            self.telemetry.snapshot()
+            if self.telemetry is not None
+            else {"now": {}, "history": {}, "static": {}}
+        )
+        payload = {
+            "engine": eng_meta,
+            "live": stats.live_dict(loaded),
+            "requests": hist[::-1] if all_requests else hist[::-1][:12],
+            "requests_kept": len(hist),
+            "totals": totals,
+            "conversation_cache": _conversation_cache_view(eng_meta, hist, totals, parked),
+            "hardware": tel.get("now") or {},
+            "hardware_static": tel.get("static") or {},
+            "history": tel.get("history") or {},
+            "time": time.time(),
+        }
+        await self._send_json(writer, 200, "OK", payload)
+
+    async def _handle_status(self, writer: asyncio.StreamWriter) -> None:
         await self._send_json(
             writer,
             200,
             "OK",
-            {
-                "object": "list",
-                "data": [
-                    {
-                        "id": self.model_name,
-                        "object": "model",
-                        "created": now,
-                        "owned_by": "mistralai-strata-mi50",
-                        "max_model_len": self.engine.max_context,
-                        "reasoning_efforts": list(_ALLOWED_EFFORTS),
-                    }
-                ],
-            },
+            self.engine.stats.status_dict(self.model_name, self.engine.alive),
         )
+
+    async def _handle_slots(self, writer: asyncio.StreamWriter) -> None:
+        if not self.engine.alive:
+            await self._send_json(writer, 200, "OK", [])
+            return
+        st = self.engine.stats
+        in_use = st.prompt_tokens if st.busy else st._last_prompt_tokens
+        await self._send_json(
+            writer,
+            200,
+            "OK",
+            [
+                {
+                    "id": 0,
+                    "n_ctx": self.engine.max_context,
+                    "is_processing": st.busy,
+                    "n_prompt_tokens": in_use,
+                }
+            ],
+        )
+
+    async def _handle_expert_heat(self, writer: asyncio.StreamWriter) -> None:
+        status, payload = self.expert_heat.view()
+        reason = "OK" if status == 200 else "Not Found"
+        await self._send_json(writer, status, reason, payload)
+
+    async def _handle_settings_post(
+        self, writer: asyncio.StreamWriter, headers: dict[str, str], body_bytes: bytes
+    ) -> None:
+        if not self._is_own_origin(headers):
+            await self._send_json(
+                writer,
+                403,
+                "Forbidden",
+                {"error": {"message": "Cross-origin settings update is not allowed", "type": "forbidden"}},
+            )
+            return
+        body = self._parse_json_body(body_bytes)
+        defaults = body.get("defaults")
+        if defaults is None:
+            self.shared_defaults = {}
+        elif isinstance(defaults, dict):
+            cleaned: dict[str, Any] = {}
+            if defaults.get("reasoning_effort") is not None:
+                cleaned["reasoning_effort"] = normalize_reasoning_effort(
+                    defaults["reasoning_effort"], default=self.default_reasoning_effort
+                )
+            for k in ("temperature", "top_p", "min_p"):
+                if defaults.get(k) is not None:
+                    cleaned[k] = float(defaults[k])
+            for k in ("top_k", "seed", "max_tokens"):
+                if defaults.get(k) is not None:
+                    cleaned[k] = int(defaults[k])
+            self.shared_defaults = cleaned
+        else:
+            raise ValueError("`defaults` must be an object or null")
+        await self._send_json(
+            writer,
+            200,
+            "OK",
+            {"shared": bool(self.shared_defaults), "defaults": dict(self.shared_defaults)},
+        )
+
+    async def _handle_unload(self, writer: asyncio.StreamWriter, headers: dict[str, str]) -> None:
+        if not self._is_own_origin(headers):
+            await self._send_json(
+                writer,
+                403,
+                "Forbidden",
+                {"error": {"message": "Cross-origin unload is not allowed", "type": "forbidden"}},
+            )
+            return
+        res = await self.engine.unload()
+        code, reason = (409, "Conflict") if res == "busy" else (200, "OK")
+        await self._send_json(writer, code, reason, {"status": res})
+
+    async def _handle_load(self, writer: asyncio.StreamWriter, headers: dict[str, str]) -> None:
+        if not self._is_own_origin(headers):
+            await self._send_json(
+                writer,
+                403,
+                "Forbidden",
+                {"error": {"message": "Cross-origin load is not allowed", "type": "forbidden"}},
+            )
+            return
+        res = await self.engine.load()
+        await self._send_json(writer, 200, "OK", {"status": res})
+
+    def _apply_shared_defaults(self, body: dict[str, Any]) -> dict[str, Any]:
+        if not self.shared_defaults:
+            return body
+        merged = dict(body)
+        for k, v in self.shared_defaults.items():
+            if k == "reasoning_effort":
+                if (
+                    "reasoning_effort" not in merged
+                    and "reasoning" not in merged
+                    and "thinking" not in merged
+                    and not isinstance(merged.get("chat_template_kwargs"), dict)
+                ):
+                    merged[k] = v
+            elif k == "max_tokens":
+                if merged.get("max_tokens") is None and merged.get("max_completion_tokens") is None:
+                    merged[k] = v
+            elif merged.get(k) is None:
+                merged[k] = v
+        return merged
+
+    async def _handle_models(self, writer: asyncio.StreamWriter, norm_path: str) -> None:
+        ctx = self.engine.max_context
+        model_obj = {
+            "id": self.model_name,
+            "object": "model",
+            "created": self.started_at,
+            "owned_by": "mistralai-strata-mi50",
+            "status": {"value": "loaded" if self.engine.alive else "unloaded"},
+            "max_model_len": ctx,
+            "context_length": ctx,
+            "max_context_length": ctx,
+            "reasoning_efforts": list(_ALLOWED_EFFORTS),
+            "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]},
+        }
+        if norm_path in ("/v1/models", "/models"):
+            await self._send_json(writer, 200, "OK", {"object": "list", "data": [model_obj]})
+            return
+        head = "/v1/models/" if norm_path.startswith("/v1/models/") else "/models/"
+        asked = norm_path[len(head) :]
+        if asked == self.model_name:
+            await self._send_json(writer, 200, "OK", model_obj)
+        else:
+            await self._send_json(
+                writer,
+                404,
+                "Not Found",
+                {
+                    "error": {
+                        "message": f"The model '{asked}' does not exist",
+                        "type": "invalid_request_error",
+                        "param": "model",
+                        "code": "model_not_found",
+                    }
+                },
+            )
 
     @staticmethod
     def _parse_json_body(body_bytes: bytes) -> dict[str, Any]:
@@ -1721,7 +2735,7 @@ class NemochonkHTTPServer:
     async def _handle_chat_completions(
         self, writer: asyncio.StreamWriter, body_bytes: bytes
     ) -> None:
-        body = self._parse_json_body(body_bytes)
+        body = self._apply_shared_defaults(self._parse_json_body(body_bytes))
         messages = body.get("messages")
         if not isinstance(messages, list) or not messages:
             raise ValueError("`messages` must be a non-empty list")
@@ -1787,6 +2801,11 @@ class NemochonkHTTPServer:
                 tid = int(val)
                 raw_generated_ids.append(tid)
                 ev = parser.feed_token(tid)
+                self.engine.stats.set_phase(
+                    "thinking" if parser.state == "thinking"
+                    else "tool call" if parser.state in ("tool_name", "tool_args")
+                    else "answering"
+                )
 
                 if stop_strings and ev.content_delta:
                     pending_content += ev.content_delta
@@ -1933,7 +2952,7 @@ class NemochonkHTTPServer:
     async def _handle_completions(
         self, writer: asyncio.StreamWriter, body_bytes: bytes
     ) -> None:
-        body = self._parse_json_body(body_bytes)
+        body = self._apply_shared_defaults(self._parse_json_body(body_bytes))
         prompt = body.get("prompt")
         if isinstance(prompt, list):
             if not prompt:
@@ -2055,7 +3074,7 @@ class NemochonkHTTPServer:
     async def _handle_anthropic_messages(
         self, writer: asyncio.StreamWriter, body_bytes: bytes
     ) -> None:
-        body = self._parse_json_body(body_bytes)
+        body = self._apply_shared_defaults(self._parse_json_body(body_bytes))
         messages = _anthropic_to_openai_messages(body)
         if not messages:
             raise ValueError("`messages` must be a non-empty list")
@@ -2157,6 +3176,11 @@ class NemochonkHTTPServer:
                 tid = int(val)
                 raw_generated_ids.append(tid)
                 ev = parser.feed_token(tid)
+                self.engine.stats.set_phase(
+                    "thinking" if parser.state == "thinking"
+                    else "tool call" if parser.state in ("tool_name", "tool_args")
+                    else "answering"
+                )
                 if stop_strings and ev.content_delta:
                     for s in stop_strings:
                         if s in parser.content_text:
@@ -2406,6 +3430,21 @@ async def _run_server(args: argparse.Namespace) -> int:
         )
 
     exact_cache = os.environ.get("STRATA_EXACT_REPLY_CACHE", "1") != "0"
+    telemetry = None
+    if _StrataTelemetry is not None and not args.mock_engine:
+        hip_vis = str((cfg.get("env") or {}).get("HIP_VISIBLE_DEVICES") or os.environ.get("HIP_VISIBLE_DEVICES") or "0")
+        first_gpu = hip_vis.split(",")[0].strip()
+        gpu_idx = int(first_gpu) if first_gpu.isdigit() else 0
+        try:
+            telemetry = _StrataTelemetry(
+                extra=engine.stats.telemetry_extra,
+                gpu_index=gpu_idx,
+                amd=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("Hardware telemetry unavailable: %s", exc)
+            telemetry = None
+
     server = NemochonkHTTPServer(
         engine,
         tokenizer,
@@ -2416,6 +3455,7 @@ async def _run_server(args: argparse.Namespace) -> int:
         default_top_p=default_top_p,
         default_min_p=default_min_p,
         exact_reply_cache=exact_cache,
+        telemetry=telemetry,
     )
 
     stop_event = asyncio.Event()

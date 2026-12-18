@@ -117,21 +117,29 @@ function thinkingForFamily(v, family = health && health.family) {
     if (v === "max" || v === "xhigh") return "max";
     return "high";
   }
+  if (family === "nemochonk") {
+    if (v === "low" || v === "none" || v === "no_think" || v === "off") return "low";
+    if (v === "max" || v === "xhigh") return "max";
+    return "high";
+  }
   if (family === "inkling2") return v === "max" ? "high" : (v || "low");     // the model's own levels: none (0), low (0.2), medium (0.7), high (0.9)
   return v === "max" ? "high" : (v || "high");
 }
 function syncThinkingUI() {
   const fam = health && health.family;
   const isHy4 = fam === "hy4";
+  const isNemo = fam === "nemochonk";
   if ($("thinking-field")) $("thinking-field").hidden = false;
   if ($("show-thinking-row")) $("show-thinking-row").hidden = false;
   const seg = $("s-thinking");
   if (seg) {
-    seg.classList.toggle("seg--3", isHy4);
+    seg.classList.toggle("seg--3", isHy4 || isNemo);
     for (const b of seg.children) {
       const v = b.dataset.v;
-      if (v === "low" || v === "medium") b.hidden = isHy4;
+      if (isNemo) b.hidden = !(v === "low" || v === "high" || v === "max");
+      else if (v === "low" || v === "medium") b.hidden = isHy4;
       else if (v === "max") b.hidden = !isHy4;
+      else b.hidden = false;
     }
   }
 }
@@ -1736,6 +1744,9 @@ function sharedDefaults(s) {
   const fam = typeof health !== "undefined" && health ? health.family : null;
   const eff = fam === "hy4"
     ? (s.thinking === "none" || s.thinking === "no_think" || s.thinking === "off" ? "none"
+       : (s.thinking === "max" || s.thinking === "xhigh") ? "max" : "high")
+    : fam === "nemochonk"
+    ? (s.thinking === "low" || s.thinking === "none" || s.thinking === "no_think" || s.thinking === "off" ? "low"
        : (s.thinking === "max" || s.thinking === "xhigh") ? "max" : "high")
     : (s.thinking === "max" ? "high" : s.thinking);
   const d = {reasoning_effort: eff};
