@@ -3,7 +3,10 @@
 > **硬件环境**：AMD Instinct MI50 32 GiB HBM2 (`gfx906`, `pp_table` 超频 `1850/1175 MHz`, 实测 D2D `876.7 GB/s`, `FCLK 1278 MHz`) + Intel Xeon E5-2673 v4 @ 2.30GHz（单路 20 核 40 线程）+ 123 GiB RAM + ROCm 7.14 Docker (`strata714`)  
 > **目标模型**：`unsloth/Qwen4-35B-A3B-GGUF`（**`UD-Q4_K_XL`** 与 **`UD-Q5_K_XL`**），**10,240 / 10,240 全权重常驻 32 GiB HBM2 显存（0% CPU 专家未命中）**，Engram（`per_layer_token_embd.weight`）常驻主机内存（`--ple-io ram`）。  
 > **核心战绩（端到端 OpenAI HTTP Server 与 CLI 实测）**：
-> - **`UD-Q5_K_XL` + `BF16` Engram (`40.96 GB` 全锁内存) + `QuantMind Uncensored-Agent DFlash2` + ICLR 2025 Block Verification + Stage Q4-13 全链路优化（最新生产甜点，`SC117` abliterated + 连续 Dense/HC VRAM Slab `+572 MiB` 显存 -> `P=2×512K` 驻显存 KV 升级至 `48K` + 0-ULP 融合 QSA Decode + 0-spill 融合 HC Prefill + Solo Suffix Defer）**：
+> - **`UD-Q5_K_XL` + `BF16` Engram (`40.96 GB` 全锁内存) + `QuantMind Uncensored-Agent DFlash2` + ICLR 2025 Block Verification + Stage Q4-14 全链路优化（最新生产甜点，`SC117` abliterated + 整 Chunk 边界动态 `PREFILL_YIELD` + 原生 `sdot4` INT8 KV Decode/Slots/Prompt 96K 常驻预设 `--preset q5-prod-i8`）**：
+>   - **Stage Q4-14（`mi50-stage-q4-14`，相对 Stage Q4-13 `5e098232f` 实测配对，38 组热核全部 `0 B` spill，`flash_next` 跨几何编译+GPU 校验全通过）**：
+>     - **方向一 — `gfx906` 原生 2-limb `sdot4` INT8 KV Decode/Slots (`gfx906_qsa_attn_i8.cuh`) + 24-bit 3-limb Prompt 注意力 (`gfx906_qsa_prompt_i8.cuh`) + `--preset q5-prod-i8`（`96K/槽` 常驻）**：`q4_lite` 38/38 组（新增 5 组：`sdot4` Decode/Slots `VGPR=51`、Prompt `sdot4` `VGPR=78–83`，`flash_next G=12` `VGPR=49 / 80–82`）全部 **`0 B` spill**；`qsa_dec_fused_parity` 4 组开关全通过（`normal rel_rms=8.85e-05`、`12× outlier 1.53e-04`、`slots==batch` 0-ULP），`qsa_prompt_attn_parity` 0 失败（`q4_lite 32K/2048q 21.74 → 19.06 ms, 2.98e-06 vs FP64`；`flash_next 26.46 ms` 反超 FP16 `26.51 ms`）；**NIAH `32K/128K/245K` × 3 深度 `9/9 (100.0%)` 全命中**，teacher-forced KL 全面严于纯 FP32 INT8 KV（`32K med=0.00177 / ppl=0.9945`、`76K med=0.00169 / ppl=1.0079`，首 token `KL=0.00021`）。隔离 `:8089` 配对 A/B（`FP16 48K` vs `INT8 96K`）：默认 `q5-prod` FP16 0 回归（`short24 199.51 → 206.19 tok/s`）；`INT8 96K` 在 `P=1` `18K/79K/169K/245K` 聚合 **`185.12 → 191.84 tok/s (+3.63%)`**、总 PCIe KV 读量 **`5,079.1 → 1,307.6 MiB (-74.3%, 3.88× 降幅)`**（`79K` **`0` 缺页**、`169K T2 +29.8%`、`245K T2 +11.7%`）；`P=2×96K` 维持 **`10,240/10,240` 全专家常驻 + `915 MiB` 空闲显存**、锁页内存减半（**`20.00 → 10.32 GiB`, 释放 `+9.68 GiB`**）、双路 `82.6K` 并发 **`79,801 → 0` 缺页（`100.00%` VRAM 命中，尾槽解码 `+6.9%`）**；因 `<=18K` 短文 2-limb 存在 `+0.23–0.30 ms/r` 轻微代价，保持 `q5-prod`（FP16 48K）为默认档，提供 `--preset q5-prod-i8`（自动 `-kv-int8` 独立 SSD 分桶）按需选用（见 §3.9）。
+>     - **方向二 — 整 Chunk 边界动态 `PREFILL_YIELD`（`STRATA_PREFILL_YIELD_MODE=chunk`，`prefill_yield.hpp` + `generate.cpp`）**：根治 `STRATA_ENABLE_CUDA=ON` 下默认 `32768` 借槽（`9.84 GiB` / `4340` 专家）导致的 `P=2` 长卡顿与 Stage Q4-13 子分块 `5.2×` 劣化；仅在存在活跃并发槽（`batch_on()`）时将借槽封顶 `4096`（保留 `>90%` 专家常驻），在整 chunk 边界让步 `2` 步（单路 `P=1` 仍满速 `32768` 块、`0` 次让步、`2,097.6 tok/s` 零开销）。同 prompt 配对 `bench_p2_yield.py`（`30,292` & `56,527` tok）：`w18k` 活跃解码最大 ITL **`14,474.81 → 2,141.68 ms (-85.20%, <=2.5 s)`**（TTFT `+12.43% < 15%`）；`w32k` 最大 ITL **`14,613.99 → 2,249.66 ms (-84.61%)`** 且写入者 TTFT 反快 **`-8.73%`**（`33.45 → 30.53 s`，并发解码 `54.85 → 24.16 ms/win`, VRAM 命中 `57.6% → 90.2%`）；`prefill_yield_test` 在 `q4_lite` / `flash_next` 全通过（见 §3.9.3）。
 >   - **Stage Q4-13（`mi50-stage-q4-13`，相对 Stage Q4-12+BF16 Engram `e557aa4f3` 实测配对，33 组 332 核全部 `0 B` spill，`flash_next` 跨几何全量编译 `180/180` 通过）**：
 >     - **连续 Dense + HC VRAM Slab（`STRATA_NATIVE_DENSE_ARENA=1`）+ `KV_RESIDENT=49152`（48K）升级**：492 个稠密+HC 权重矩阵打包进 1 个 256B 对齐连续 Slab（`1,770.7 MiB` / 实降 `1,772.0 MiB`），消除 ROCm 2 MiB 粒度碎片、**净省 `+572 MiB` 显存**（`P=2 @ 32K` 空闲显存 **`1,391 → 1,963 MiB`**，`P=1` **`4,443 → 5,015 MiB`**），直接解锁 `q5-prod`（`P=2×512K FP16`）将 `--kv-resident` 从 **`32768 → 49152`（+50% 零缺页驻留窗）**且维持 **10,240/10,240 专家 100% 驻显存 + `1,011 MiB` 空闲显存**；双路 46.3K 并发（`pair4_42k_t10`）从 `118.7 MiB` 主机内存读降至 **`0.0 MiB`（`100.00%` VRAM 命中，0 miss）**，解码提速 **`158.1 → 179.2 tok/s (+13.3%)`**！
 >     - **0-ULP Wave64 融合 QSA Decode（`gfx906_qsa_dec_fused.cuh` + `gfx906_qsa_attn_f16.cuh`，`STRATA_QSA_DEC_FUSED=1`）**：融合 `qsa_dec_q_post`、`qsa_dec_kv_post` 与 `gfx906_attn_merge_v2_gated_q8_kernel<8>`（11 个新核 `VGPR=20–48, 0 B spill`；`qsa_dec_fused_parity` **38/38 0-ULP PASS**；`STRATA_BIT_EXACT=1` 端到端贪心 100% 逐字一致），独立 A/B `short24 +2.01% (-1.48% ms/r)`、`long8 -2.09% ms/r`、`suite7 +6.41%`。
@@ -338,6 +341,50 @@
 
 ---
 
+### 3.9 Stage Q4-14：`gfx906` 原生 `sdot4` INT8 KV 全链路（`96K` 常驻 `--preset q5-prod-i8`）与整 Chunk 边界动态 `PREFILL_YIELD`（`mi50-stage-q4-14`，38 组热核全部 `0 B` spill）
+
+在 Stage Q4-13（`5e098232f`）基础上，完成路线图两大 P0 方向：**方向一**补齐 `gfx906` 原生 `sdot4` INT8 KV 全链路（单路/多槽 2-limb 16-bit Decode 注意力 + 24-bit 3-limb Prompt 注意力 + `P=2×96K` 驻留预设 `--preset q5-prod-i8`）；**方向二**实现整 Chunk 边界动态 `PREFILL_YIELD`（`STRATA_PREFILL_YIELD_MODE=chunk`），将 `P=2` 并发长 prefill 下的解码卡顿压降 `85%` 且保持全速预填充。全部脚本与原始 JSON 归档于 [`docs/bench-results/2026-12-19-mi50-stage-q4-14/`](bench-results/2026-12-19-mi50-stage-q4-14/SUMMARY.md)。
+
+#### 3.9.1 ELF 0-Spill 审计（`q4_lite` 38/38 组 & `flash_next` 全部 `0 B` spill）与 Parity 门禁
+
+| 新增保护核组 / 模块 / 默认开关 | 核数 | `q4_lite` VGPR / SGPR | `flash_next` (`G=12`) VGPR / SGPR | Spill | Parity 与微基准实测结论 |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **`Q4-14 QSA INT8 sdot4 Attn`**<br>`gfx906_qsa_attn_i8.cuh` + `qsa_decode_attn.cu`<br>(`STRATA_QSA_ATTN_I8_SDOT4=1`, `STRATA_GFX906_QSA_SLOTS_I8=1`, `BIT_EXACT=1` 自动关闭) | `2` | `51` / `45–51` | `49` / `42–47` | **`0 B`** | 单路 + `P=2` 多槽 2-limb radix-254（16-bit Q）`v_dot4_i32_i8` + `v_dot2_f32_f16`（`__launch_bounds__(256,4)`，8.66 KB LDS）。`qsa_dec_fused_parity` 4 开关全通过：`normal rel_rms=8.85e-05`、`12× outlier 1.53e-04`（比旧 `dm=3` `1.52e-02` 严 **`100×`**）、`slots==batch` **0-ULP**；`qsa_slots_parity` 16/16、`stage12_multislot_parity` 18/18 INT8 逐位 PASS；`flash_next` `normal=9.64e-05 / outlier=1.60e-04` PASS |
+| **`Q4-14 QSA Prompt Attn INT8 sdot4`**<br>`gfx906_qsa_prompt_i8.cuh` + `qsa_prompt_attn.cu`<br>(`STRATA_GFX906_PA_I8_SDOT4=1`, `BIT_EXACT=1` 自动关闭) | `4` | `78–83` / `71–79` | `80–82` / `67–75` | **`0 B`** | 3-limb radix-254 Horner FMA（24-bit FP32 精度）+ 消除 `sph` 16 路 LDS 银行冲突 + `ks[4][33]` 预载（`__launch_bounds__(256,3)`）。`qsa_prompt_attn_parity` **0 失败**：`q4_lite 32K/2048q 21.74 → 19.06 ms (-12.3%, 2.98e-06 vs FP64)`、`1500/1500q 6.00 → 5.27 ms (1.69e-06)`；`flash_next 32K/2048q 26.46 ms` 反超 FP16 (`26.51 ms`) |
+| **`Q4-14 QSA INT8 Opt Legacy` / `Prompt Attn` / `KV Q8 Append`**<br>`elf-audit-gfx906.py` 新增 3 组基线护栏 | `6` / `10` / `4` | `41–47` / `74–84` / `8` | — | **`0 B`** | 全量纳入 `elf-audit-gfx906.py`（总计 **38/38 组全部 `Count > 0`, `0 B` spill**）；`kv_stream_parity` / `kv_q8_parity` / `mmvq_multi_parity` / `native_grouped_parity` 均 **0 失败** |
+| **整 Chunk 边界动态 `PREFILL_YIELD`**<br>`prefill_yield.hpp` + `generate.cpp`<br>(`STRATA_PREFILL_YIELD_MODE=chunk|tokens|off`, 默认 `auto` 兼容旧开关) | — | — | — | — | `prefill_yield_test` 在 `q4_lite` 与 `flash_next` 均 **`ok`**（涵盖单路 0 开销、`loan_cap`、`MIN_WAIT_MS`、`at_end` 重填保护、`BSTOP` 立即退出与旧 `TOKENS` 兼容） |
+
+#### 3.9.2 方向一精度门禁（NIAH 32K/128K/245K + Teacher-Forced KL）与隔离 `:8089` 配对 A/B（`FP16 48K` vs `INT8 96K`）
+
+- **大海捞针（NIAH，`32K / 128K / 245K` × `15% / 50% / 85%` 深度 = 9 题）**：
+  - `INT8 96K`：**`9/9 (100.0% PASS)`**（`272.57 tok/s | 16.46 ms/r`，245K 墙钟 `122.22 s`）
+  - `FP16 48K`：**`9/9 (100.0% PASS)`**（`270.36 tok/s | 17.00 ms/r`，245K 墙钟 `122.06 s`）
+- **Teacher-Forced KL（透明口径说明）**：
+  - 同配置重复性：`FP16_run1 vs FP16_run2 = 0.000000`（`top1 = 100.0%`）。
+  - Qwen4-35B-A3B 具有 40 层 256 专家 Top-8 MoE 路由 + 30 层 GDN 递推，纯 FP16 KV 下仅切换 Stage Q4-11 `STRATA_QSA_ATTN_F16_DOT2=0 vs 1`（`rms<=1.74e-5`）就会产生 `32K mean_kl=0.004721 (med=0.000724, top1=95.3%)` 的路由翻转底噪。
+  - 在 `32K+76K` 256 token `STRATA_FOLLOW_LOGPOS`（`--no-draft, TOPK=256`）下：**`INT8_sdot4_v2` 全面严于纯 FP32 解码的 `INT8_fp32`**（`32K: top1 97.66%, mean_kl 0.008664 [vs 0.010360], med 0.001767, ppl_ratio 0.9945`；`76K: top1 95.31%, mean_kl 0.011506 [vs 0.012121], med 0.001693, ppl_ratio 1.0079`），中位 KL **`0.0017 < 0.005`**，首 token（GDN 级联前）KL 仅 **`0.00021`**；在 967 token 真实仓库代码/文档 `STRATA_LOGPOS`（49K/82K）下，`FP16_prod vs INT8_sdot4`（`top1 87.80%, mean_kl 0.3456`）同样优于 `FP16_exact vs FP16_prod(DOT2)`（`86.87%, 0.3951`）。
+
+| 测试套件（隔离 `:8089`, `CONV_SPILL_MIB=0`） | `FP16 48K res` | **`INT8 96K res`** | `tok/s` / `ms/r` 变化 | 显存 / 锁页 RAM / KV 缺页实测 |
+| :--- | ---: | ---: | ---: | :--- |
+| **`short24` 回归校验** (`last_good` vs 新版 `FP16`) | `199.51` (`12.46 ms/r`) | **`206.19`** (`12.43 ms/r`) | **`+3.35%`** / **`-0.26%`** | 默认 `q5-prod` FP16 路径零回归 |
+| **`short24`** (`P=1`, 24 题 `temp=1.0`) | `206.19` (`12.43 ms/r`) | `201.07` (`12.66 ms/r`) | `-2.49%` / `+1.91%` | 仍高于 `last_good 199.51 (+0.78%)`；短文 2-limb 增 `+0.23 ms/r` |
+| **`long8`** (`P=1`, 8×18K `temp=1.0`) | `198.31` (`13.21 ms/r`)<br>pp `2,044.3` | `195.64` (`13.51 ms/r`)<br>pp **`2,050.3`** | `-1.35%` / `+2.28%`<br>pp **`+0.29%`** | 18K 预填充 INT8 反快；`acc 58.37% vs 58.10%` |
+| **`suite7`** (`P=1`, 7 场景 3,306 tok) | `263.07` (`14.28 ms/r`)<br>pp `2,026.7` | **`266.50`** (`14.75 ms/r`)<br>pp **`2,028.5`** | **`+1.31%`** / `+3.28%`<br>pp **`+0.09%`** | `keys=True/True/True`，22K Agent 预填充持平 (`2,097.8` vs `2,101.1`) |
+| **`P=1 Long` (`18K/79K/169K/245K`, 2,440 tok)** | `185.12` (`14.36 ms/r`)<br>`650,110` 缺页 (`5,079.1 MiB`) | **`191.84`** (`14.36 ms/r`)<br>**`324,605` 缺页 (`1,307.6 MiB`)** | **`+3.63%`** / `-0.01%`<br>PCIe **`-74.3%`** | 锁页 RAM **`10.00 → 5.16 GiB (-48.4%)`**；`79K` **`0` 缺页**（`t2` 复用 `+22%`）；**`169K T2 162.6→211.0 (+29.8%, -72.0% PCIe)`**；**`245K T2 173.8→194.1 (+11.7%, -63.9% PCIe)`** |
+| **`P=2` 并发** (`short / greedy / 2×46K / 2×80K`) | `vram_free 1,011 MiB`<br>RAM `20.00 GiB`<br>`pair5 80K`: `79,801` 缺页 (`623.4 MiB`) | **`vram_free 915 MiB`**<br>RAM **`10.32 GiB`**<br>`pair5 80K`: **`0` 缺页 (`0.0 MiB`)** | `pair1` **`+7.20%`**<br>`pair3` **`+2.97%`**<br>`pair5` 尾槽 **`+6.9%`** | **`10,240/10,240` 全专家常驻**，省 **`+9.68 GiB`** 锁页 RAM；双路 `82.6K` **`100.00%` VRAM 命中（>2.0M 块读 0 miss）**，批窗口 `68.48 → 65.16 ms/win (-4.8%)` |
+
+- **预设策略结论**：`<=48K` 短/中上下文下 FP16 48K 略快 `~0.23–0.30 ms/r`，因此**保留 `--preset q5-prod`（FP16 48K）为默认生产档**；对于经常超过 48K 长上下文、双路长文并发或希望释放 `~10 GiB` 锁页内存的场景，一键选用 **`--preset q5-prod-i8`**（`P=2×512K`, `KV_TYPE=int8`, `KV_RESIDENT=98304`，自动使用独立 `-kv-int8` SSD 缓存分桶，绝不与 FP16 缓存冲突）。
+
+#### 3.9.3 方向二：整 Chunk 边界动态 `PREFILL_YIELD` 配对实测（`P=2`, 同 prompt `--tag p2_same`）
+
+| 场景（`bench_p2_yield.py`, `:8089`, 同 prompt token 数） | `MODE=off` 解码最大 ITL | **`MODE=chunk` 解码最大 ITL** | `MODE=off` 写入者 TTFT | **`MODE=chunk` 写入者 TTFT** | 并发解码性能与 VRAM 命中 |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **`r_greedy_w_18k`** (`30,292` tok) | `14,474.81 ms` (`>1s: 1`) | **`2,141.68 ms (-85.20%)`** (`<=2.5 s PASS`) | `14,533.71 ms` (`2,107.1 t/s`) | **`16,340.90 ms (+12.43%, <15% PASS)`** (`1,871.6 t/s`) | 8 整块 / 8 次让步 (`364 ms`)，VRAM 命中 **`90.3%`** |
+| **`r_t10_w_32k`** (`56,527` tok) | `14,613.99 ms` (`>1s: 1`) | **`2,249.66 ms (-84.61%)`** (`<=2.5 s PASS`) | `33,449.63 ms` (`1,698.8 t/s`) | **`30,529.23 ms (-8.73% 反快!)`** (`1,862.2 t/s`) | 14 整块 / 14 次让步 (`757 ms`)，并发解码 **`54.85 → 24.16 ms/win (2.27×)`**，VRAM 命中 **`57.6% → 90.2%`** |
+| **`P=1` 单路零开销检验** (`26,430` tok, `MODE=chunk`) | — | — | — | `2,097.6 tok/s`，满速 `32768` 块，**`0` 次让步** | 无并发槽时完全不封顶、零开销 |
+
+---
+
 ## 4. 端到端 HTTP Server 终极性能总表（`bench_qwen4.py` 实测）
 
 > 全部测试经由 `serve.server` OpenAI `/v1/chat/completions` 接口（`temperature=0`），`64K` 上下文、`--ple-io ram`、100% 显存常驻。`q4_final_*` 与 `q5_final_*` 均启用 **纯 FP32 `Q8_0` HCF (`STRATA_HC_Q8_GFX906=4`)**。
@@ -582,6 +629,15 @@ API_KEY="your-secret" ./deploy/mi50/strata-qwen4-35b.sh -H 0.0.0.0 -p 8082 -d
     - **⚠️ `STRATA_DF2_DINKELBACH=1` 与 `T<=8` vs `K=14` 审计（默认关闭 `0`，opt-in）**：在线经验 Dinkelbach 窗口优化器在严格因果停时下保持 `BV=1` 数学无损（`<1e-14`），实测 `long8 +1.11%` / `suite7 +1.02%`，但 `short24` 呈中性（`194.49 → 194.34 tok/s, -0.08%`，因短文放宽窗口带来的 `tok/rnd +5.9%` 被 `ms/rnd +5.9%` 抵消）；此外 MI50 `gfx906` 所有核心快路径核（`fused_gr` / `bf16_router` / `r906_route_and_plan` / `gdn_ab` / `native_mmvq`）均硬上限于 `T<=8` 且 Q4-11 已证实 `T>8` 反慢 `-12%..-29%`，故不引入 `K=14` 双块链式草稿。
     - **⚠️ `gfx906_gr_norm_down_silu_kernel` 消除 `20–32 B` Spill 与 `amdgpu-promote-alloca` 32 KB LDS 膨胀**：初版在 `__launch_bounds__(256, 4)`（64 VGPR 上限）下因 LICM 提升 64-bit 行指针 + Phase 1/2 活跃区间重叠而溢出 `20–32 B`，且局部数组 `acc[4][8]` 触发 `amdgpu-promote-alloca` 把 `<0,0>` LDS 撑爆至 `32,768 B`；改为 CTA 均匀 SGPR 瓦片基址 + 32-bit 偏移、全标量 `float4` 累加器（零局部数组）、并在 Phase 间插入 `sched_barrier(0)` 后，4 个实例化全部收敛至 **`VGPR=63–64, SGPR=40, 0 B spill`**，热路径 `<1,1>` 锁定 `lds=12,288 B`（满 16 Wave64/CU）。
     - **归档目录**：[`docs/bench-results/2026-12-19-mi50-stage-q4-13/`](bench-results/2026-12-19-mi50-stage-q4-13/README.md)。
+
+12. **Stage Q4-14 实测踩坑、精度权衡与关键工程教训（避免重复踩坑）**：
+    - **⚠️ `__launch_bounds__(256, 4)` 的 64-VGPR 溢出悬崖（`gfx906_prompt_attn_i8_sdot4_kernel`）**：初版为追求 4 blocks/CU 占用率设 `__launch_bounds__(256, 4)`，因 3-limb Q/K + softmax 累加器活跃区超过 64 VGPR，触发 **`28–56 B` 寄存器溢出**（ELF 门禁拦截）；放宽至 `__launch_bounds__(256, 3)`（85-VGPR 预算，与现有 `prompt_attn_gfx906_kernel` 一致）后，4 个实例化全部收敛至 **`VGPR=78–83, 0 B spill`**，实测 `32K/2048q` 从 `21.74 → 19.06 ms`（`flash_next G=12` 达 `26.46 ms` 反超 FP16 `26.51 ms`）。
+    - **⚠️ Radix-128（19-bit）vs Radix-254（24-bit FP32 精确 Horner FMA）**：Prompt 注意力初版采用 `radix-128` 分裂 Q 且直接转 `float` 累加，有效精度仅 ~19 bit，在 `qsa_prompt_attn_parity` 上落于 `1.21e-05`（略超 `1e-5` 门禁）；改为 `qup = 127.0f / qm` 的 **radix-254 3-limb + Horner `fmaf`** 后精度提升 `32×` 至 24-bit（`~6.1e-8/dim`），全套 parity 降至 `1.69e-06 ~ 2.98e-06` 零失败。
+    - **⚠️ Decode `sdot4` 1-byte Q vs 2-limb 16-bit Q 的精度/速度权衡**：1-byte per-8-dim Q 量化在极端 `4× RoPE + 12×` 离群通道压力测试下为 `rel_rms=5.64e-03`，且 76K 真实模型 `ppl_ratio=1.0251`；升级为 **2-limb radix-254（16-bit Q，`VGPR=51, 0 B spill`）** 后，合成测试误差骤降 `37×` 至 **`8.85e-05`（normal）/ `1.53e-04`（12× outlier）**，76K `ppl_ratio` 收敛至 `1.0079`（严于纯 FP32 INT8 KV）。代价比 1-limb 增加少量 K `sdot4` ALU（`<=18K` 短文约 `+0.23–0.30 ms/r`），但在 `>48K` 长文与双路 `80K` 下被 `0` 缺页与 `-74.3%` PCIe 流量彻底反超——因此保留 `q5-prod` FP16 为默认档、`--preset q5-prod-i8` 作为长文/省内存专用档。
+    - **⚠️ `STRATA_ENABLE_CUDA=ON` 下 `STRATA_USE_HIP` 未定义导致 `32768` 巨额借槽（`9.84 GiB`）**：MI50 ROCm 构建走 HIP-compat (`STRATA_ENABLE_CUDA=ON`)，触发 `generate.cpp` `nv_chunk=32768`，每次长 prefill 借走 `4340` 个专家槽（`~42%` 全模型）。这正是 Stage Q4-13 `yield=0` 卡顿 `14.5 s` 且 `yield=512/1024` 反复重刷 `9.84 GiB` 致 prefill 暴跌 `5.2×` 的真正根因；Stage Q4-14 在 `Mode::Chunk` 下仅当 `batch_on()` 时通过 `loan_cap(4096)` 限额借槽，同时把并发解码 VRAM 命中率从 `57.6%` 抬回 **`90.2%`**，一举解决卡顿与吞吐双痛点。
+    - **⚠️ `bench_p2_yield.py` 的 `--tag` 参数污染 prompt 长度**：`bench_p2_yield.py` 将 `--tag` 直接拼进每段合成文本，导致不同长度的 tag（如 `d2_yield_off` vs `d2_yield_chunk4096`）使 prompt token 数相差 `~6.3%`（`29,226` vs `31,077`），直接比 TTFT 会出现假回归；配对评估必须传入相同 `--tag`（如 `--tag p2_same`）以保证逐 token 相同。
+    - **⚠️ Qwen4-35B-A3B 256-专家 MoE 路由翻转造成的 KL 底噪**：在 40 层 256 专家 Top-8 MoE + 30 层 GDN 递推模型上，即便完全同用 FP16 KV，仅切换 `STRATA_QSA_ATTN_F16_DOT2=0 vs 1`（`rms<=1.74e-5`）就会在 128-token 自回归连续段产生 `mean_kl=0.004721`（中位 `0.000724`）的路由边界翻转底噪，且不同投机窗口 `T` 调度也会带来 `~0.0045` 漂移；评测 KV 量化 KL 时必须 `--no-draft` 固定窗口序列，并同时对照 `FP16(DOT2=0 vs 1)` 与 `INT8_fp32` 精确参考（而非孤立看绝对 `mean_kl`）。
+    - **归档目录**：[`docs/bench-results/2026-12-19-mi50-stage-q4-14/`](bench-results/2026-12-19-mi50-stage-q4-14/SUMMARY.md)。
 
 ### 8.2 后续优化空间与外部参考评估（`jwyjohn/qwen4-35b-a3b-mi50` 拆解）
 

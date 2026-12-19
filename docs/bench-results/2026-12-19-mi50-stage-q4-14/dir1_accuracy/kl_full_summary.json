@@ -1,0 +1,46 @@
+{
+  "follow_fp16_vs_sdot4v2_32k": {
+    "n": 128,
+    "top1_pct": 97.66,
+    "mean_kl": 0.008664,
+    "med_kl": 0.001767,
+    "p95_kl": 0.037823,
+    "max_kl": 0.13897,
+    "ppl_ref": 1.29394,
+    "ppl_cand": 1.28681,
+    "ppl_ratio": 0.994492
+  },
+  "follow_fp16_vs_sdot4v2_76k": {
+    "n": 128,
+    "top1_pct": 95.31,
+    "mean_kl": 0.011506,
+    "med_kl": 0.001693,
+    "p95_kl": 0.046815,
+    "max_kl": 0.109409,
+    "ppl_ref": 1.31964,
+    "ppl_cand": 1.33006,
+    "ppl_ratio": 1.007891
+  },
+  "follow_i8fp32_vs_sdot4v2_32k": {
+    "n": 128,
+    "top1_pct": 96.09,
+    "mean_kl": 0.010826,
+    "med_kl": 0.002606,
+    "p95_kl": 0.046373,
+    "max_kl": 0.111091,
+    "ppl_ref": 1.31276,
+    "ppl_cand": 1.28681,
+    "ppl_ratio": 0.980238
+  },
+  "follow_i8fp32_vs_sdot4v2_76k": {
+    "n": 128,
+    "top1_pct": 96.88,
+    "mean_kl": 0.009587,
+    "med_kl": 0.00139,
+    "p95_kl": 0.04149,
+    "max_kl": 0.074815,
+    "ppl_ref": 1.32383,
+    "ppl_cand": 1.33006,
+    "ppl_ratio": 1.004704
+  }
+}

@@ -1,0 +1,78 @@
+{
+  "pair1_short_t10": {
+    "wall_s": 3.868,
+    "total_completion_tokens": 768,
+    "agg_tok_s": 198.574,
+    "reqs": [
+      {
+        "wall_s": 3.526,
+        "prompt_tokens": 36,
+        "completion_tokens": 384,
+        "text_head": "The user wants a complete Python asyncio worker pool with backpressure and graceful shutdown. Let me write a well-designed, production-quality implementation.\n\nKey requirements:\n1. Worker pool with asyncio\n2. Backpressure — bounded queue so"
+      },
+      {
+        "wall_s": 3.865,
+        "prompt_tokens": 36,
+        "completion_tokens": 384,
+        "text_head": "The user asks for an explanation of the mathematical intuition behind FlashAttention and online softmax rescaling. This is a technical ML/systems question. I should give a thorough, well-structured explanation covering:\n\n1. The problem: att"
+      }
+    ]
+  },
+  "pair3_greedy": {
+    "wall_s": 2.367,
+    "total_completion_tokens": 512,
+    "agg_tok_s": 216.305,
+    "reqs": [
+      {
+        "wall_s": 2.367,
+        "prompt_tokens": 44,
+        "completion_tokens": 256,
+        "text_head": "The user asks about architectural differences between GCN5 (gfx906, i.e., Vega-based GCN 5th generation) and RDNA3 (gfx1100/gfx1102) wave execution. Let me give a thorough technical answer.\n\nKey points:\n\n**GCN5 (gfx906) — Vega:**\n- Wave64: "
+      },
+      {
+        "wall_s": 2.24,
+        "prompt_tokens": 39,
+        "completion_tokens": 256,
+        "text_head": "The user wants a derivation of time and space complexity of merge sort and heapsort, step by step. I should give a rigorous derivation: recurrences, master theorem / recursion tree, and space analysis (auxiliary space, recursion stack). Als"
+      }
+    ]
+  },
+  "pair4_46k_t10": {
+    "wall_s": 55.403,
+    "total_completion_tokens": 512,
+    "agg_tok_s": 9.241,
+    "reqs": [
+      {
+        "wall_s": 55.402,
+        "prompt_tokens": 48165,
+        "completion_tokens": 256,
+        "text_head": "The user asks: \"Explain the memory hierarchy tradeoffs mentioned in the text above.\" The text is a repeating cycle of five sections labeled A–E, each describing a different mechanism. I should explain the memory hierarchy tradeoffs mentione"
+      },
+      {
+        "wall_s": 53.747,
+        "prompt_tokens": 48164,
+        "completion_tokens": 256,
+        "text_head": "The user wants an explanation of the caching (Section E, persistent conversation caches) and speculative decoding (Section C) tradeoffs. There are 5 distinct content types cycling: A (GPU microarchitecture), B (sparse attention), C (specula"
+      }
+    ]
+  },
+  "pair5_80k_t10": {
+    "wall_s": 89.428,
+    "total_completion_tokens": 512,
+    "agg_tok_s": 5.725,
+    "reqs": [
+      {
+        "wall_s": 77.805,
+        "prompt_tokens": 82661,
+        "completion_tokens": 256,
+        "text_head": "The user wants a summary of the five technical themes. The document repeats 5 unique sections (A–E) with rotating checkpoint IDs. Let me summarize each theme concisely.\n\nNote: Section A has a slight inconsistency — Vega20 has 8 MiB L2? Actu"
+      },
+      {
+        "wall_s": 89.425,
+        "prompt_tokens": 82661,
+        "completion_tokens": 256,
+        "text_head": "The user asks: \"Compare the memory and speculative decoding tradeoffs in the text above.\"\n\nThe text is a highly repetitive set of 5 rotating snippets:\n- A: GPU microarchitecture / Vega20 (gfx906) — wavefront scheduling, vector register file"
+      }
+    ]
+  }
+}

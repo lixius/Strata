@@ -1,0 +1,43 @@
+{
+  "n_reqs": 0,
+  "tot_tok": 0,
+  "tot_ms": 0,
+  "tot_acc": 0,
+  "tot_att": 0,
+  "tot_rnd": 0,
+  "agg_tok_s": 0.0,
+  "ms_rnd": 0.0,
+  "tok_rnd": 0.0,
+  "acc_pct": 0.0,
+  "tot_prompt_read_tok": 0,
+  "tot_prompt_ms": 0,
+  "vram_free_mib": 5033,
+  "major_faults_lines": [
+    "strata serve: file tier I/O this request: the OS read 27127.9 MB from storage (55 major faults) for 24144.7 MB of expert reads",
+    "strata serve: file tier I/O this request: the OS read 0.0 MB from storage (0 major faults) for 0.0 MB of expert reads",
+    "strata serve: file tier I/O this request: the OS read 0.0 MB from storage (0 major faults) for 0.0 MB of expert reads",
+    "strata serve: file tier I/O this request: the OS read 0.0 MB from storage (0 major faults) for 0.0 MB of expert reads"
+  ],
+  "kv_lines": [
+    "strata generate: KV streaming: 49152 of 524288 cells per QSA layer in VRAM, the K/V in 10.00 GiB of pinned RAM",
+    "strata prefill: HIP device 0 gfx906:sramecc+:xnack- - STRATA_HIP_PROMPT_F16=1: the prompt's 16-bit GEMMs run FP16 in and out (rocBLAS is tuned only for that on gfx103x; not bit-identical to the default)",
+    "PROFILE, ranked by routing frequency, no eviction.",
+    "strata serve: every expert is in the GPU cache (10240 of 10240): the CPU prefill share has nothing to take, so it is not armed by default (STRATA_PREFILL_CPU_SHARE=auto forces it)",
+    "prefill gemm: the dense projections run as MXINT8 block-scaled W8A8 (STRATA_DENSE_I8_BLK=128: single-pass H128 Hadamard + per-128 scales, 128x128x64 sdot4; slices of 28495 rows)",
+    "strata serve: KV streaming: 82.61% of 20540 block reads hit VRAM, 3571 misses (27.9 MiB read from RAM)",
+    "strata serve: conversation cache: parked 56993 tokens in 107.1 ms; parked=1 bytes=1439345292 evictions=0 snapshot_bytes=1439345292 reused_kv_bytes=0",
+    "strata serve: KV streaming: 89.83% of 41080 block reads hit VRAM, 4178 misses (32.6 MiB read from RAM)",
+    "strata serve: conversation cache: parked 57422 tokens in 127.1 ms; parked=2 bytes=2888007296 evictions=0 snapshot_bytes=1448662004 reused_kv_bytes=0",
+    "strata serve: KV streaming: 88.44% of 61620 block reads hit VRAM, 7122 misses (55.6 MiB read from RAM)",
+    "strata serve: conversation cache: parked 98391 tokens in 311.8 ms; parked=3 bytes=5361328460 evictions=0 snapshot_bytes=2473321164 reused_kv_bytes=0",
+    "strata serve: KV streaming: 90.37% of 82160 block reads hit VRAM, 7916 misses (61.8 MiB read from RAM)"
+  ],
+  "yield_lines": [],
+  "error_lines": [],
+  "reqs": [],
+  "tag": "real_lp_fp16",
+  "kv_mode": "fp16",
+  "kv_resident": 49152,
+  "parallel": 1,
+  "rc": 0
+}
