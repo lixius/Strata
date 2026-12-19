@@ -1,0 +1,53 @@
+{
+  "probe_short24": [
+    "strata tree8_probe [SAMP n=2314 avgT=3.83 avgA=1.60]: alpha1=0.6495 r_B2_prob=0.0908 r_B2_det=0.0845 r_B3_prob=0.0296 r_ora16=0.1980 r_out16=0.1403 | d1_B2_uncond=0.0501(ora=0.0827,n=721) | b2_cont(n=461 in16=0.338 eq0=0.150 pmass16=0.349)",
+    "strata tree8_probe [SAMP depth0..6]: d0=1539/2314(0.665) d1=843/1184(0.712) d2=515/664(0.776) d3=339/418(0.811) d4=231/291(0.794) d5=136/177(0.768) d6=105/117(0.897)",
+    "strata tree8_probe [SAMP p1=<.35 n=139(6.0%) T=2.00 p1=0.28 p2=0.22]: a1=0.245 rB2p=0.1063 rB2d=0.0986 rB3p=0.0582 ora16=0.3809 out16=0.3419",
+    "strata tree8_probe [SAMP p1=.35-.50 n=219(9.5%) T=2.31 p1=0.43 p2=0.27]: a1=0.315 rB2p=0.1309 rB2d=0.1199 rB3p=0.0626 ora16=0.4046 out16=0.2565",
+    "strata tree8_probe [SAMP p1=.50-.65 n=282(12.2%) T=2.79 p1=0.58 p2=0.26]: a1=0.425 rB2p=0.1686 rB2d=0.1634 rB3p=0.0554 ora16=0.3795 out16=0.1681",
+    "strata tree8_probe [SAMP p1=.65-.80 n=271(11.7%) T=2.98 p1=0.73 p2=0.17]: a1=0.489 rB2p=0.1413 rB2d=0.1321 rB3p=0.0516 ora16=0.3063 out16=0.1847",
+    "strata tree8_probe [SAMP p1=.80-.92 n=286(12.4%) T=3.50 p1=0.86 p2=0.09]: a1=0.582 rB2p=0.1649 rB2d=0.1599 rB3p=0.0413 ora16=0.2850 out16=0.1267",
+    "strata tree8_probe [SAMP p1=>=.92 n=1117(48.3%) T=4.91 p1=0.99 p2=0.01]: a1=0.878 rB2p=0.0302 rB2d=0.0249 rB3p=0.0047 ora16=0.0404 out16=0.0781",
+    "strata tree8_probe [SAMP dA==top1:1 n=1837(79.4%) T=4.17]: a1=0.722 rB2p=0.0730 rB2d=0.0662 ora16=0.1425",
+    "strata tree8_probe [SAMP dA==top1:0 n=477(20.6%) T=2.53]: a1=0.368 rB2p=0.1595 rB2d=0.1546 ora16=0.4117",
+    "strata tree8_probe [GREEDY n=2 avgT=7.50 avgA=0.50]: acc0=0.5000 r_top2=0.0000 r_top3=0.0000 r_top16=0.0000 | d1_top2_uncond=0.5000(top16=0.5000,n=1) | b2_cont(n=0 in16=0.000 eq0=0.000)",
+    "strata tree8_probe [GREEDY depth0..6]: d0=1/2(0.500) d1=0/1(0.000) d2=0/0(0.000) d3=0/0(0.000) d4=0/0(0.000) d5=0/0(0.000) d6=0/0(0.000)",
+    "strata tree8_probe [GREEDY p1=.50-.65 n=1(50.0%) T=8.00 p1=0.58 p2=0.42]: acc0=0.000 top2=0.0000 top3=0.0000 top16=0.0000",
+    "strata tree8_probe [GREEDY p1=>=.92 n=1(50.0%) T=7.00 p1=1.00 p2=0.00]: acc0=1.000 top2=0.0000 top3=0.0000 top16=0.0000"
+  ],
+  "probe_long8": [
+    "strata tree8_probe [SAMP n=712 avgT=3.84 avgA=1.62]: alpha1=0.6795 r_B2_prob=0.0942 r_B2_det=0.0800 r_B3_prob=0.0304 r_ora16=0.1889 r_out16=0.1335 | d1_B2_uncond=0.0466(ora=0.0817,n=206) | b2_cont(n=135 in16=0.333 eq0=0.185 pmass16=0.350)",
+    "strata tree8_probe [SAMP depth0..6]: d0=470/712(0.660) d1=261/368(0.709) d2=163/208(0.784) d3=110/132(0.833) d4=75/87(0.862) d5=47/58(0.810) d6=30/39(0.769)",
+    "strata tree8_probe [SAMP p1=<.35 n=50(7.0%) T=2.00 p1=0.27 p2=0.22]: a1=0.299 rB2p=0.1290 rB2d=0.1027 rB3p=0.0612 ora16=0.4179 out16=0.3334",
+    "strata tree8_probe [SAMP p1=.35-.50 n=57(8.0%) T=2.35 p1=0.43 p2=0.27]: a1=0.402 rB2p=0.1503 rB2d=0.1329 rB3p=0.0676 ora16=0.3781 out16=0.2391",
+    "strata tree8_probe [SAMP p1=.50-.65 n=92(12.9%) T=2.85 p1=0.57 p2=0.27]: a1=0.451 rB2p=0.1645 rB2d=0.1485 rB3p=0.0597 ora16=0.3427 out16=0.2124",
+    "strata tree8_probe [SAMP p1=.65-.80 n=84(11.8%) T=3.07 p1=0.73 p2=0.17]: a1=0.575 rB2p=0.1560 rB2d=0.1229 rB3p=0.0380 ora16=0.2819 out16=0.1236",
+    "strata tree8_probe [SAMP p1=.80-.92 n=75(10.5%) T=3.35 p1=0.86 p2=0.09]: a1=0.538 rB2p=0.1905 rB2d=0.1585 rB3p=0.0310 ora16=0.2744 out16=0.1816",
+    "strata tree8_probe [SAMP p1=>=.92 n=354(49.7%) T=4.88 p1=0.99 p2=0.01]: a1=0.892 rB2p=0.0270 rB2d=0.0237 rB3p=0.0105 ora16=0.0459 out16=0.0599",
+    "strata tree8_probe [SAMP dA==top1:1 n=568(79.8%) T=4.15]: a1=0.748 rB2p=0.0785 rB2d=0.0652 ora16=0.1360",
+    "strata tree8_probe [SAMP dA==top1:0 n=144(20.2%) T=2.62]: a1=0.408 rB2p=0.1561 rB2d=0.1384 ora16=0.3973",
+    "strata tree8_probe [GREEDY n=1 avgT=8.00 avgA=2.00]: acc0=1.0000 r_top2=0.0000 r_top3=0.0000 r_top16=0.0000 | d1_top2_uncond=0.0000(top16=0.0000,n=1) | b2_cont(n=0 in16=0.000 eq0=0.000)",
+    "strata tree8_probe [GREEDY depth0..6]: d0=1/1(1.000) d1=1/1(1.000) d2=0/1(0.000) d3=0/0(0.000) d4=0/0(0.000) d5=0/0(0.000) d6=0/0(0.000)",
+    "strata tree8_probe [GREEDY p1=>=.92 n=1(100.0%) T=8.00 p1=1.00 p2=0.00]: acc0=1.000 top2=0.0000 top3=0.0000 top16=0.0000"
+  ],
+  "probe_suite7": [
+    "strata tree8_probe [SAMP n=448 avgT=4.22 avgA=1.90]: alpha1=0.6777 r_B2_prob=0.1051 r_B2_det=0.0928 r_B3_prob=0.0283 r_ora16=0.2035 r_out16=0.1134 | d1_B2_uncond=0.0473(ora=0.0951,n=129) | b2_cont(n=95 in16=0.368 eq0=0.179 pmass16=0.397)",
+    "strata tree8_probe [SAMP depth0..6]: d0=298/448(0.665) d1=187/253(0.739) d2=134/158(0.848) d3=90/111(0.811) d4=65/81(0.802) d5=46/57(0.807) d6=30/37(0.811)",
+    "strata tree8_probe [SAMP p1=<.35 n=7(1.6%) T=2.00 p1=0.29 p2=0.25]: a1=0.246 rB2p=0.1779 rB2d=0.1957 rB3p=0.0633 ora16=0.6849 out16=0.2934",
+    "strata tree8_probe [SAMP p1=.35-.50 n=16(3.6%) T=2.00 p1=0.44 p2=0.30]: a1=0.359 rB2p=0.0868 rB2d=0.1110 rB3p=0.0270 ora16=0.2502 out16=0.3034",
+    "strata tree8_probe [SAMP p1=.50-.65 n=44(9.8%) T=2.48 p1=0.57 p2=0.29]: a1=0.388 rB2p=0.1958 rB2d=0.1532 rB3p=0.0588 ora16=0.4399 out16=0.1961",
+    "strata tree8_probe [SAMP p1=.65-.80 n=49(10.9%) T=2.71 p1=0.72 p2=0.20]: a1=0.489 rB2p=0.1970 rB2d=0.1801 rB3p=0.0572 ora16=0.3614 out16=0.1585",
+    "strata tree8_probe [SAMP p1=.80-.92 n=50(11.2%) T=3.52 p1=0.86 p2=0.11]: a1=0.493 rB2p=0.1943 rB2d=0.1723 rB3p=0.0480 ora16=0.3457 out16=0.0965",
+    "strata tree8_probe [SAMP p1=>=.92 n=282(62.9%) T=5.06 p1=0.99 p2=0.01]: a1=0.817 rB2p=0.0584 rB2d=0.0505 rB3p=0.0143 ora16=0.0994 out16=0.0804",
+    "strata tree8_probe [SAMP dA==top1:1 n=397(88.6%) T=4.45]: a1=0.718 rB2p=0.0928 rB2d=0.0796 ora16=0.1722",
+    "strata tree8_probe [SAMP dA==top1:0 n=51(11.4%) T=2.39]: a1=0.360 rB2p=0.2011 rB2d=0.1954 ora16=0.4475",
+    "strata tree8_probe [GREEDY n=337 avgT=5.90 avgA=3.39]: acc0=0.7864 r_top2=0.1098 r_top3=0.0356 r_top16=0.1869 | d1_top2_uncond=0.0415(top16=0.0712,n=249) | b2_cont(n=34 in16=0.794 eq0=0.176)",
+    "strata tree8_probe [GREEDY depth0..6]: d0=265/337(0.786) d1=218/249(0.876) d2=174/201(0.866) d3=148/168(0.881) d4=131/144(0.910) d5=114/124(0.919) d6=94/106(0.887)",
+    "strata tree8_probe [GREEDY p1=<.35 n=19(5.6%) T=2.42 p1=0.31 p2=0.24]: acc0=0.368 top2=0.1579 top3=0.1053 top16=0.4737",
+    "strata tree8_probe [GREEDY p1=.35-.50 n=24(7.1%) T=2.75 p1=0.43 p2=0.28]: acc0=0.250 top2=0.4583 top3=0.1667 top16=0.7083",
+    "strata tree8_probe [GREEDY p1=.50-.65 n=25(7.4%) T=3.64 p1=0.59 p2=0.25]: acc0=0.640 top2=0.1200 top3=0.0400 top16=0.3200",
+    "strata tree8_probe [GREEDY p1=.65-.80 n=36(10.7%) T=5.03 p1=0.73 p2=0.18]: acc0=0.583 top2=0.2778 top3=0.0556 top16=0.3611",
+    "strata tree8_probe [GREEDY p1=.80-.92 n=25(7.4%) T=5.24 p1=0.86 p2=0.09]: acc0=0.600 top2=0.2800 top3=0.0400 top16=0.4000",
+    "strata tree8_probe [GREEDY p1=>=.92 n=208(61.7%) T=7.09 p1=0.99 p2=0.01]: acc0=0.962 top2=0.0144 top3=0.0096 top16=0.0288"
+  ]
+}

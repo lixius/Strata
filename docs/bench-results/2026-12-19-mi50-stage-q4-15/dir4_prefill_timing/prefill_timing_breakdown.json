@@ -1,0 +1,482 @@
+{
+  "d4_both_off": {
+    "prompts": [
+      {
+        "prompt_tokens": 41447,
+        "pp_ms": 19424,
+        "pp_tps": 2133.8
+      },
+      {
+        "prompt_tokens": 200341,
+        "pp_ms": 98785,
+        "pp_tps": 2028.1
+      }
+    ],
+    "timing_breakdown": [
+      {
+        "tokens_chunked": 41443,
+        "gpu_timeline_ms": 18659,
+        "wall_ms": 18691,
+        "host_staging_ms": 41,
+        "stages": {
+          "embed+steps": {
+            "ms": 32,
+            "pct": 0.2
+          },
+          "hc read": {
+            "ms": 7,
+            "pct": 0.0
+          },
+          "gdn": {
+            "ms": 2911,
+            "pct": 15.6
+          },
+          "qsa proj": {
+            "ms": 1047,
+            "pct": 5.6
+          },
+          "qsa indexer": {
+            "ms": 1,
+            "pct": 0.0
+          },
+          "qsa select": {
+            "ms": 465,
+            "pct": 2.5
+          },
+          "qsa attn": {
+            "ms": 3229,
+            "pct": 17.3
+          },
+          "router+shared": {
+            "ms": 907,
+            "pct": 4.9
+          },
+          "host grouping": {
+            "ms": 87,
+            "pct": 0.5
+          },
+          "gather": {
+            "ms": 43,
+            "pct": 0.2
+          },
+          "wait copy": {
+            "ms": 7,
+            "pct": 0.0
+          },
+          "dequant": {
+            "ms": 12,
+            "pct": 0.1
+          },
+          "gemm gate/up": {
+            "ms": 5274,
+            "pct": 28.3
+          },
+          "combine": {
+            "ms": 162,
+            "pct": 0.9
+          },
+          "ple": {
+            "ms": 131,
+            "pct": 0.7
+          },
+          "kv stage": {
+            "ms": 34,
+            "pct": 0.2
+          },
+          "gdn conv+gates": {
+            "ms": 189,
+            "pct": 1.0
+          },
+          "gdn recurrence": {
+            "ms": 896,
+            "pct": 4.8
+          },
+          "gdn out proj": {
+            "ms": 920,
+            "pct": 4.9
+          },
+          "hc write": {
+            "ms": 341,
+            "pct": 1.8
+          },
+          "hc read: down+silu": {
+            "ms": 970,
+            "pct": 5.2
+          },
+          "hc read: up": {
+            "ms": 920,
+            "pct": 4.9
+          },
+          "hc read: inject": {
+            "ms": 1,
+            "pct": 0.0
+          },
+          "hc read: mix": {
+            "ms": 1,
+            "pct": 0.0
+          },
+          "qsa: indexer gemms": {
+            "ms": 67,
+            "pct": 0.4
+          },
+          "qsa: norm/rope/kv append/q prep": {
+            "ms": 6,
+            "pct": 0.0
+          }
+        }
+      },
+      {
+        "tokens_chunked": 200337,
+        "gpu_timeline_ms": 97680,
+        "wall_ms": 97741,
+        "host_staging_ms": 203,
+        "stages": {
+          "embed+steps": {
+            "ms": 304,
+            "pct": 0.3
+          },
+          "hc read": {
+            "ms": 32,
+            "pct": 0.0
+          },
+          "gdn": {
+            "ms": 14090,
+            "pct": 14.4
+          },
+          "qsa proj": {
+            "ms": 5100,
+            "pct": 5.2
+          },
+          "qsa indexer": {
+            "ms": 5,
+            "pct": 0.0
+          },
+          "qsa select": {
+            "ms": 7491,
+            "pct": 7.7
+          },
+          "qsa attn": {
+            "ms": 16807,
+            "pct": 17.2
+          },
+          "router+shared": {
+            "ms": 4379,
+            "pct": 4.5
+          },
+          "host grouping": {
+            "ms": 415,
+            "pct": 0.4
+          },
+          "gather": {
+            "ms": 212,
+            "pct": 0.2
+          },
+          "wait copy": {
+            "ms": 31,
+            "pct": 0.0
+          },
+          "dequant": {
+            "ms": 50,
+            "pct": 0.1
+          },
+          "gemm gate/up": {
+            "ms": 25657,
+            "pct": 26.3
+          },
+          "combine": {
+            "ms": 782,
+            "pct": 0.8
+          },
+          "ple": {
+            "ms": 637,
+            "pct": 0.7
+          },
+          "kv stage": {
+            "ms": 973,
+            "pct": 1.0
+          },
+          "gdn conv+gates": {
+            "ms": 908,
+            "pct": 0.9
+          },
+          "gdn recurrence": {
+            "ms": 4355,
+            "pct": 4.5
+          },
+          "gdn out proj": {
+            "ms": 4368,
+            "pct": 4.5
+          },
+          "hc write": {
+            "ms": 1640,
+            "pct": 1.7
+          },
+          "hc read: down+silu": {
+            "ms": 4576,
+            "pct": 4.7
+          },
+          "hc read: up": {
+            "ms": 4505,
+            "pct": 4.6
+          },
+          "hc read: inject": {
+            "ms": 2,
+            "pct": 0.0
+          },
+          "hc read: mix": {
+            "ms": 5,
+            "pct": 0.0
+          },
+          "qsa: indexer gemms": {
+            "ms": 322,
+            "pct": 0.3
+          },
+          "qsa: norm/rope/kv append/q prep": {
+            "ms": 31,
+            "pct": 0.0
+          }
+        }
+      }
+    ]
+  },
+  "d4_both_on": {
+    "prompts": [
+      {
+        "prompt_tokens": 41447,
+        "pp_ms": 17652,
+        "pp_tps": 2348.0
+      },
+      {
+        "prompt_tokens": 200341,
+        "pp_ms": 91089,
+        "pp_tps": 2199.4
+      }
+    ],
+    "timing_breakdown": [
+      {
+        "tokens_chunked": 41443,
+        "gpu_timeline_ms": 16887,
+        "wall_ms": 16921,
+        "host_staging_ms": 40,
+        "stages": {
+          "embed+steps": {
+            "ms": 34,
+            "pct": 0.2
+          },
+          "hc read": {
+            "ms": 7,
+            "pct": 0.0
+          },
+          "gdn": {
+            "ms": 2411,
+            "pct": 14.3
+          },
+          "qsa proj": {
+            "ms": 883,
+            "pct": 5.2
+          },
+          "qsa indexer": {
+            "ms": 1,
+            "pct": 0.0
+          },
+          "qsa select": {
+            "ms": 466,
+            "pct": 2.8
+          },
+          "qsa attn": {
+            "ms": 2426,
+            "pct": 14.4
+          },
+          "router+shared": {
+            "ms": 768,
+            "pct": 4.5
+          },
+          "host grouping": {
+            "ms": 88,
+            "pct": 0.5
+          },
+          "gather": {
+            "ms": 43,
+            "pct": 0.3
+          },
+          "wait copy": {
+            "ms": 7,
+            "pct": 0.0
+          },
+          "dequant": {
+            "ms": 12,
+            "pct": 0.1
+          },
+          "gemm gate/up": {
+            "ms": 5275,
+            "pct": 31.2
+          },
+          "combine": {
+            "ms": 162,
+            "pct": 1.0
+          },
+          "ple": {
+            "ms": 131,
+            "pct": 0.8
+          },
+          "kv stage": {
+            "ms": 34,
+            "pct": 0.2
+          },
+          "gdn conv+gates": {
+            "ms": 189,
+            "pct": 1.1
+          },
+          "gdn recurrence": {
+            "ms": 897,
+            "pct": 5.3
+          },
+          "gdn out proj": {
+            "ms": 745,
+            "pct": 4.4
+          },
+          "hc write": {
+            "ms": 344,
+            "pct": 2.0
+          },
+          "hc read: down+silu": {
+            "ms": 970,
+            "pct": 5.7
+          },
+          "hc read: up": {
+            "ms": 920,
+            "pct": 5.4
+          },
+          "hc read: inject": {
+            "ms": 1,
+            "pct": 0.0
+          },
+          "hc read: mix": {
+            "ms": 1,
+            "pct": 0.0
+          },
+          "qsa: indexer gemms": {
+            "ms": 67,
+            "pct": 0.4
+          },
+          "qsa: norm/rope/kv append/q prep": {
+            "ms": 6,
+            "pct": 0.0
+          }
+        }
+      },
+      {
+        "tokens_chunked": 200337,
+        "gpu_timeline_ms": 89980,
+        "wall_ms": 90042,
+        "host_staging_ms": 203,
+        "stages": {
+          "embed+steps": {
+            "ms": 304,
+            "pct": 0.3
+          },
+          "hc read": {
+            "ms": 32,
+            "pct": 0.0
+          },
+          "gdn": {
+            "ms": 11644,
+            "pct": 12.9
+          },
+          "qsa proj": {
+            "ms": 4301,
+            "pct": 4.8
+          },
+          "qsa indexer": {
+            "ms": 5,
+            "pct": 0.0
+          },
+          "qsa select": {
+            "ms": 7495,
+            "pct": 8.3
+          },
+          "qsa attn": {
+            "ms": 13737,
+            "pct": 15.3
+          },
+          "router+shared": {
+            "ms": 3648,
+            "pct": 4.1
+          },
+          "host grouping": {
+            "ms": 422,
+            "pct": 0.5
+          },
+          "gather": {
+            "ms": 214,
+            "pct": 0.2
+          },
+          "wait copy": {
+            "ms": 30,
+            "pct": 0.0
+          },
+          "dequant": {
+            "ms": 50,
+            "pct": 0.1
+          },
+          "gemm gate/up": {
+            "ms": 25693,
+            "pct": 28.6
+          },
+          "combine": {
+            "ms": 782,
+            "pct": 0.9
+          },
+          "ple": {
+            "ms": 638,
+            "pct": 0.7
+          },
+          "kv stage": {
+            "ms": 973,
+            "pct": 1.1
+          },
+          "gdn conv+gates": {
+            "ms": 908,
+            "pct": 1.0
+          },
+          "gdn recurrence": {
+            "ms": 4380,
+            "pct": 4.9
+          },
+          "gdn out proj": {
+            "ms": 3609,
+            "pct": 4.0
+          },
+          "hc write": {
+            "ms": 1656,
+            "pct": 1.8
+          },
+          "hc read: down+silu": {
+            "ms": 4586,
+            "pct": 5.1
+          },
+          "hc read: up": {
+            "ms": 4506,
+            "pct": 5.0
+          },
+          "hc read: inject": {
+            "ms": 2,
+            "pct": 0.0
+          },
+          "hc read: mix": {
+            "ms": 5,
+            "pct": 0.0
+          },
+          "qsa: indexer gemms": {
+            "ms": 328,
+            "pct": 0.4
+          },
+          "qsa: norm/rope/kv append/q prep": {
+            "ms": 32,
+            "pct": 0.0
+          }
+        }
+      }
+    ]
+  }
+}
