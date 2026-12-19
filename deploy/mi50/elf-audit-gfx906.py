@@ -65,6 +65,9 @@ AUDIT_RULES: list[tuple[str, str, str, int]] = [
     ("qsa_prompt_attn.cu.o", "Q4-15 QSA Prompt Attn FP16 v2", r"gfx906_prompt_attn_f16_v2_kernel", 0),
     ("kv_q8.cu.o", "Q4-14 KV Q8 Append", r"kv_append_q8(_slots)?_kernel", 0),
     ("gemm.cu.o", "Q4-15 Direct Q8_0 Prefill", r"gfx906_(quant_f16_to_q8_soa64|dense_q8_gemm_(64x128|64x64))_kernel", 0),
+    ("iq_kernels.cu.o", "Q4-17 MoE Prefill Q5K/Q6K", r"gfx906_moe_pf_64x128_kernel", 0),
+    ("kernels.cu.o", "Q4-17 HC Prefill sdot4", r"gfx906_hc_(write_norm_rs_inj_q8|down_silu_q8_64x64|upmix_q8_64x64|quant_16_to_q8_row)_kernel", 0),
+    ("qsa_select.cu.o", "Q4-17 QSA Select 2-Pass", r"gfx906_qsa_tp_(keys_f16|prep_q_f16|score1_f16_128x128|band|rescore|full|check)_kernel", 0),
 ]
 
 

@@ -9,6 +9,9 @@
 #include "strata/kernels/qsa_two_pass_status.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/amd_community.hpp"
+#if defined(STRATA_HIP_GFX906)
+#include "gfx906_qsa_select_pf.cuh"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -476,6 +479,19 @@ bool sel_gfx103_device() {
     }
     return ok[dev] == 1;
 }
+#if defined(STRATA_HIP_GFX906)
+bool sel_gfx906_device() {
+    static int ok[64] = {};   // per device: 0 unknown, 1 yes, 2 no
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (ok[dev] == 0) {
+        cudaDeviceProp prop;
+        ok[dev] = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && std::strncmp(prop.gcnArchName, "gfx906", 6) == 0) ? 1 : 2;
+        cudaGetLastError();
+    }
+    return ok[dev] == 1;
+}
+#endif
 #endif  // __HIPCC__
 
 // the tail block n_bid of each query: exactly block_scores_kernel's arithmetic for that block
@@ -4053,7 +4069,154 @@ bool qsa_two_pass_stats(unsigned long long* out, bool reset, void* stream) {
     }
     return true;
 }
-#else   // HIP: the two-pass scorer is CUDA-only (the gfx12 WMMA scorer has another arithmetic); nothing runs
+#elif defined(STRATA_HIP_GFX906)
+// Stage Q4-17 Step 2 (MI50 gfx906): Exact 2-Pass Scaled-FP16 QSA Prefill Block Scorer (+0 B VRAM via m.attn).
+// Opt-out: STRATA_GFX906_QSA_SEL_PF=0 (or STRATA_SELECT_TWO_PASS=0, STRATA_BIT_EXACT=1, STRATA_SELECT_OLD=1).
+static_assert(gfx906_qsa_sel::kStepPos   == kStepPos   &&
+              gfx906_qsa_sel::kStepNKv   == kStepNKv   &&
+              gfx906_qsa_sel::kStepNBid  == kStepNBid  &&
+              gfx906_qsa_sel::kStepWidth == kStepWidth &&
+              gfx906_qsa_sel::kStepCount == kStepCount,
+              "gfx906_qsa_select_pf.cuh QsaStep ABI must match strata/kernels/qsa.hpp");
+namespace {
+__device__ unsigned long long g_tp_stats_gfx906[two_pass::kStatCount];
+
+struct Gfx906TpTls {
+    const void* scratch = nullptr;
+    int64_t key_cap = 0;
+    int64_t nq_cap = 0;
+};
+thread_local Gfx906TpTls g_tp_tls_gfx906;
+
+bool tp_gfx906_stats_requested() {
+    static const bool on = [] {
+        if (const char* ck = std::getenv("STRATA_SELECT_TWO_PASS_CHECK"); ck != nullptr && ck[0] == '1' && ck[1] == '\0')
+            return true;
+        if (const char* tp = std::getenv("STRATA_SELECT_TWO_PASS"); tp != nullptr && tp[0] == '1' && tp[1] == '\0')
+            return true;
+        return false;
+    }();
+    return on;
+}
+
+unsigned long long* tp_gfx906_stats_ptr() {
+    static unsigned long long* ptrs[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return nullptr; }
+    if (ptrs[dev] == nullptr) {
+        void* p = nullptr;
+        if (hipGetSymbolAddress(&p, HIP_SYMBOL(g_tp_stats_gfx906)) != hipSuccess) {
+            (void) hipGetLastError();
+            return nullptr;
+        }
+        ptrs[dev] = reinterpret_cast<unsigned long long*>(p);
+    }
+    return ptrs[dev];
+}
+}  // namespace
+
+bool qsa_two_pass_on() {
+    if (!gfx906_qsa_sel::qsa_sel_pf_enabled()) return false;
+    return sel_gfx906_device();
+}
+bool qsa_two_pass_check_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_SELECT_TWO_PASS_CHECK");
+        if (!(v && v[0] == '1' && v[1] == '\0')) return false;
+        const char* s = std::getenv("STRATA_SELECT_SIMT");
+        return s != nullptr && (s[0] == '1' || s[0] == '2');
+    }();
+    return on;
+}
+int64_t qsa_two_pass_min_blocks() {
+    static const int64_t v = [] {
+        const char* e = std::getenv("STRATA_SELECT_TWO_PASS_MIN");
+        const long long x = e ? std::atoll(e) : (long long) two_pass::kMinBlocksDefault;
+        return (int64_t) (x < 0 ? 0 : x);
+    }();
+    return v;
+}
+uint64_t qsa_two_pass_scratch_bytes(int64_t nq_cap, int64_t max_blocks) {
+    return gfx906_qsa_sel::make_layout_f16(nq_cap, max_blocks).total;
+}
+bool qsa_two_pass_keys(const float* pooled, int64_t n_blocks, int64_t nq_cap, int64_t max_blocks, void* scratch,
+                       uint64_t scratch_bytes, void* stream) {
+    g_tp_tls_gfx906 = {nullptr, 0, 0};
+    if (!qsa_two_pass_on() || n_blocks < 0 || n_blocks > max_blocks || nq_cap <= 0 || nq_cap > 4096) return false;
+    const int64_t key_cap = n_blocks > 0 ? n_blocks : 1;
+    if (!gfx906_qsa_sel::launch_keys_f16(pooled, n_blocks, nq_cap, key_cap, scratch, scratch_bytes,
+                                         static_cast<hipStream_t>(stream))) {
+        return false;
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { std::fprintf(stderr, "qsa two-pass keys (gfx906): %s\n", cudaGetErrorString(e)); std::exit(1); }
+    g_tp_tls_gfx906 = {scratch, key_cap, nq_cap};
+    return true;
+}
+bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                               int64_t nq, int64_t nq_cap, int64_t max_blocks, const QsaShapes& s, float* scores,
+                               void* scratch, uint64_t scratch_bytes, void* stream, int64_t active_blocks) {
+    if (nq <= 0) return true;
+    if (!qsa_two_pass_on() || s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R ||
+        nq > nq_cap || nq_cap > 4096)
+        return false;
+    if (g_tp_tls_gfx906.scratch != scratch || g_tp_tls_gfx906.nq_cap != nq_cap || g_tp_tls_gfx906.key_cap <= 0)
+        return false;
+    const int64_t key_cap = g_tp_tls_gfx906.key_cap;
+    const hipStream_t hst = static_cast<hipStream_t>(stream);
+    if (!gfx906_qsa_sel::launch_score1_f16_engine(
+            q_idx, steps, nq, nq_cap, max_blocks, key_cap, scores,
+            scratch, scratch_bytes, hst, active_blocks)) {
+        return false;
+    }
+    // Run exact upstream tail kernel (incl. +1e9f incomplete-tail bias & warp-reduce order -> 0-ULP bit-exact!)
+    block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
+    unsigned long long* stats_ptr = tp_gfx906_stats_requested() ? tp_gfx906_stats_ptr() : nullptr;
+    gfx906_qsa_sel::launch_band_rescore_f16_engine(
+        pooled, q_idx, steps, nq, nq_cap, max_blocks, key_cap, scores,
+        scratch, hst, active_blocks, stats_ptr);
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true))
+        std::fprintf(stderr, "qsa select: gfx906 exact 2-pass FP16 scorer on (STRATA_GFX906_QSA_SEL_PF=1, min %lld blocks): "
+                             "Scaled FP16 v_dot2_f32_f16 + Cauchy-Schwarz band + bit-exact FP32 rescore\n",
+                     (long long) qsa_two_pass_min_blocks());
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { std::fprintf(stderr, "qsa two-pass scores (gfx906): %s\n", cudaGetErrorString(e)); std::exit(1); }
+    return true;
+}
+void qsa_two_pass_check(const float* scores, const int32_t* ids, const float* ref_scores, const int32_t* ref_ids,
+                        const int32_t* steps, int64_t nq, int64_t nq_cap, int64_t max_blocks, int64_t cap,
+                        void* scratch, void* stream) {
+    if (nq <= 0 || scratch == nullptr) return;
+    if (g_tp_tls_gfx906.scratch != scratch || g_tp_tls_gfx906.key_cap <= 0) return;
+    const size_t mark = (size_t) ((max_blocks + 31) / 32) * 4;
+    if (mark > 48 * 1024) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) std::fprintf(stderr, "qsa two-pass check (gfx906): %lld blocks are too many to check\n", (long long) max_blocks);
+        return;
+    }
+    unsigned long long* stats_ptr = tp_gfx906_stats_ptr();
+    if (!stats_ptr) return;
+    gfx906_qsa_sel::launch_check_f16(scores, ids, ref_scores, ref_ids, steps, nq, nq_cap, max_blocks,
+                                     g_tp_tls_gfx906.key_cap, cap, scratch, stats_ptr,
+                                     static_cast<hipStream_t>(stream));
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { std::fprintf(stderr, "qsa two-pass check (gfx906): %s\n", cudaGetErrorString(e)); std::exit(1); }
+}
+bool qsa_two_pass_stats(unsigned long long* out, bool reset, void* stream) {
+    if (!tp_gfx906_stats_requested()) return false;
+    unsigned long long* p = tp_gfx906_stats_ptr();
+    if (!p) return false;
+    const cudaStream_t st = (cudaStream_t) stream;
+    const size_t bytes = sizeof(unsigned long long) * two_pass::kStatCount;
+    if (cudaMemcpyAsync(out, p, bytes, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        (reset && cudaMemsetAsync(p, 0, bytes, st) != cudaSuccess) || cudaStreamSynchronize(st) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    return true;
+}
+#else   // HIP (non-gfx906): the two-pass scorer is CUDA/gfx906-only; nothing runs
 bool qsa_two_pass_on() {   // false; a set switch says once that it is not used here
     static two_pass::RequestStatus status(std::getenv("STRATA_SELECT_TWO_PASS"));
     return status.on("HIP");

@@ -47,6 +47,20 @@ bool gr_write_norm_rs_inject_gfx906(float* R, const float* bo, const float* inj_
 /// Stage Q4-13 (gfx906): fused on-the-fly RMSNorm + HC down (Q8_0 SoA64 or BF16) + SiLU -> lo16.
 bool gr_norm_down_silu_gfx906(const float* R, const float* rs, const float* w_norm, const void* w_down,
                               bool is_q8_soa64, uint16_t* lo16, int64_t T, void* stream);
+/// Stage Q4-17 (gfx906): direct SoA64 Q8_0 sdot4 HC prefill pipeline (+0 B VRAM).
+bool gr_hc_pf_i8_available();
+int64_t gr_hc_pf_i8_min_t();
+bool gr_norm_rs_inj_q8_gfx906(const float* R, const float* w_norm, const uint16_t* w_inj, float eps,
+                              float* rs, float* inj, void* xq_buf, int64_t T, void* stream);
+bool gr_write_norm_rs_inj_q8_gfx906(float* R, const float* bo, const float* inj_cur, int64_t inj_ld,
+                                    const float* w_norm_next, const uint16_t* w_inj_next, float eps,
+                                    float* rs, float* inj_next, void* xq_buf, int64_t T, void* stream);
+bool gr_down_silu_q8_gfx906(const void* xq_buf, const void* w_down_soa64, void* loq_buf,
+                            uint16_t* lo16_opt, int64_t T, void* stream);
+bool gr_upmix_q8_gfx906(const void* loq_buf, const void* w_up_soa64, const float* R, const float* rs,
+                        const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h,
+                        int64_t T, void* stream);
+bool gr_quant_lo16_to_q8_gfx906(const uint16_t* lo16, void* loq_buf, int64_t T, void* stream);
 #endif
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr,

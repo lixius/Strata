@@ -506,6 +506,38 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda
       ${_strata_gpu_include_directories})
     target_link_libraries(gfx906_dense_q8_gemm_parity PRIVATE ${_strata_gpu_runtime_target})
+
+    # Stage Q4-17: minimal standalone parity + microbench target for direct SoA64 Q8_0 sdot4 HC prefill
+    add_executable(gfx906_hc_prefill_i8_parity EXCLUDE_FROM_ALL
+      src/prefill/gfx906_hc_prefill_i8_parity.cu)
+    set_source_files_properties(src/prefill/gfx906_hc_prefill_i8_parity.cu PROPERTIES LANGUAGE HIP)
+    target_include_directories(gfx906_hc_prefill_i8_parity PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda
+      ${_strata_gpu_include_directories})
+    target_link_libraries(gfx906_hc_prefill_i8_parity PRIVATE ${_strata_gpu_runtime_target})
+
+    # Stage Q4-17 Step 2: minimal standalone parity + microbench target for exact 2-pass QSA prefill scorer
+    add_executable(gfx906_qsa_select_pf_parity EXCLUDE_FROM_ALL
+      src/kernels/cuda/gfx906_qsa_select_pf_parity.cu)
+    set_source_files_properties(src/kernels/cuda/gfx906_qsa_select_pf_parity.cu PROPERTIES LANGUAGE HIP)
+    target_include_directories(gfx906_qsa_select_pf_parity PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda
+      ${_strata_gpu_include_directories})
+    target_link_libraries(gfx906_qsa_select_pf_parity PRIVATE ${_strata_gpu_runtime_target})
+
+
+    # Stage Q4-17 Pillar A: minimal standalone parity + microbench target for Q5_K/Q6_K SoA64 MoE prefill GEMM
+    add_executable(gfx906_moe_prefill_parity EXCLUDE_FROM_ALL
+      src/kernels/gfx906_moe_prefill_parity.cu)
+    set_source_files_properties(src/kernels/gfx906_moe_prefill_parity.cu PROPERTIES LANGUAGE HIP)
+    target_include_directories(gfx906_moe_prefill_parity PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda
+      ${_strata_gpu_include_directories})
+    target_link_libraries(gfx906_moe_prefill_parity PRIVATE ${_strata_gpu_runtime_target})
   endif()
   target_include_directories(strata_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(strata_prefill PUBLIC strata_engine ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})

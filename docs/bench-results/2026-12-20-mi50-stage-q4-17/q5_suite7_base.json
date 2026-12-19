@@ -1,0 +1,96 @@
+{
+  "tag": "q5_suite7_base",
+  "cases": {
+    "code_py_greedy": {
+      "prompt_tokens": 45,
+      "completion_tokens": 512,
+      "wall_s": 1.786,
+      "pp_tps": 471.7,
+      "pp_ms": 95.4,
+      "dec_tps": 309.0,
+      "dec_ms": 1656.7,
+      "head_text": "```python \"\"\" Thread-safe LRU Cache with TTL (Time-To-Live) expiration.  Features: - LRU eviction when capacity is exceeded - Per-entry TTL ",
+      "has_alpha": false,
+      "has_beta": false,
+      "has_gamma": false
+    },
+    "json_edit_greedy": {
+      "prompt_tokens": 499,
+      "completion_tokens": 426,
+      "wall_s": 1.793,
+      "pp_tps": 755.4,
+      "pp_ms": 660.6,
+      "dec_tps": 388.2,
+      "dec_ms": 1097.3,
+      "head_text": "```json {\"tool\":\"write_file\",\"path\":\"/etc/strata.json\",\"content\":\"{\\n  \\\"service\\\": \\\"strata-mi50-gateway\\\",\\n  \\\"version\\\": \\\"2.5.0\\\",\\n  \\",
+      "has_alpha": false,
+      "has_beta": false,
+      "has_gamma": false
+    },
+    "think_math_greedy": {
+      "prompt_tokens": 55,
+      "completion_tokens": 512,
+      "wall_s": 1.599,
+      "pp_tps": 461.8,
+      "pp_ms": 119.1,
+      "dec_tps": 354.2,
+      "dec_ms": 1445.6,
+      "head_text": "We need n+2 | n^3 + 2n + 3.  Do polynomial division: n^3 + 2n + 3 divided by n+2.  n^3 + 2n + 3 = (n+2)(n^2 - 2n + 6) - 9.  Check: (n+2)(n^2",
+      "has_alpha": false,
+      "has_beta": false,
+      "has_gamma": false
+    },
+    "zh_prose_t07": {
+      "prompt_tokens": 62,
+      "completion_tokens": 320,
+      "wall_s": 2.022,
+      "pp_tps": 464.8,
+      "pp_ms": 133.4,
+      "dec_tps": 172.6,
+      "dec_ms": 1854.0,
+      "head_text": "针对 AMD Vega 20 (gfx906) 架构运行稀疏混合专家模型（Sparse Mixture-of-Experts, SMoE）大语言模型的分析，是一个涉及**硬件特性与算法模式深度博弈**的复杂问题。Vega 20 作为 CDNA 架构的前身（GCN 5.1 演进版）",
+      "has_alpha": false,
+      "has_beta": false,
+      "has_gamma": false
+    },
+    "agent_22k_t1_temp06": {
+      "prompt_tokens": 30038,
+      "completion_tokens": 512,
+      "wall_s": 15.017,
+      "pp_tps": 2304.2,
+      "pp_ms": 13036.1,
+      "dec_tps": 268.5,
+      "dec_ms": 1906.8,
+      "head_text": "The user wants me to locate the three CRITICAL_BUG markers, quote their exact alert/audit keys, and emit a concise JSON patch plan plus unif",
+      "has_alpha": true,
+      "has_beta": true,
+      "has_gamma": false
+    },
+    "agent_22k_t2_reuse": {
+      "prompt_tokens": 30136,
+      "completion_tokens": 512,
+      "wall_s": 2.552,
+      "pp_tps": 430.0,
+      "pp_ms": 237.2,
+      "dec_tps": 225.8,
+      "dec_ms": 2267.6,
+      "head_text": "The user wants a standalone Python verification script plus bash commands that check TelemetryRing_18, TokenBucket_54, wave64_sum_89, includ",
+      "has_alpha": true,
+      "has_beta": true,
+      "has_gamma": true
+    },
+    "agent_22k_t3_greedy": {
+      "prompt_tokens": 30112,
+      "completion_tokens": 512,
+      "wall_s": 14.895,
+      "pp_tps": 2284.8,
+      "pp_ms": 13179.2,
+      "dec_tps": 311.3,
+      "dec_ms": 1644.7,
+      "head_text": "## Bug Summaries  | Bug | Location | Key | Issue | |-----|----------|-----|-------| | **ALPHA** | `TelemetryRing_18` | `AGENT-ALPHA-4917` | ",
+      "has_alpha": true,
+      "has_beta": true,
+      "has_gamma": true
+    }
+  }
+}
