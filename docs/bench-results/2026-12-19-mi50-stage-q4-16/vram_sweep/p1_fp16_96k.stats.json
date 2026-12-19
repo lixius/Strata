@@ -1,0 +1,47 @@
+{
+  "n_reqs": 1,
+  "tot_tok": 8,
+  "tot_ms": 40,
+  "tot_acc": 5,
+  "tot_att": 12,
+  "tot_rnd": 3,
+  "agg_tok_s": 200.0,
+  "ms_rnd": 13.333,
+  "tok_rnd": 2.6667,
+  "acc_pct": 41.67,
+  "tot_prompt_read_tok": 25,
+  "tot_prompt_ms": 71,
+  "vram_free_mib": 1557,
+  "major_faults_lines": [
+    "strata serve: file tier I/O this request: the OS read 29755.4 MB from storage (52 major faults) for 26426.7 MB of expert reads"
+  ],
+  "kv_lines": [
+    "strata generate: KV streaming: 98304 of 524288 cells per QSA layer in VRAM, the K/V in 10.00 GiB of pinned RAM",
+    "strata prefill: HIP device 0 gfx906:sramecc+:xnack- - STRATA_HIP_PROMPT_F16=1: the prompt's 16-bit GEMMs run FP16 in and out (rocBLAS is tuned only for that on gfx103x; not bit-identical to the default)",
+    "PROFILE, ranked by routing frequency, no eviction.",
+    "strata serve: every expert is in the GPU cache (10240 of 10240): the CPU prefill share has nothing to take, so it is not armed by default (STRATA_PREFILL_CPU_SHARE=auto forces it)",
+    "strata serve: KV streaming: 100.00% of 2010 block reads hit VRAM, 0 misses (0.0 MiB read from RAM)"
+  ],
+  "yield_lines": [],
+  "error_lines": [],
+  "reqs": [
+    {
+      "prompt_tok": 25,
+      "reused_tok": 0,
+      "read_tok": 25,
+      "prompt_ms": 71,
+      "gen_tok": 8,
+      "gen_ms": 40,
+      "tok_s": 202.4,
+      "acc": 5,
+      "att": 12,
+      "rnd": 3,
+      "ms_rnd": 13.333
+    }
+  ],
+  "tag": "p1_fp16_96k",
+  "kv_mode": "fp16",
+  "kv_resident": 98304,
+  "parallel": 1,
+  "rc": 0
+}
