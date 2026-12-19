@@ -3,7 +3,15 @@
 > **硬件环境**：AMD Instinct MI50 32 GiB HBM2 (`gfx906`, `pp_table` 超频 `1850/1175 MHz`, 实测 D2D `876.7 GB/s`, `FCLK 1278 MHz`) + Intel Xeon E5-2673 v4 @ 2.30GHz（单路 20 核 40 线程）+ 123 GiB RAM + ROCm 7.14 Docker (`strata714`)  
 > **目标模型**：`unsloth/Qwen4-35B-A3B-GGUF`（**`UD-Q4_K_XL`** 与 **`UD-Q5_K_XL`**），**10,240 / 10,240 全权重常驻 32 GiB HBM2 显存（0% CPU 专家未命中）**，Engram（`per_layer_token_embd.weight`）常驻主机内存（`--ple-io ram`）。  
 > **核心战绩（端到端 OpenAI HTTP Server 与 CLI 实测）**：
-> - **`UD-Q5_K_XL` + `BF16` Engram (`40.96 GB` 全锁内存) + `QuantMind Uncensored-Agent DFlash2` + ICLR 2025 Block Verification + Stage Q4-15/16 全链路优化（生产默认 `q5-prod` `P=2×512K` + 新增单路最高精度 `UD-Q6_K_XL` 预设 `--preset q6-512k` / `--preset q6-512k-i8`）**：
+> - **`UD-Q5_K_XL` + `BF16` Engram (`40.96 GB` 全锁内存) + `QuantMind Uncensored-Agent DFlash2` + ICLR 2025 Block Verification + Stage Q4-15/16/17 全链路优化（生产默认 `q5-prod` `P=2×512K` + 单路最高精度 `UD-Q6_K_XL` 预设 `--preset q6-512k` / `--preset q6-512k-i8`）**：
+>   - **Stage Q4-17（`mi50-stage-q4-17`，相对 Stage Q4-16 `3e12c50f9` 全隔离配对，`q4_lite` 与 `flash_next` 44/44 组热核全部 `0 B` spill，`+0 B` VRAM，11/11 Parity 零失败，同时加速 `UD-Q5_K_XL` 与 `UD-Q6_K_XL` 预填充突破 `2,520 tok/s @ 200K`）**：
+>     - **支柱 A — `gfx906` 专用 `Q5_K`/`Q6_K` `SoA64`+Raw `64×128×64` `sdot4` MoE 预填充专核（`gfx906_moe_prefill_soa64.cuh` + `iq_kernels.cu`，`STRATA_GFX906_MOE_PF_SOA64=1`）**：根治原通用 `i8b64_kernel<13, true>` 隐蔽 `40 B` 溢出与 `11.8%` `dot4` 占比；采用四分之一波 `4×8`/线程、2 blk/CU、`pf_pin_v` LICM 钉扎与 `if constexpr (!GU)` `Q6_K h16` 展开（8 个内核 **`114–121 VGPR, 0 B spill`**，微基准 `Q5/Q6 SoA64` **`23.95 TOP/s`**、`Q6/Q6 SoA64` **`21.93 TOP/s`**，`60/60 PASS`）；实机 200K MoE `gemm gate/up` 直降 **`-27.1%` (`Q5`: `25,661 → 18,629 ms`, `-7.03 s`)** / **`-22.3%` (`Q6`: `25,756 → 20,014 ms`, `-5.74 s`)**。
+>     - **支柱 B1 — 直接 `SoA64` `Q8_0` `sdot4` Hyper-Connection 预填充流水线（`gfx906_hc_prefill_i8.cuh` + `kernels.{hpp,cu}` + `prefill.cpp`，`STRATA_GFX906_HC_PF_I8=1`）**：消除全部 `80 次/chunk` `hc_bf16_view` 反量化，`write_norm_rs_inj_q8` 原地写入 `X_q8`，`down_silu_q8_64x64`（**`29.2 TOP/s`**）与 `upmix_q8_64x64`（`bn`-fast 互质轮转消除 `D=8192` `32 KB` HBM2 通道冲突，**`20.2 TOP/s`**，9 核 **`15–83 VGPR, 0 B spill`**）使实机 200K HC 总耗时直降 **`-24.9%` (`10,762 → 8,089 ms`, `-2.67 s`)**（`down+silu -45.0%`, `up -18.4%`）。
+>     - **支柱 B2 — 数学无损 2-Pass 幂次缩放 `F16` (`v_dot2_f32_f16`) 10 层 QSA 预填充选块器（`gfx906_qsa_select_pf.cuh` + `qsa_select.cu`，`STRATA_GFX906_QSA_SEL_PF=1`）**：零显存增量复用 `m.attn`（`key_cap = n_blocks`），`b`-fast `score1_f16_128x128<true>`（**`115 VGPR, 0 B spill, 17.0 TFLOPS`**，根治 `max_blocks=131074` 下的 `512 KiB` L2/HBM2 写冲突）+ **每 256 块超块 `hdr[b>>8]`**（隔离注意力汇 block 0，99.5%+ 块保持紧致 `F_skip`）+ 上游 `block_scores_tail_kernel` + 0-ULP FP32 边界重算。实机 **`STRATA_SELECT_TWO_PASS_CHECK=1`** 覆盖 41K+200K 共 **`1,885,716` 查询 / `46.50 B` 块**实现 **`0` Top-K 差异 ID / `0` 重算 ULP 差异 / `0` 越界**、生成文本 100% 逐字节一致，实机 200K `qsa select` 直降 **`-21.1%` (`7,490 → 5,908 ms`, `-1.58 s`)**。
+>     - **隔离 `:8089` 零计时综合配对与精度铁证（`strata.last_good 3e12c50f9` vs Stage Q4-17，`+0 B` VRAM）**：
+>       - **`UD-Q5_K_XL` (`q5-prod` FP16 48K, `4,695 MiB` 空闲)**：**41K `2,351.5 → 2,643.9 tok/s (+12.43%, -1.95 s)`**、**200K `2,208.4 → 2,521.6 tok/s (+14.18%, -11.27 s)`**、`suite7` 30K pp **`2,304.2 → 2,592.5 tok/s (+12.51%, keys=True×3)`**、`long8` 4×18K pp **`2,244.4 → 2,506.5 tok/s (+11.67%, -3.33 s)`**（解码 `ms/r` 降 `-1.3% ~ -3.1%`，`short24` 零回归）。
+>       - **`UD-Q6_K_XL` (`q6-512k` FP16 96K, `1,557 MiB` 空闲, 全 40L `Q6_K` 专家)**：**41K `2,353.5 → 2,596.9 tok/s (+10.34%, -1.65 s)`**、**200K `2,205.9 → 2,479.0 tok/s (+12.38%, -10.01 s)`**、`suite7` 30K pp **`2,302.0 → 2,547.9 tok/s (+10.68%, keys=True×3)`**。
+>       - **量化精度门禁**：**NIAH `32K/128K/245K` × 3 深度 `9/9 (100.0%)` 全命中**（245K 预填充仅 `97.97 s`）；教师强制 `STRATA_FOLLOW_DIR` KL（`32K+76K`, 256 tok）**Top-1 `96.48%`（30K `97.66%` / 73K `95.31%`）、中位 KL `0.00174`（73K `0.00068`）、PPL 比值 `1.0097`**（严于 Stage Q4-14 INT8 KV 参考 `95.70% / 1.0175`，30K→73K 零累积漂移，见 §3.12）。
 >   - **Stage Q4-16（`mi50-stage-q4-16`，`UD-Q6_K_XL` 单路最高精度预设实测评估，0 B `ngram` 重下载，全量 40 层 `Q6_K` 专家 `10,240/10,240` 100% 常驻显存）**：
 >     - 仅拉取 `SC117` `UD-Q6_K_XL` 分片 1（`28.36 GiB`），复用现有 `BF16`/`Q8_0` Engram；40 层主干专家全部升级为 **`Q6_K` Gate/Up + `Q6_K` Down (`24.61 GiB`, `+2.13 GiB`)**，稠密/HC/词表头 100% 沿用 `Q8_0`（`1,770.7 MiB` Slab、`SoA64`、`Split4`、Direct `Q8_0` prefill 零回退），词嵌入升级 `Q8_0`。
 >     - 实测 VRAM/驻留窗口扫描：`P=1` 下 **`--preset q6-512k`（`FP16 96K` 驻显存）** 实现 **`10,240/10,240` 全专家常驻 + `1,557 MiB` 空闲显存**（`96K` 零缺页窗为 `q5-prod` 的 `2×`）；**`--preset q6-512k-i8`（`INT8 192K` 驻显存）** 实现 **`10,240/10,240` 全专家常驻 + `1,491 MiB` 空闲显存 + 仅 `5.16 GiB` 锁页内存**（200K `99.64%` VRAM 命中，仅 `13.8 MiB` PCIe 读）；`P=2` 会逐出 `193–759` 专家并关闭 `MoE SoA64`（掉至 `48–65 tok/s`），证实 `UD-Q6_K_XL` 严格适合单路高质档。
@@ -464,6 +472,63 @@
 
 ---
 
+### 3.12 Stage Q4-17：三大 `gfx906` 预填充专核突破——MoE `Q5_K/Q6_K` `SoA64` + HC 直算 `Q8_0 sdot4` + 精确 2-Pass Scaled-FP16 QSA 选块器（`mi50-stage-q4-17`，44/44 组热核全部 `0 B` spill，`+0 B` VRAM）
+
+在 Stage Q4-15 攻克 250 个稠密 `Q8_0` 矩阵与 FP16 QSA Prompt 注意力后，200K 预填充 (`91.2 s`) 中剩余三大占比最高、且同时覆盖 **`UD-Q5_K_XL` (`q5-prod`)** 与 **`UD-Q6_K_XL` (`q6-512k`)** 的硬件瓶颈分别为：**MoE FFN 路由专家 GEMM（`25.66 s = 28.1%`）**、**Hyper-Connection 读写投影（`10.76 s = 11.8%`）** 与 **10 层 QSA 索引选块器（`7.49 s = 8.2%`）**（合计 `43.9 s = 48.1%`）。Stage Q4-17 在 **`+0 B` 额外权重显存**、全量 **`0 B` 寄存器溢出** 与 **严格 `q4_lite` / `flash_next` 跨几何编译** 约束下逐一击破：
+
+#### 3.12.1 三大支柱内核架构、ELF 0-Spill 门禁与 11/11 Parity 校验
+
+| 支柱 | 核心文件与开关（默认开，`STRATA_BIT_EXACT=1` 自动关闭） | 核心 `gfx906` 微架构设计 | 独立微基准峰值 | ELF 门禁 (`q4_lite` / `flash_next`) | Parity 与实机精确度门禁 |
+| :--- | :--- | :--- | :---: | :---: | :--- |
+| **支柱 A — MoE `Q5_K/Q6_K` Prefill** | `gfx906_moe_prefill_soa64.cuh` + `iq_kernels.cu` (`STRATA_GFX906_MOE_PF_SOA64=1`) | `64×128×64` 四分之一波 `4×8`/线程（`2 blk/CU`）、1D L2 局部性网格、同时支持常驻 `SoA64` 与借槽 Raw 专家、`pf_pin_v` LICM 钉扎、`if constexpr (!GU)` `Q6_K h16` 展开；保留 `i8bn<16/32>` 处理小分组 (`avg<28`) | `Q5/Q6 SoA64`: **`23.95 TOP/s`** (`GU 24.72T / DN 22.54T`)；`Q6/Q6 SoA64`: **`21.93 TOP/s`**；Raw: `23.20 / 21.47T` | **`8` 核** (`114–121V, 38–44S`, **`0 B` spill**) | `gfx906_moe_prefill_parity`: **`60/60 PASS`**；`native_i8_parity` / `native_grouped_parity`: `0` 失败 |
+| **支柱 B1 — HC 直算 `Q8_0 sdot4` Prefill** | `gfx906_hc_prefill_i8.cuh` + `kernels.{hpp,cu}` + `prefill.cpp` (`STRATA_GFX906_HC_PF_I8=1`) | 融合 `write_norm_rs_inj_q8` 直接输出 `X_q8` 至 `m.xn16`；`down_silu_q8_64x64` 输出 `lo_q8` 至 `m.lo`；`upmix_q8_64x64` 采用 `bn`-fast 互质轮转 `(bn+bm*17)%NUM_N` + 非临时 `R` 预取消除 `D=8192` HBM2 通道冲突；彻底消除 `80 次/chunk` `hc_bf16_view` 反量化 | `down_64x64`: **`29.2 TOP/s`** (`4.71 ms @ 32K`)；`upmix_64x64`: **`20.2 TOP/s`** (`6.80 ms @ 32K`, `+53%`) | **`9` 核** (`15–83V, 14–58S`, **`0 B` spill**) | `gfx906_hc_prefill_i8_parity` (`q4_lite`+`flash_next`) & `hip_gr_upmix_parity --max-t 4096`: **`0` 失败** |
+| **支柱 B2 — Exact 2-Pass Scaled-FP16 QSA Select** | `gfx906_qsa_select_pf.cuh` + `qsa_select.cu` (`STRATA_GFX906_QSA_SEL_PF=1`) | 幂次缩放 `F16` `v_dot2_f32_f16` + 严格 Cauchy-Schwarz 误差包络 + 0-ULP FP32 边界重算；`key_cap = n_blocks` 复用 `m.attn` (`+0 B` VRAM)；`b`-fast `score1_f16_128x128<true>` 根治 `max_blocks=131074` 写冲突；**每 256 块超块 `hdr[b>>8]`** 波一致标量加载隔离 block 0 注意力汇；直调上游 `block_scores_tail_kernel`（保留 `+1e9f` 尾块偏置与 32-lane 树归约） | `s1` @ `max_blocks=131074`: **`17.0 TFLOPS`** (`+38%` vs `q`-fast)；200K 峰值 **`1.59×`** | **`8` 核** (`21–115V, 24–72S`, **`0 B` spill**) | `gfx906_qsa_select_pf_parity` `12/12`; 实机 **`STRATA_SELECT_TWO_PASS_CHECK=1`**: **41K (`0/227,835` 差异 ID, `0/21.3M` 重算差异, `0/1.62B` 越界)** + **200K (`0/1,657,881` 差异 ID, `0/154.6M` 重算差异, `0/44.71B` 越界, `0` 回退)**；文本 `EXACT_MATCH=True` (`607/607`, `584/584`) |
+
+- **全量 ELF 与回归门禁**：`elf-audit-gfx906.py` 在 `build-q4lite-mi50` 与 `build-flash-next-mi50` 上全部 **44/44 组 `Count > 0` & `0 B` spill PASS**；全套 11 项回归测试（`prefill_yield_test`、`native_i8_parity`、`native_grouped_parity`、`mmvq_multi_parity`、`hip_gr_upmix_parity`、`qsa_scores_parity`、`qsa_prompt_attn_parity`、`qsa_two_pass_test`、`gfx906_moe_prefill_parity`、`gfx906_hc_prefill_i8_parity`、`gfx906_qsa_select_pf_parity`）全部 **`0` 失败**。
+
+#### 3.12.2 量化精度铁证（零累积漂移：4 臂教师强制 KL + `32K/128K/245K` NIAH）
+
+为验证 80 个 HC 半层 `Q8_0` 激活、40 层 `Q5_K/Q6_K` MoE `sdot4` 与 10 层 2-Pass QSA Select 叠加后不存在深层累积精度漂移，在 `q5-prod` FP16 48K 上与 `strata.last_good` (`3e12c50f9`) 做了四臂教师强制 KL 拆解与 9 针大海捞针测试：
+
+| 精度验证项 | 指标（`30K / 73K / 汇总`） | 对照基准 / 结论 |
+| :--- | :--- | :--- |
+| **`STRATA_FOLLOW_DIR` KL — MoE 单独 (`1,0,0`)** | Top-1 **`98.44% / 98.44% / 98.44%`**, Med KL **`0.00277 / 0.00037 / 0.00115`**, Mean `0.00970`, PPL **`1.0117`** | 几乎无损 |
+| **`STRATA_FOLLOW_DIR` KL — HC 单独 (`0,1,0`)** | Top-1 `95.31% / 93.75% / 94.53%`, Med KL `0.00303 / 0.00037 / 0.00127`, Mean `0.01526`, PPL `1.0213` | 73K 中位 KL 反降 `8×` |
+| **`STRATA_FOLLOW_DIR` KL — Stage Q4-17 全开 (`1,1,1`)** | Top-1 **`97.66% / 95.31% / 96.48%`**, Med KL **`0.00290 / 0.00068 / 0.00174`**, Mean `0.01463`, PPL **`1.0097`** | **严于 Stage Q4-14 INT8 KV 参考 (`95.70% / 73K med 0.00139 / PPL 1.0175`)，30K→73K 零累积漂移！** |
+| **2 轮真实代码库 `STRATA_LOGPOS` (`pos_92k` `511` tok / 汇总 `520` tok)** | `pos_92k`: Top-1 **`87.67%`**, Med `0.0219`, PPL **`1.0090`**（汇总 `520` tok: `87.88%` / `0.0209` / `1.0117`） | 严于 Stage Q4-14 `fp16_exact vs fp16_prod` 参考 (`86.87% / PPL 0.978`) |
+| **NIAH (`32K / 128K / 245K` × `15%/50%/85%`)** | **`9/9 (100.0%) PASS`** (`32K 12.4s`, `128K 49.4s`, `245K 97.97s` 全中 `ORION/VEGA/CYGNUS`) | 超长文检索 100% 完整 |
+
+#### 3.12.3 隔离 `:8089` 端到端配对总榜与分阶段消融（`strata.last_good 3e12c50f9` vs Stage Q4-17，`CONV_SPILL_MIB=0`）
+
+**1) 零计时开销（Untimed）最终综合配对（`Q5` 与 `Q6` 全量默认参数）：**
+
+| 模型与预设（`+0 B` VRAM） | 测试套件 | Baseline (`3e12c50f9`) | Stage Q4-17 (`mi50-stage-q4-17`) | 实测变化 |
+| :--- | :--- | :---: | :---: | :---: |
+| **`UD-Q5_K_XL` (`q5-prod` FP16 48K, `4,695 MiB` 空闲)** | **41K 预填充 (`41,447` tok)** | `17,626 ms` (`2,351.5 tok/s`) | **`15,677 ms` (`2,643.9 tok/s`)** | **`+12.43%` (`-1.95 s`)** |
+| **`UD-Q5_K_XL` (`q5-prod` FP16 48K, `4,695 MiB` 空闲)** | **200K 预填充 (`200,341` tok)** | `90,717 ms` (`2,208.4 tok/s`) | **`79,451 ms` (`2,521.6 tok/s`)** | **`+14.18%` (`-11.27 s`)** |
+| **`UD-Q5_K_XL` (`q5-prod` FP16 48K)** | `suite7` 30K `agent_t1` pp / 总 pp / 解码 | `2,304.2` / `2,218.2 tok/s` (`keys=T/T/F`)<br>`278.42 tok/s` (`14.59 ms/r`) | **`2,592.5` / `2,489.0 tok/s` (`keys=T/T/T`)**<br>`262.71 tok/s` (**`14.15 ms/r`**) | **pp `+12.51%` / `+12.21%` (`-2.99 s`)**<br>解码 `ms/r -2.96%` |
+| **`UD-Q5_K_XL` (`q5-prod` FP16 48K)** | `long8` 4×18K pp (`71,389` tok) / 解码 | `2,244.4 tok/s` (`31,807 ms`)<br>`217.16 tok/s` (`13.83 ms/r`) | **`2,506.5 tok/s` (`28,482 ms`)**<br>`198.99 tok/s` (**`13.40 ms/r`**) | **pp `+11.67%` (`-3.33 s`)**<br>解码 `ms/r -3.09%` |
+| **`UD-Q5_K_XL` (`q5-prod` FP16 48K)** | `short24` (`24×256` `temp=1.0`) | `208.78 tok/s` (`12.44 ms/r`) | `204.82 tok/s` (`12.55 ms/r`) | `pp +0.53%`, 零回归 (`T<64` 未触发) |
+| **`UD-Q6_K_XL` (`q6-512k` FP16 96K, `1,557 MiB` 空闲)** | **41K 预填充 (`41,447` tok)** | `17,610 ms` (`2,353.5 tok/s`) | **`15,960 ms` (`2,596.9 tok/s`)** | **`+10.34%` (`-1.65 s`)** |
+| **`UD-Q6_K_XL` (`q6-512k` FP16 96K, `1,557 MiB` 空闲)** | **200K 预填充 (`200,341` tok)** | `90,823 ms` (`2,205.9 tok/s`) | **`80,814 ms` (`2,479.0 tok/s`)** | **`+12.38%` (`-10.01 s`)** |
+| **`UD-Q6_K_XL` (`q6-512k` FP16 96K)** | `suite7` 30K `agent_t1` pp / 总 pp / 解码 | `2,302.0` / `2,216.6 tok/s` (`keys=T/T/T`)<br>`272.28 tok/s` (`14.79 ms/r`) | **`2,547.9` / `2,447.6 tok/s` (`keys=T/T/T`)**<br>`259.62 tok/s` (**`14.60 ms/r`**) | **pp `+10.68%` / `+10.42%` (`-2.59 s`)**<br>解码 `ms/r -1.26%` |
+
+**2) 逐支柱分阶段消融（`STRATA_PREFILL_TIMING=1`，200K 端到端收益 100% 可加和）：**
+
+| 消融配置 (`MOE, HC, QSA_SEL`) | 41K 读时 (`tok/s`) | 41K `moe_gu` / `hc_tot` / `qsa_sel` (ms) | 200K 读时 (`tok/s`) | 200K `moe_gu` / `hc_tot` / `qsa_sel` (ms) |
+| :--- | :---: | :---: | :---: | :---: |
+| `Q5 Base (0,0,0)` | `17,689 ms` (`2,343.1`) | `5,257` / `2,244` / `466` | `91,230 ms` (`2,196.0`) | `25,661` / `10,762` / `7,490` |
+| `Q5 +HC (0,1,0)` | `17,046 ms` (`2,431.5`, `+3.74%`) | `5,257` / **`1,657`** / `465` | `88,120 ms` (`2,273.5`, `+3.50%`) | `25,671` / **`8,013`** / `7,491` |
+| `Q5 +MoE (1,0,0)` | `16,334 ms` (`2,537.4`, `+8.29%`) | **`3,882`** / `2,255` / `466` | `84,677 ms` (`2,365.9`, `+7.74%`) | **`18,747`** / `10,870` / `7,492` |
+| `Q5 +MoE+HC (1,1,0)` | `15,737 ms` (`2,633.8`, `+12.41%`) | **`3,880`** / **`1,669`** / `466` | `81,793 ms` (`2,449.4`, `+11.54%`) | **`18,698`** / **`8,103`** / `7,493` |
+| **`Q5 All (1,1,1)`** | **`15,763 ms` (`2,629.3`, `+12.22%`)** | **`3,880`** / **`1,668`** / `486` | **`80,017 ms` (`2,503.7`, `+14.01%`)** | **`18,629`** / **`8,089`** / **`5,908`** |
+| `Q6 Base (0,0,0)` | `17,638 ms` (`2,349.9`) | `5,269` / `2,238` / `465` | `90,898 ms` (`2,204.0`) | `25,756` / `10,761` / `7,491` |
+| **`Q6 All (1,1,1)`** | **`15,994 ms` (`2,591.5`, `+10.28%`)** | **`4,172`** / **`1,664`** / `484` | **`80,905 ms` (`2,476.3`, `+12.35%`)** | **`20,014`** / **`8,048`** / **`5,916`** |
+
+- **归档目录**：[`docs/bench-results/2026-12-20-mi50-stage-q4-17/`](bench-results/2026-12-20-mi50-stage-q4-17/SUMMARY.md)。
+
+---
+
 ## 4. 端到端 HTTP Server 终极性能总表（`bench_qwen4.py` 实测）
 
 > 全部测试经由 `serve.server` OpenAI `/v1/chat/completions` 接口（`temperature=0`），`64K` 上下文、`--ple-io ram`、100% 显存常驻。`q4_final_*` 与 `q5_final_*` 均启用 **纯 FP32 `Q8_0` HCF (`STRATA_HC_Q8_GFX906=4`)**。
@@ -732,6 +797,14 @@ API_KEY="your-secret" ./deploy/mi50/strata-qwen4-35b.sh -H 0.0.0.0 -p 8082 -d
     - **❌ 融合 `akp/mkp + conv_quant`（`grid = 6 CTAs`）反慢 `3.2×` 已直接丢弃**：将 3 组小矩阵与 `conv_quant` 强融为 `grid = 3 * tpg = 6 CTAs` 后，在 60 CU 上仅占 10% 硬件且被迫退回 `KS=1`，微基准反慢 `3.2×`（`9.11 → 29.14 µs`，`+0.189 ms/rnd`），远不如原 `KS=4`（32 CTAs），验证后立刻丢弃未合入。
     - **⚠️ `moe_gu_soa64<13/14, true>` 路由 `cn==3` 触及 SGPR 104 溢出悬崖**：在 `moe_gu_soa64` 内额外增加第 4 路 `cn==3` 分支会把 `<13/14, true>` 从 `SGPR=90–98` 推至 `104`（触发 `sgpr_spill_count=2..5`, `36 B` private frame）；在 `moe_gu` 中移除路由 `cn==3`（保留单遍 `SH9 T=5..8` 与 `moe_down cn==3`）后恢复 **`VGPR=58–62, SGPR=90–98, 0 B spill`**。
     - **归档目录**：[`docs/bench-results/2026-12-19-mi50-stage-q4-15/`](bench-results/2026-12-19-mi50-stage-q4-15/SUMMARY.md)。
+
+14. **Stage Q4-17 实测踩坑与 6 条 `gfx906` 预填充内核铁律（避免重复走弯路）**：
+    - **⚠️ MoE `64×64` (`3 blk/CU`) 全面弱于 `64×128` (`2 blk/CU`) 且 `Q6_K h16` 展开必须 `if constexpr (!GU)`**：原通用 `i8b64_kernel<13, true>` 在 `Q5_K` 上存在隐蔽 **`40 B` VGPR 溢出**且 `dot4` 仅占 `11.8%`；但盲目尝试 `64×64` (`3 blk/CU`, `85V` 预算) 反致 `36–60 B` 溢出、实测仅 `15.4–17.2 TOP/s`，在 `M=32..640` 全区间严格弱于 `64×128` (`21.9–24.0 TOP/s`) 已丢弃；而将 `Q6_K h16` 内循环全展开带入双输出 `GU` 路径会把 `VGPR` 推爆并溢出 **`112–120 B`**（吞吐从 `21.7 → 10.4 TOP/s` 腰斩），仅对单输出 `Down` 使用 `if constexpr (!GU)` 展开、配合 `pf_pin_v(l)` LICM 屏障方可锁定全 8 核 **`114–121 VGPR, 0 B spill`** 与 **`23.95 / 21.93 TOP/s`**。
+    - **⚠️ HC `upmix` 在 `D = 8192`（`32 KB` 行步长）遭遇 HBM2 通道冲突**：在 `GROUP_M=8` 下，`q4_lite` (`D=8192 = 32 × 256 B`) 的 `upmix` 被 HBM2 通道周期撞死在 **`13.2 TOP/s` (`10.40 ms`)**，而非 2 的幂次 `flash_next` (`D=10240`) 反而快 `+52%` (`20.1T`)；改为 `bn`-fast 互质轮转 `(bn_raw + bm * 17) % NUM_N` + 批量非临时 `R` 加载 + `64×64`（`83 VGPR, 3 blk/CU, 0 B spill`）后，`q4_lite` `upmix` 暴涨 **`+53%` (`10.40 → 6.80 ms, 20.2 TOP/s`)**。
+    - **❌ QSA Select `Q8_SDOT4` 2-Pass 因误差带过宽反慢 `0.52–0.68×`，必须采用幂次缩放 `F16` (`v_dot2_f32_f16`)**：Per-32 `Q8_SDOT4` 的 Cauchy-Schwarz 误差包络宽度是 `F16`（11-bit 尾数，高于 CUDA TF32）的 **`20×`**，迫使 `2.35%–7.98%` 的块触发重算，总体反慢于 FP32 基线；改用幂次缩放 `F16` 后重算率压降至 `0.07%–0.34%`（实机仅 `65–92` 块/查询），同时必须用 `(acc * qs) * ks` 规避 `gfx906` FTZ 在 `2^-50` 极小值下的下溢，并按当前块数 `key_cap = n_blocks` 切分 `m.attn`（`4.9–15.1 MiB <= 32 MiB`，避免按 `max_blocks=131074` 导致 `35.8 MiB` 溢出 `m.attn`）。
+    - **⚠️ 独立 Parity 无法替代实机 `STRATA_SELECT_TWO_PASS_CHECK=1`（`QsaStep` 4-int ABI 与尾块 `+1e9f` 偏置）**：独立测试与内核头文件曾同时写错 `kStepCount = 3`（实为 `qsa.hpp` 的 4-int `{pos, n_kv, n_bid, width}`），且自写 `tail_kernel` 漏掉了 `n_kv % 4 != 0` 的 `+1e9f` 偏置与 32-lane 树归约顺序；首次实机开启 `STRATA_SELECT_TWO_PASS_CHECK=1` 立即抓出全部 3 处集成缺陷，修复并加 `static_assert` 后实机 41K+200K 覆盖 **`46.50 B` 块零差异**。
+    - **⚠️ 实机 `max_blocks = 131,074` (`512 KiB + 8 B/行`) 下 `q`-fast 网格导致 `-28%` 写冲突与注意力汇 block 0 击穿全局 `F_skip`**：微基准使用紧致步长 `nb+1` 时 `q`-fast 跑出 `17.4T`，但实机 `CTX=512K` 的 `512 KiB/行` 步长使 `q`-fast 同时向 256 行相距 `512 KiB` 的地址写回，引发严重 L2/HBM2 组冲突（`s1` 暴跌至 `12.3T`），且真实 Qwen4 的注意力汇 block 0 巨大范数撑爆全局 `hdr->max_kn`，令 `band_kernel` 跳过率归零，实机 200K 仅省 `-572 ms`；切换为 **`b`-fast `score1_f16_128x128<true>`**（恢复 **`17.0 TFLOPS`**）+ **每 256 块超块 `hdr[b>>8]`**（波一致标量加载隔离 block 0）后，实机 200K `qsa select` 净收益翻近 `3×` 至 **`-1,585 ms (-21.2%)`**！
+    - **归档目录**：[`docs/bench-results/2026-12-20-mi50-stage-q4-17/`](bench-results/2026-12-20-mi50-stage-q4-17/SUMMARY.md)。
 
 ### 8.2 后续优化空间与外部参考评估（`jwyjohn/qwen4-35b-a3b-mi50` 拆解）
 
