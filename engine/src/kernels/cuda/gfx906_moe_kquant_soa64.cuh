@@ -50,6 +50,15 @@ static std::atomic<bool>     g_host_has_loan{false};
 static inline bool host_active() noexcept {
     return g_host_lo.load(std::memory_order_relaxed) < g_host_hi.load(std::memory_order_relaxed);
 }
+static inline bool sh9_t8_enabled() noexcept {
+    static const bool on = [] {
+        const char* be = std::getenv("STRATA_BIT_EXACT");
+        if (be && be[0] == '1' && be[1] == '\0') return false;
+        const char* v = std::getenv("STRATA_MOE_SOA64_SH9_T8");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    return on;
+}
 static inline bool host_contains(const void* p) noexcept {
     const uint64_t a = (uint64_t) (uintptr_t) p;
     const uint64_t lo = g_host_lo.load(std::memory_order_relaxed);
@@ -538,13 +547,16 @@ __device__ __forceinline__ void q6k_soa64_dot(
 }
 
 // SH9 SoA16 Q8_0 dot product without dynamic LDS (16-lane uniform global loads -> 100% L1 hit).
+// Branchless clamped offset `(EXACT || j < cn) ? j * row_b : 0` + mid-token sched_barrier(0) eliminates
+// per-token s_and_saveexec SGPR pairs and 8-token live hoisting (keeps moe_gu_soa64 <= 100 SGPR, 0 B spill!).
 template <int NTC, bool EXACT>
 __device__ __forceinline__ void sh9_soa16_dot_nol(
     GPtr rbase, int n_kt, GPtr x_base, int xb, int cn, int l, int k4, float (&acc)[NTC]) {
 #pragma unroll
     for (int j = 0; j < NTC; ++j) acc[j] = 0.0f;
-    const uint32_t l2  = (uint32_t) l * 2u;
-    const uint32_t l16 = (uint32_t) l * 16u;
+    const uint32_t l2    = (uint32_t) l * 2u;
+    const uint32_t l16   = (uint32_t) l * 16u;
+    const uint32_t row_b = (uint32_t) xb * 36u;
 #pragma nounroll
     for (int kt = 0; kt < n_kt; ++kt) {
         GPtr tp = rbase + (size_t) kt * 2176u;
@@ -552,24 +564,26 @@ __device__ __forceinline__ void sh9_soa16_dot_nol(
         const u32x4a16 w0 = g_nt_u4(tp, 128u + l16);
         const u32x4a16 w1 = g_nt_u4(tp, 1152u + l16);
         const uint32_t kb_off = (uint32_t) ((kt << 2) + k4) * 36u;
+        __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
         for (int j = 0; j < NTC; ++j) {
-            if (EXACT || j < cn) {
-                GPtr xp = x_base + (size_t) j * (size_t) xb * 36u;
-                const uint32_t ds_raw = g_ld_u32(xp, kb_off);
-                const float xd = __half2float(__ushort_as_half((uint16_t) (ds_raw & 0xFFFFu)));
-                const u32x4a4 x0 = g_ld_u4a4(xp, kb_off + 4u);
-                const u32x4a4 x1 = g_ld_u4a4(xp, kb_off + 20u);
-                int s0 = dp4a((int) w0[0], (int) x0[0], 0);
-                s0 = dp4a((int) w0[1], (int) x0[1], s0);
-                s0 = dp4a((int) w0[2], (int) x0[2], s0);
-                s0 = dp4a((int) w0[3], (int) x0[3], s0);
-                s0 = dp4a((int) w1[0], (int) x1[0], s0);
-                s0 = dp4a((int) w1[1], (int) x1[1], s0);
-                s0 = dp4a((int) w1[2], (int) x1[2], s0);
-                s0 = dp4a((int) w1[3], (int) x1[3], s0);
-                acc[j] = fmaf(wd * xd, (float) s0, acc[j]);
+            if constexpr (NTC > 4) {
+                if (j == 4) __builtin_amdgcn_sched_barrier(0);
             }
+            const uint32_t x_off = kb_off + ((EXACT || j < cn) ? (uint32_t) j * row_b : 0u);
+            const uint32_t ds_raw = g_ld_u32(x_base, x_off);
+            const float xd = __half2float(__ushort_as_half((uint16_t) (ds_raw & 0xFFFFu)));
+            const u32x4a4 x0 = g_ld_u4a4(x_base, x_off + 4u);
+            const u32x4a4 x1 = g_ld_u4a4(x_base, x_off + 20u);
+            int s0 = dp4a((int) w0[0], (int) x0[0], 0);
+            s0 = dp4a((int) w0[1], (int) x0[1], s0);
+            s0 = dp4a((int) w0[2], (int) x0[2], s0);
+            s0 = dp4a((int) w0[3], (int) x0[3], s0);
+            s0 = dp4a((int) w1[0], (int) x1[0], s0);
+            s0 = dp4a((int) w1[1], (int) x1[1], s0);
+            s0 = dp4a((int) w1[2], (int) x1[2], s0);
+            s0 = dp4a((int) w1[3], (int) x1[3], s0);
+            acc[j] = fmaf(wd * xd, (float) s0, acc[j]);
         }
     }
 #pragma unroll
@@ -607,7 +621,7 @@ __device__ __forceinline__ float wave32_max_dpp(float v, int l) {
 }
 
 // ============================================================================
-// Gate+Up + SwiGLU + q8_1 fused kernel (512 threads = 8 waves, KS_SIDE=4, NTC_MAX=4)
+// Gate+Up + SwiGLU + q8_1 fused kernel (512 threads = 8 waves, KS_SIDE=4, NTC_MAX=4; SH9 single-pass <= 8)
 // Grid: (n_ff / 64, SH9 ? (cap_groups + 1) : cap_groups)
 // ============================================================================
 template <int TG, bool SH9>
@@ -617,10 +631,13 @@ gfx906_moe_gu_soa64_kernel(
     const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
     const block_q8_1* __restrict__ xq, NativeExpertLayout L, block_q8_1* __restrict__ hq,
     const uint8_t* __restrict__ sh_gate = nullptr, const uint8_t* __restrict__ sh_up = nullptr,
-    block_q8_1* __restrict__ sh_hq = nullptr, int sh_ntok = 0) {
+    block_q8_1* __restrict__ sh_hq = nullptr, int sh_ntok_packed = 0) {
     constexpr int NTC_MAX = 4;
     constexpr int KS_SIDE = 4;
-    __shared__ float s_part[8][NTC_MAX][64];
+    __shared__ union {
+        float r[8][NTC_MAX][64];   // 8,192 B (routed path)
+        float sh[2][8][64];        // 4,096 B (SH9 single-pass T<=8 path, +0 B LDS)
+    } s_part;
 
     const int tid  = (int) threadIdx.x;
     const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
@@ -630,6 +647,8 @@ gfx906_moe_gu_soa64_kernel(
 
     if constexpr (SH9) {
         if (blockIdx.y == 0) {
+            const int sh_ntok = sh_ntok_packed & 0xFF;
+            const int sh_step = (sh_ntok_packed & 0x100) ? 8 : 4;
             const int xb   = (int) (L.n_embd >> 5);
             const int n_kt = xb >> 2;
             const int side = wave >> 2;          // 0 = gate, 1 = up
@@ -639,8 +658,8 @@ gfx906_moe_gu_soa64_kernel(
             const int rt16 = rt * 4 + sub;
             GPtr rbase = uniform_gptr((side ? sh_up : sh_gate) + (size_t) rt16 * (size_t) n_kt * 2176u);
 
-            for (int c0 = 0; c0 < sh_ntok; c0 += NTC_MAX) {
-                const int cn = min(NTC_MAX, sh_ntok - c0);
+            for (int c0 = 0; c0 < sh_ntok; c0 += sh_step) {
+                const int cn = min(sh_step, sh_ntok - c0);
                 if (c0 > 0) __syncthreads();
                 GPtr x_base = uniform_gptr(reinterpret_cast<const uint8_t*>(xq + (size_t) c0 * (size_t) xb));
                 auto run_sh = [&](auto ntc_t, auto exact_t) {
@@ -651,17 +670,18 @@ gfx906_moe_gu_soa64_kernel(
                     if (k4 == 0) {
 #pragma unroll
                         for (int j = 0; j < NTC; ++j) {
-                            if (EX || j < cn) s_part[side][j][(sub << 4) + r] = acc[j];
+                            if (EX || j < cn) s_part.sh[side][j][(sub << 4) + r] = acc[j];
                         }
                     }
                 };
                 if (cn == 1)      run_sh(std::integral_constant<int, 1>{}, std::true_type{});
                 else if (cn == 2) run_sh(std::integral_constant<int, 2>{}, std::true_type{});
-                else              run_sh(std::integral_constant<int, 4>{}, std::false_type{});
+                else if (cn <= 4) run_sh(std::integral_constant<int, 4>{}, std::false_type{});
+                else              run_sh(std::integral_constant<int, 8>{}, std::false_type{});
                 __syncthreads();
                 if (wave < cn) {
-                    const float gv = s_part[0][wave][l];
-                    const float uv = s_part[1][wave][l];
+                    const float gv = s_part.sh[0][wave][l];
+                    const float uv = s_part.sh[1][wave][l];
                     const float xi = __fmul_rn(__fdividef(gv, __fadd_rn(1.0f, __expf(-gv))), uv);
                     const float amax = wave32_max_dpp(fabsf(xi), l);
                     const float sum  = wave32_sum_dpp(xi, l);
@@ -675,7 +695,7 @@ gfx906_moe_gu_soa64_kernel(
             return;
         }
     } else {
-        (void) sh_gate; (void) sh_up; (void) sh_hq; (void) sh_ntok;
+        (void) sh_gate; (void) sh_up; (void) sh_hq; (void) sh_ntok_packed;
     }
 
     const int g = SH9 ? ((int) blockIdx.y - 1) : (int) blockIdx.y;
@@ -707,7 +727,7 @@ gfx906_moe_gu_soa64_kernel(
                 q6k_soa64_dot<NTC, EX>(tile_base, kb0, kb1, nb, xq, nb * 8, ent_tok + c0, cn, l, acc);
 #pragma unroll
             for (int j = 0; j < NTC; ++j) {
-                if (EX || j < cn) s_part[wave][j][l] = acc[j];
+                if (EX || j < cn) s_part.r[wave][j][l] = acc[j];
             }
         };
         if (cn == 1)      run(std::integral_constant<int, 1>{}, std::true_type{});
@@ -718,8 +738,8 @@ gfx906_moe_gu_soa64_kernel(
             float gv = 0.0f, uv = 0.0f;
 #pragma unroll
             for (int k = 0; k < KS_SIDE; ++k) {
-                gv += s_part[k][wave][l];
-                uv += s_part[KS_SIDE + k][wave][l];
+                gv += s_part.r[k][wave][l];
+                uv += s_part.r[KS_SIDE + k][wave][l];
             }
             const float xi = __fmul_rn(__fdividef(gv, __fadd_rn(1.0f, __expf(-gv))), uv);
             const float amax = wave32_max_dpp(fabsf(xi), l);
@@ -734,7 +754,7 @@ gfx906_moe_gu_soa64_kernel(
 }
 
 // ============================================================================
-// Down projection kernel (128 threads = 2 waves, NTC_MAX=4)
+// Down projection kernel (128 threads = 2 waves, NTC_MAX=4; SH9 single-pass <= 8)
 // Grid: (n_embd / 64, SH9 ? (cap_groups + 1) : cap_groups)
 // ============================================================================
 template <int TD, bool SH9>
@@ -744,7 +764,7 @@ gfx906_moe_down_soa64_kernel(
     const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
     const block_q8_1* __restrict__ hq, NativeExpertLayout L, float* __restrict__ out,
     const uint8_t* __restrict__ sh_down = nullptr, const block_q8_1* __restrict__ sh_hq = nullptr,
-    float* __restrict__ sh_out = nullptr, int sh_ntok = 0) {
+    float* __restrict__ sh_out = nullptr, int sh_ntok_packed = 0) {
     constexpr int NTC_MAX = 4;
     __shared__ float s_part[NTC_MAX][64];
 
@@ -756,6 +776,8 @@ gfx906_moe_down_soa64_kernel(
 
     if constexpr (SH9) {
         if (blockIdx.y == 0) {
+            const int sh_ntok = sh_ntok_packed & 0xFF;
+            const int sh_step = (sh_ntok_packed & 0x100) ? 8 : 4;
             const int n_kt = hb >> 2;
             const int r    = l & 15;
             const int k4   = l >> 4;
@@ -763,8 +785,8 @@ gfx906_moe_down_soa64_kernel(
                 const int rt16 = rt * 4 + wave * 2 + sub;
                 const int row  = (rt16 << 4) + r;
                 GPtr rbase = uniform_gptr(sh_down + (size_t) rt16 * (size_t) n_kt * 2176u);
-                for (int c0 = 0; c0 < sh_ntok; c0 += NTC_MAX) {
-                    const int cn = min(NTC_MAX, sh_ntok - c0);
+                for (int c0 = 0; c0 < sh_ntok; c0 += sh_step) {
+                    const int cn = min(sh_step, sh_ntok - c0);
                     GPtr x_base = uniform_gptr(reinterpret_cast<const uint8_t*>(sh_hq + (size_t) c0 * (size_t) hb));
                     auto run_sh = [&](auto ntc_t, auto exact_t) {
                         constexpr int NTC = decltype(ntc_t)::value;
@@ -780,13 +802,14 @@ gfx906_moe_down_soa64_kernel(
                     };
                     if (cn == 1)      run_sh(std::integral_constant<int, 1>{}, std::true_type{});
                     else if (cn == 2) run_sh(std::integral_constant<int, 2>{}, std::true_type{});
-                    else              run_sh(std::integral_constant<int, 4>{}, std::false_type{});
+                    else if (cn <= 4) run_sh(std::integral_constant<int, 4>{}, std::false_type{});
+                    else              run_sh(std::integral_constant<int, 8>{}, std::false_type{});
                 }
             }
             return;
         }
     } else {
-        (void) sh_down; (void) sh_hq; (void) sh_out; (void) sh_ntok;
+        (void) sh_down; (void) sh_hq; (void) sh_out; (void) sh_ntok_packed;
     }
 
     const int g = SH9 ? ((int) blockIdx.y - 1) : (int) blockIdx.y;
@@ -832,7 +855,8 @@ gfx906_moe_down_soa64_kernel(
         };
         if (cn == 1)      run(std::integral_constant<int, 1>{}, std::true_type{});
         else if (cn == 2) run(std::integral_constant<int, 2>{}, std::true_type{});
-        else              run(std::integral_constant<int, 4>{}, std::false_type{});
+        else if (cn == 3) run(std::integral_constant<int, 3>{}, std::true_type{});
+        else              run(std::integral_constant<int, 4>{}, std::true_type{});
     }
 }
 
@@ -899,12 +923,13 @@ static inline bool launch_gu(const NativeExpertLayout& L, const unsigned long lo
                              const uint8_t* sh_gate = nullptr, const uint8_t* sh_up = nullptr,
                              block_q8_1* sh_hq = nullptr, int sh_ntok = 0) {
     const bool sh9 = (sh_gate != nullptr && sh_up != nullptr && sh_hq != nullptr && sh_ntok > 0);
+    const int sh_ntok_packed = (sh_ntok & 0xFF) | (sh9_t8_enabled() ? 0x100 : 0);
     const dim3 g((unsigned) (L.n_ff / 64), (unsigned) (sh9 ? (cap_groups + 1) : cap_groups));
     if (sh9) {
         if (L.gu_type == 13)
-            gfx906_moe_gu_soa64_kernel<13, true><<<g, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_gate, sh_up, sh_hq, sh_ntok);
+            gfx906_moe_gu_soa64_kernel<13, true><<<g, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_gate, sh_up, sh_hq, sh_ntok_packed);
         else if (L.gu_type == 14)
-            gfx906_moe_gu_soa64_kernel<14, true><<<g, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_gate, sh_up, sh_hq, sh_ntok);
+            gfx906_moe_gu_soa64_kernel<14, true><<<g, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_gate, sh_up, sh_hq, sh_ntok_packed);
         else return false;
     } else {
         if (L.gu_type == 13)
@@ -922,12 +947,13 @@ static inline bool launch_down(const NativeExpertLayout& L, const unsigned long 
                                const uint8_t* sh_down = nullptr, const block_q8_1* sh_hq = nullptr,
                                float* sh_out = nullptr, int sh_ntok = 0) {
     const bool sh9 = (sh_down != nullptr && sh_hq != nullptr && sh_out != nullptr && sh_ntok > 0);
+    const int sh_ntok_packed = (sh_ntok & 0xFF) | (sh9_t8_enabled() ? 0x100 : 0);
     const dim3 g((unsigned) (L.n_embd / 64), (unsigned) (sh9 ? (cap_groups + 1) : cap_groups));
     if (sh9) {
         if (L.d_type == 13)
-            gfx906_moe_down_soa64_kernel<13, true><<<g, 128, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_down, sh_hq, sh_out, sh_ntok);
+            gfx906_moe_down_soa64_kernel<13, true><<<g, 128, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_down, sh_hq, sh_out, sh_ntok_packed);
         else if (L.d_type == 14)
-            gfx906_moe_down_soa64_kernel<14, true><<<g, 128, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_down, sh_hq, sh_out, sh_ntok);
+            gfx906_moe_down_soa64_kernel<14, true><<<g, 128, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_down, sh_hq, sh_out, sh_ntok_packed);
         else return false;
     } else {
         if (L.d_type == 13)
