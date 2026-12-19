@@ -91,6 +91,32 @@ void df2_attention_gfx906(const float* q, const void* kring, const void* vring, 
                           int ring_slots, int window, int q_heads, int kv_heads, float* part,
                           void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch,
                           bool causal, int n_blk = kDf2Rows, int chunk_size = kDf2Chunk);
+
+/// Stage Q4-15 (gfx906): Fused Q4_0 SoA64 Gate+Up + SwiGLU + Planar-Int8 Quant (out_xq/out_xd MUST NOT alias xq/xd).
+/// Returns false when disabled (STRATA_DF2_GU_SWIGLU=0 / STRATA_BIT_EXACT=1) or shapes/layout ineligible.
+bool df2_gu_swiglu_q4_gfx906(const void* w_gate, const void* w_up, const void* xq, const float* xd,
+                             void* out_xq, float* out_xd, int n_in, int n_out, int ncols, void* stream);
+
+/// Stage Q4-15 (gfx906): Batched multi-layer Q4_0 SoA64 context K+V projection + multi-layer FP16 ring write.
+struct Df2CtxKvMats {
+    static constexpr int kMaxLayers = 8;
+    const void* kp[kMaxLayers] = {};
+    const void* vp[kMaxLayers] = {};
+    int n_layers = 0;
+    int n_kv_out = 0;
+};
+struct Df2KvRingMulti {
+    static constexpr int kMaxLayers = 8;
+    const float* gk[kMaxLayers] = {};
+    void* kring_f16[kMaxLayers] = {};
+    void* vring_f16[kMaxLayers] = {};
+    int n_layers = 0;
+};
+bool df2_ctx_kv_q4_gfx906(const Df2CtxKvMats& mats, const void* xq, const float* xd,
+                          float* y_all, int n_in, int ncols, void* stream);
+void df2_kv_ring_f16_multi_gfx906(const Df2KvRingMulti& rings, const float* kv_all, int kv_stride_rows, int row_off,
+                                  const int32_t* pos, const float* table, int slots, int rows, int heads,
+                                  float eps, void* stream, int64_t* tag = nullptr, const int32_t* epoch = nullptr);
 #endif
 
 /// The Q8 GEMM the drafter's matrices run on.  A weight matrix is TILED (see the layout note in dflash2.cu; df2_q8_tile makes it from GGUF Q8_0 blocks):

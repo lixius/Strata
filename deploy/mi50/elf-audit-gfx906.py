@@ -38,6 +38,7 @@ AUDIT_RULES: list[tuple[str, str, str, int]] = [
     ("native_bf16.cu.o", "Q4-9 BF16 W64 Router", r"gfx906_bf16_w64_v2_kernel", 0),
     ("verify_kernels.cu.o", "Q4-9 Route+Plan 256x8", r"r906_route_and_plan_256x8", 0),
     ("dflash2.cu.o", "Q4-9 DFlash2 Q4 SoA64", r"(gfx906_df2_q4_soa64_kernel|df2_q4_soa64_tile_kernel)", 0),
+    ("dflash2.cu.o", "Q4-15 DFlash2 Fused GU+CtxKV", r"gfx906_df2_(q4_soa64_gu_swiglu|ctx_kv_q4_soa64)_kernel", 0),
     ("dflash2.cu.o", "Q4-9 DFlash2 FP16 Attn", r"gfx906_df2_(attn_part|attn_merge|kv_ring_f16)", 0),
     ("qsa_select.cu.o", "Q4-11 QSA Wave64 Scores", r"gfx906_qsa_block_scores_(multi|slots|slot_groups|rows)_kernel", 0),
     ("qsa_select.cu.o", "Q4-11 QSA Wave64 Top-K", r"gfx906_qsa_topk_kernel", 0),

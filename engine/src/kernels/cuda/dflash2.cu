@@ -2962,7 +2962,7 @@ void df2_attention_slots(const Df2AttnSlots& slots, int ring_slots, int window, 
                 gfx906_df2_attn_part_slots_kernel<F16, CK><<<dim3(groups, MC, (unsigned) slots.n), 128, 0, (cudaStream_t) stream>>>(
                     slots, ring_slots, window, g_attn_variant);
                 check("gfx906_df2_attn_part_slots");
-                gfx906_df2_attn_merge_slots_kernel<CK, MC><<<dim3(groups * 32, (unsigned) slots.n), HD, 0, (cudaStream_t) stream>>>(slots, window);
+                gfx906_df2_attn_merge_slots_kernel<CK, MC><<<dim3(groups * 32, (unsigned) slots.n), HD, 0, (cudaStream_t) stream>>>(slots, window, df2_attn_v2_on());
                 check("gfx906_df2_attn_merge_slots");
             };
             if (slots.ring_fp16) {
@@ -3054,7 +3054,7 @@ void df2_attention_gfx906(const float* q, const void* kring, const void* vring, 
             part, g_attn_variant, tag, epoch, n_blk, causal);
         check("gfx906_df2_attn_part");
         gfx906_df2_attn_merge_kernel<CK, MC><<<groups * 32, HD, 0, (cudaStream_t) stream>>>(
-            part, anchor_pos, window, static_cast<int8_t*>(xq), xd, n_blk);
+            part, anchor_pos, window, static_cast<int8_t*>(xq), xd, n_blk, df2_attn_v2_on());
         check("gfx906_df2_attn_merge");
     };
     if (ring_fp16) {
@@ -3064,6 +3064,27 @@ void df2_attention_gfx906(const float* q, const void* kring, const void* vring, 
         if (chunk_size == 64) launch(std::false_type{}, std::integral_constant<int, 64>{}, std::integral_constant<int, kDf2PartChunks>{});
         else launch(std::false_type{}, std::integral_constant<int, kDf2Chunk>{}, std::integral_constant<int, kDf2MaxChunks>{});
     }
+}
+
+bool df2_gu_swiglu_q4_gfx906(const void* w_gate, const void* w_up, const void* xq, const float* xd,
+                             void* out_xq, float* out_xd, int n_in, int n_out, int ncols, void* stream) {
+    return df2_gu_swiglu_q4_try_launch(w_gate, w_up, static_cast<const int8_t*>(xq), xd,
+                                       static_cast<int8_t*>(out_xq), out_xd, n_in, n_out, ncols,
+                                       static_cast<cudaStream_t>(stream));
+}
+
+bool df2_ctx_kv_q4_gfx906(const Df2CtxKvMats& mats, const void* xq, const float* xd,
+                          float* y_all, int n_in, int ncols, void* stream) {
+    return df2_ctx_kv_q4_try_launch(mats, static_cast<const int8_t*>(xq), xd, y_all, n_in, ncols,
+                                    static_cast<cudaStream_t>(stream));
+}
+
+void df2_kv_ring_f16_multi_gfx906(const Df2KvRingMulti& rings, const float* kv_all, int kv_stride_rows, int row_off,
+                                  const int32_t* pos, const float* table, int slots, int rows, int heads,
+                                  float eps, void* stream, int64_t* tag, const int32_t* epoch) {
+    gfx906_df2_kv_ring_f16_multi_kernel<<<dim3(rows, heads, rings.n_layers), 64, 0, (cudaStream_t) stream>>>(
+        rings, kv_all, kv_stride_rows, row_off, pos, table, slots, heads, eps, tag, epoch);
+    check("kv_ring_f16_multi");
 }
 #endif
 
