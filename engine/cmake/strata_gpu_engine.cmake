@@ -495,6 +495,18 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     set_source_files_properties(src/prefill/dense_i8.cu PROPERTIES LANGUAGE HIP)
     target_sources(strata_prefill PRIVATE src/prefill/dense_i8.cu)   # dense_i8 (STRATA_DENSE_I8)
   endif()
+  if(STRATA_HIP_GFX906)
+    # Stage Q4-15: minimal standalone parity + microbench target for direct Q8_0 (SoA64 + SoA16) prefill GEMM
+    add_executable(gfx906_dense_q8_gemm_parity EXCLUDE_FROM_ALL
+      src/prefill/gfx906_dense_q8_gemm_parity.cu src/prefill/dense_i8.cu)
+    set_source_files_properties(src/prefill/gfx906_dense_q8_gemm_parity.cu PROPERTIES LANGUAGE HIP)
+    target_include_directories(gfx906_dense_q8_gemm_parity PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda
+      ${_strata_gpu_include_directories})
+    target_link_libraries(gfx906_dense_q8_gemm_parity PRIVATE ${_strata_gpu_runtime_target})
+  endif()
   target_include_directories(strata_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(strata_prefill PUBLIC strata_engine ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
   if(STRATA_ENABLE_CUDA)
