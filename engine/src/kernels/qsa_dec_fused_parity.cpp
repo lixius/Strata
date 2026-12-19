@@ -197,6 +197,15 @@ void test_kv_post(int kv_fmt, int pos0, int n, bool streaming, bool do_snap, int
     std::vector<float> tail0((size_t) TS), dead0((size_t) ID), pooled0((size_t) n_blocks_idx * ID);
     for (auto& x : k0) x = nd(rng);
     for (auto& x : v0) x = nd(rng);
+    if (kv_fmt == 1 && n >= 4) {
+        // Exercise tiny scales, large scales, and an all-zero 64-dim group in INT8 KV_FMT=1.
+        for (int64_t d = 0; d < 64; ++d) {
+            k0[(size_t) d] *= 1e-3f;
+            v0[(size_t) d] = 0.0f;
+            k0[(size_t) NKV * HD + 64 + d] *= 30.0f;
+            v0[(size_t) NKV * HD + 128 + d] *= 30.0f;
+        }
+    }
     for (auto& x : knorm) x = 0.5f + 0.5f * nd(rng);
     for (auto& x : iknorm) x = 0.5f + 0.5f * nd(rng);
     for (auto& x : idx_raw) x = nd(rng);
@@ -607,6 +616,126 @@ void test_attn_slots_gated(int n_q, bool int8_kv) {
     for (void* p : allocs) cudaFree(p);
 }
 
+// 5. Stage Q4-14: INT8 sdot4 decode attention (batch & multi-slot) vs exact FP32 reference (chunks_only=0 + merge_only=0)
+void test_attn_i8_vs_fp32_ref(bool outlier_stress) {
+    const k::QsaShapes s = k::qsa_real_shapes();
+    const int64_t NH = s.n_head, NKV = s.n_head_kv, HD = s.head_dim, PS = s.page_size;
+    const int64_t ctx = 4096, pages = ctx / PS, prow = pages * NKV * PS;
+    const int64_t cap = k::qsa_selection_width(1000000, s);
+    const size_t stride = (size_t) k::qsa_decode_attn_scratch_floats(cap, s);
+    const int64_t widths[] = {0, 1, 63, 64, 65, 513, 1025, 2051};
+    const int n_q = (int) (sizeof(widths) / sizeof(widths[0]));
+
+    std::mt19937 rng(outlier_stress ? 4014 : 4015);
+    std::normal_distribution<float> nd(0.0f, 0.8f);
+    std::vector<float> q((size_t) n_q * NH * HD);
+    for (auto& x : q) x = nd(rng);
+    if (outlier_stress) {
+        // Adversarial 4x RoPE/NoPE mismatch + 12x single-dim outlier stress (theoretical per-8-dim INT8 Q floor ~5.6e-3).
+        for (int r = 0; r < n_q; ++r)
+            for (int64_t h = 0; h < NH; ++h) {
+                for (int64_t d = 0; d < 64; ++d) q[((size_t) r * NH + h) * HD + d] *= 4.0f;
+                q[((size_t) r * NH + h) * HD + 131] *= 12.0f;
+            }
+    } else {
+        // Realistic 2x RoPE/NoPE scale mismatch across head_dim.
+        for (int r = 0; r < n_q; ++r)
+            for (int64_t h = 0; h < NH; ++h)
+                for (int64_t d = 0; d < 64; ++d) q[((size_t) r * NH + h) * HD + d] *= 2.0f;
+    }
+
+    std::vector<int32_t> ids((size_t) n_q * cap, 0), steps((size_t) n_q * k::kStepCount, 0);
+    for (int r = 0; r < n_q; ++r) {
+        const int64_t w = std::min<int64_t>(cap, widths[r]);
+        const int64_t pos = std::max<int64_t>(w, 128) + r * 37;
+        steps[(size_t) r * k::kStepCount + k::kStepPos] = (int32_t) pos;
+        steps[(size_t) r * k::kStepCount + k::kStepNKv] = (int32_t) (pos + 1);
+        steps[(size_t) r * k::kStepCount + k::kStepNBid] = (int32_t) ((pos + 1) / s.idx_block);
+        steps[(size_t) r * k::kStepCount + k::kStepWidth] = (int32_t) w;
+        for (int64_t i = 0; i < w; ++i) ids[(size_t) r * cap + i] = (int32_t) ((i * 5 + r * 11) % ctx);
+    }
+
+    std::vector<int32_t> pt((size_t) pages);
+    for (int64_t p = 0; p < pages; ++p) pt[(size_t) p] = (p % 23 == 5) ? -1 : (int32_t) ((p * 7 + 3) % pages);
+    std::vector<int8_t> kq((size_t) prow * HD), vq((size_t) prow * HD);
+    std::vector<uint16_t> ks((size_t) prow * (HD / k::KV_Q8_GROUP)), vs((size_t) prow * (HD / k::KV_Q8_GROUP));
+    for (auto& x : kq) x = (int8_t) ((int) (rng() % 255) - 127);
+    for (auto& x : vq) x = (int8_t) ((int) (rng() % 255) - 127);
+    for (auto& x : ks) x = f2h(0.005f + 0.025f * (float) (rng() % 50) / 50.0f);
+    for (auto& x : vs) x = f2h(0.005f + 0.025f * (float) (rng() % 50) / 50.0f);
+
+    k::QsaAttnPools pools{};
+    pools.page_table = up(pt);
+    pools.k_q = up(kq); pools.v_q = up(vq); pools.k_scale = up(ks); pools.v_scale = up(vs);
+    const float* d_q = up(q);
+    const int32_t* d_ids = up(ids);
+    const int32_t* d_steps = up(steps);
+
+    float *d_scr = nullptr, *d_out = nullptr, *d_ref = nullptr, *d_slots = nullptr;
+    ck(cudaMalloc(&d_scr, (size_t) n_q * stride * sizeof(float)), "scr");
+    ck(cudaMalloc(&d_out, (size_t) n_q * NH * HD * sizeof(float)), "out");
+    ck(cudaMalloc(&d_ref, (size_t) n_q * NH * HD * sizeof(float)), "ref");
+    ck(cudaMalloc(&d_slots, (size_t) n_q * NH * HD * sizeof(float)), "slots");
+    ck(cudaMemset(d_out, 0, (size_t) n_q * NH * HD * sizeof(float)), "z out");
+    ck(cudaMemset(d_ref, 0, (size_t) n_q * NH * HD * sizeof(float)), "z ref");
+    ck(cudaMemset(d_slots, 0, (size_t) n_q * NH * HD * sizeof(float)), "z slots");
+
+    // Exact FP32 reference (unaffected by env vars)
+    k::qsa_decode_attn_chunks_only(d_q, pools, d_ids, d_steps, cap, s, d_scr, n_q, 0, g_stream);
+    k::qsa_decode_attn_merge_only(d_steps, cap, s, d_scr, d_ref, n_q, 0, g_stream);
+    // Production batch (runs gfx906_attn_i8_sdot4_kernel by default on gfx906)
+    k::qsa_decode_attn_batch(d_q, pools, d_ids, d_steps, cap, s, d_scr, d_out, n_q, g_stream);
+    // Production multi-slot
+    k::QsaAttnSlotPools sp{};
+    for (int r = 0; r < n_q; ++r) sp.p[r] = pools;
+    const bool slots_ran = k::qsa_decode_attn_slots(d_q, sp, d_ids, d_steps, cap, s, d_scr, d_slots, n_q, g_stream);
+    ck(cudaDeviceSynchronize(), "sync i8 ref");
+
+    const auto out = down(d_out, (size_t) n_q * NH * HD);
+    const auto ref = down(d_ref, (size_t) n_q * NH * HD);
+    const auto sl = down(d_slots, (size_t) n_q * NH * HD);
+    double sum_sq = 0.0, ref_sq = 0.0, max_err = 0.0, max_ref = 0.0;
+    bool finite_ok = true;
+    for (size_t i = 0; i < out.size(); ++i) {
+        if (!std::isfinite(out[i]) || !std::isfinite(ref[i])) { finite_ok = false; break; }
+        const double d = (double) out[i] - (double) ref[i];
+        sum_sq += d * d;
+        ref_sq += (double) ref[i] * (double) ref[i];
+        max_err = std::max(max_err, std::fabs(d));
+        max_ref = std::max(max_ref, std::fabs((double) ref[i]));
+    }
+    const double rel_rms = ref_sq > 0.0 ? std::sqrt(sum_sq / ref_sq) : 0.0;
+    const double rel_max = max_ref > 0.0 ? (max_err / max_ref) : 0.0;
+    const bool slots_same = !slots_ran || (std::memcmp(out.data(), sl.data(), out.size() * sizeof(float)) == 0);
+    const char* slots_env = std::getenv("STRATA_GFX906_QSA_SLOTS_I8");
+    const char* sdot4_env = std::getenv("STRATA_QSA_ATTN_I8_SDOT4");
+    const char* be_env = std::getenv("STRATA_BIT_EXACT");
+    const char* dot2_env = std::getenv("STRATA_GFX906_ATTN_DOT2");
+    const bool sdot4_active = (be_env == nullptr || be_env[0] != '1') &&
+                              (dot2_env == nullptr || dot2_env[0] != '0') &&
+                              (sdot4_env == nullptr || sdot4_env[0] != '0');
+#if defined(STRATA_HIP_GFX906)
+    const bool expect_slots = sdot4_active && (slots_env == nullptr || slots_env[0] != '0');
+#else
+    (void) slots_env; (void) sdot4_active;
+    const bool expect_slots = false;
+#endif
+    const bool slots_ok = slots_same && (!expect_slots || slots_ran);
+
+    // 2-limb radix-254 per-8-dim sdot4 achieves ~15-bit QK (~1.5e-5) + FP16 PV (~3e-4), even under 12x outliers.
+    const double rms_lim = 1e-3;
+    const double max_lim = 5e-3;
+    char msg[160];
+    std::snprintf(msg, sizeof msg, "qsa_decode_attn int8 vs FP32 ref (%s, rel_rms=%.2e rel_max=%.2e slots=%d)",
+                  outlier_stress ? "outlier" : "normal", rel_rms, rel_max, slots_ran ? 1 : 0);
+    check(msg, finite_ok && rel_rms < rms_lim && rel_max < max_lim && slots_ok);
+
+    cudaFree((void*) pools.page_table); cudaFree((void*) pools.k_q); cudaFree((void*) pools.v_q);
+    cudaFree((void*) pools.k_scale); cudaFree((void*) pools.v_scale);
+    cudaFree((void*) d_q); cudaFree((void*) d_ids); cudaFree((void*) d_steps);
+    cudaFree(d_scr); cudaFree(d_out); cudaFree(d_ref); cudaFree(d_slots);
+}
+
 }  // namespace
 
 int main() {
@@ -637,6 +766,9 @@ int main() {
         test_kv_post(0, 0, 8, true, true, 0, yarn_rs, "yarn");
         test_kv_post(0, 2, 4, true, true, 1, none_rs, "none");
         test_kv_post(0, 2, 4, true, true, 2, none_rs, "none");
+        test_kv_post(1, 0, 8, true, true, 0, yarn_rs, "yarn");
+        test_kv_post(1, 2, 4, true, true, 1, none_rs, "none");
+        test_kv_post(1, 2, 4, true, true, 2, none_rs, "none");
     } else {
         std::printf("  SKIP: qsa_dec_q_post / qsa_dec_kv_post unsupported on this backend\n");
     }
@@ -649,6 +781,8 @@ int main() {
             test_attn_slots_gated(n_q, int8_kv);
         }
     }
+    test_attn_i8_vs_fp32_ref(false);
+    test_attn_i8_vs_fp32_ref(true);
 
     ck(cudaStreamDestroy(g_stream), "destroy stream");
     if (g_bad != 0) {

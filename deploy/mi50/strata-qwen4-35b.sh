@@ -10,6 +10,7 @@
 #
 #  用法:
 #    ./strata-qwen4-35b.sh --preset q5-prod -d                   # 线上生产固定档 (默认 MODEL=sc117: SC117/Qwen4-35B-A3B-abliterated UD-Q5_K_XL + q5-p2-512k + 0.0.0.0:8082 + 36G/8G/1024 会话缓存)
+#    ./strata-qwen4-35b.sh --preset q5-prod-i8 -d                # 生产 INT8 KV 评估档 (P=2×512K INT8 KV + 96K 驻显存窗, ~10.3 GiB 锁页内存, 独立 -kv-int8 SSD 分桶)
 #    ./strata-qwen4-35b.sh --preset q5-prod --model huihui -d    # 线上切回 Huihui abliterated UD-Q5_K_XL (沿用独立 SSD 会话缓存)
 #    ./strata-qwen4-35b.sh --preset q5-prod --model official -d  # 线上切回原版 unsloth/Qwen4-35B-A3B-GGUF UD-Q5_K_XL (自动沿用原模型独立 SSD 会话缓存)
 #    ./strata-qwen4-35b.sh --preset q5-512k --model sc117 -d     # 任意 q5-* 档均默认 sc117，支持 --model sc117|abliterated|huihui|official 或 MODEL=...
@@ -29,7 +30,7 @@
 #    ./strata-qwen4-35b.sh stop | restart | status | logs [engine] | build
 #
 #  常用环境变量覆盖:
-#    PRESET=q5-prod|q5-mtp|q5-256k|q5-512k|q5-1m|q4-mtp|q5-solo|q4-solo|q5-p2|q5-p2-512k|q4-p4|q5-p4|q4-p8
+#    PRESET=q5-prod|q5-prod-i8|q5-mtp|q5-256k|q5-512k|q5-1m|q4-mtp|q5-solo|q4-solo|q5-p2|q5-p2-512k|q4-p4|q5-p4|q4-p8
 #    MODEL=sc117|huihui|official (也可传 --model sc117|abliterated|huihui|official; 所有 q5-* 预设默认 sc117, q4-* 默认 official;
 #                                 sc117/huihui 均复用现有逐字节一致的 Q8_0 Engram/分片2/MTP/DFlash2/Vision, 仅切换分片1与独立 pack/SSD缓存目录)
 #    CTX=65536|262144|524288|1048576  KV_TYPE=fp16|int8|k8t4  KV_RESIDENT=0|49152 (0=全显存, >0=流式KV驻显存窗; Stage Q4-13 Dense Slab 省 572 MiB 后 P=2 默认升级至 49152/48K)
@@ -246,6 +247,23 @@ case "$PRESET" in
     [[ "$CONV_CACHE_MIN_FREE_MIB_SET" == "0" ]] && CONV_CACHE_MIN_FREE_MIB=8192
     [[ "$CONV_CACHE_MIN_TOKENS_SET" == "0" ]] && CONV_CACHE_MIN_TOKENS=1024
     ;;
+  q5-prod-i8|prod-i8)
+    [[ "$MODEL_SET" == "0" ]] && MODEL="sc117"
+    [[ "$QUANT_SET" == "0" ]] && QUANT="q5_k_xl"
+    [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=2
+    [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="int8"
+    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=98304
+    [[ "$CTX_SET" == "0" ]] && CTX=524288
+    [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=1
+    [[ "$SPEC_SET" == "0" ]] && SPEC=8
+    [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
+    DF2_DEFAULT_SPEC=8
+    [[ "$HOST_SET" == "0" ]] && HOST="0.0.0.0"
+    [[ "$PORT_SET" == "0" ]] && PORT="8082"
+    [[ "$CONV_CACHE_MIB_SET" == "0" ]] && CONV_CACHE_MIB=36864
+    [[ "$CONV_CACHE_MIN_FREE_MIB_SET" == "0" ]] && CONV_CACHE_MIN_FREE_MIB=8192
+    [[ "$CONV_CACHE_MIN_TOKENS_SET" == "0" ]] && CONV_CACHE_MIN_TOKENS=1024
+    ;;
   q4-p4)
     [[ "$QUANT_SET" == "0" ]] && QUANT="q4_k_xl"
     [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=4
@@ -279,7 +297,7 @@ case "$PRESET" in
     [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
     ;;
   *)
-    echo "Unknown PRESET: $PRESET (valid: q5-prod, q5-mtp, q5-256k, q5-512k, q5-1m, q4-mtp, q5-solo, q4-solo, q5-p2, q5-p2-512k, q4-p4, q5-p4, q4-p8)" >&2
+    echo "Unknown PRESET: $PRESET (valid: q5-prod, q5-prod-i8, q5-mtp, q5-256k, q5-512k, q5-1m, q4-mtp, q5-solo, q4-solo, q5-p2, q5-p2-512k, q4-p4, q5-p4, q4-p8)" >&2
     exit 1 ;;
 esac
 
@@ -584,6 +602,10 @@ else
     *Q8_0*|*q8_0*) ACTIVE_PLE="q8_0" ;;
     *) ACTIVE_PLE="custom" ;;
   esac
+fi
+if [[ "$CONV_SPILL_DIR_SET" == "0" && "$KV_TYPE" != "fp16" ]]; then
+  CONV_SPILL_SUBDIR="${CONV_SPILL_SUBDIR}-kv-${KV_TYPE}"
+  CONV_SPILL_DIR="${CONV_SPILL_POOL_ROOT}/${CONV_SPILL_SUBDIR}"
 fi
 
 RUN_HOST="$WORK_ROOT/run"
@@ -942,6 +964,9 @@ for _k, _v in [
     ("STRATA_PREFILL_YIELD_STEPS", "${STRATA_PREFILL_YIELD_STEPS:-}"),
     ("STRATA_DF2_DINKELBACH", "${STRATA_DF2_DINKELBACH:-}"),
     ("STRATA_KV_EARLY_PF", "${STRATA_KV_EARLY_PF:-}"),
+    ("STRATA_QSA_ATTN_I8_SDOT4", "${STRATA_QSA_ATTN_I8_SDOT4:-}"),
+    ("STRATA_GFX906_QSA_SLOTS_I8", "${STRATA_GFX906_QSA_SLOTS_I8:-}"),
+    ("STRATA_GFX906_PA_I8_SDOT4", "${STRATA_GFX906_PA_I8_SDOT4:-}"),
 ]:
     if _v:
         env[_k] = _v

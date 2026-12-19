@@ -205,9 +205,19 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     ck(cudaMalloc(&d_new, nq * NH * HD * 4), "malloc");
     ck(cudaMalloc(&scratch, batch * k::qsa_decode_attn_scratch_floats(cap, s) * 4), "malloc");
     auto old_run = [&]() {
-        for (int64_t t0 = 0; t0 < nq; t0 += batch)
+        for (int64_t t0 = 0; t0 < nq; t0 += batch) {
+            const int64_t nb = std::min(batch, nq - t0);
+#if defined(STRATA_HIP_GFX906)
+            // Always compare against the exact FP32 reference chunk+merge kernels (independent of dot2/sdot4 defaults).
+            k::qsa_decode_attn_chunks_only(d_q + t0 * NH * HD, pl, d_ids + t0 * cap, d_steps + t0 * k::kStepCount,
+                                           cap, s, scratch, nb, 0, nullptr);
+            k::qsa_decode_attn_merge_only(d_steps + t0 * k::kStepCount, cap, s, scratch, d_old + t0 * NH * HD, nb,
+                                          0, nullptr);
+#else
             k::qsa_decode_attn_batch(d_q + t0 * NH * HD, pl, d_ids + t0 * cap, d_steps + t0 * k::kStepCount, cap, s,
-                                     scratch, d_old + t0 * NH * HD, std::min(batch, nq - t0), nullptr);
+                                     scratch, d_old + t0 * NH * HD, nb, nullptr);
+#endif
+        }
     };
     // int8 KV: v2 here, and the opt-in INT8-MMA kernel (STRATA_PROMPT_ATTN_IMMA) checked and timed below beside it
     if (fmt == 1) k::qsa_prompt_attn_set_imma(0);
@@ -367,7 +377,9 @@ int main(int argc, char** argv) {
     const int reps = argc > 3 ? std::atoi(argv[3]) : 5;
     int fails = 0;
     fails += run(1, ctx, nq, reps);
-#if !defined(__HIP_PLATFORM_AMD__)
+#if defined(STRATA_HIP_GFX906)
+    fails += run(0, ctx, nq, reps);   // FP16 KV: compare prompt_attn_gfx906_kernel INT8 vs FP16 directly on MI50
+#elif !defined(__HIP_PLATFORM_AMD__)
     fails += run(0, ctx, nq, reps);   // FP16 KV: the RDNA4 kernel takes int8 KV only
     fails += run(2, ctx, nq, reps);   // Q4_0 KV (mode 4)
     fails += run(2, 1500, std::min<int64_t>(nq, 1500), reps);

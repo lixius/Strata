@@ -1086,6 +1086,7 @@ int gfx906_dot2_attn_mode() {
 }
 
 #include "gfx906_qsa_attn_f16.cuh"
+#include "gfx906_qsa_attn_i8.cuh"
 #endif  // STRATA_HIP_GFX906
 
 // attn_chunk_kernel's batched form (qsa_decode_attn_slots).
@@ -1887,7 +1888,10 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     } else
 #undef STRATA_ATTN_LC
 #if defined(STRATA_HIP_GFX906)
-    if (kernel < 0 && kv_mode == 1 && gfx906_dot2_attn_mode() > 0 && query_swizzle_gfx906_device()) {
+    if (kernel < 0 && kv_mode == 1 && gfx906_i8_sdot4_attn_on() && query_swizzle_gfx906_device()) {
+        gfx906_attn_i8_sdot4_kernel<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
+            (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+    } else if (kernel < 0 && kv_mode == 1 && gfx906_dot2_attn_mode() > 0 && query_swizzle_gfx906_device()) {
         const int dm = gfx906_dot2_attn_mode();
         if (dm == 3)
             attn_chunk_kernel_gfx906_opt<true><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
@@ -2030,12 +2034,14 @@ bool qsa_decode_attn_slots_impl(const float* q, const QsaAttnSlotPools& pools, c
     const int dm906 = gfx906_dev ? gfx906_dot2_attn_mode() : 0;
     const bool use_gfx906_f16 = gfx906_dev && kv_mode == 0 && gfx906_f16_attn_on();
     const bool use_gfx906_k8t4 = gfx906_dev && kv_mode == 5 && dm906 > 0;
-    const bool use_gfx906_q8_opt = gfx906_dev && kv_mode == 1 && dm906 >= 2;
+    const bool use_gfx906_i8_sdot4 = gfx906_dev && kv_mode == 1 && gfx906_i8_sdot4_attn_on();
+    const bool use_gfx906_q8_opt = !use_gfx906_i8_sdot4 && gfx906_dev && kv_mode == 1 && dm906 >= 2;
+    if ((use_gfx906_i8_sdot4 || use_gfx906_q8_opt) && !gfx906_qsa_slots_i8_on()) return false;
     static const bool query_swizzle = [] {
         const char* v = std::getenv("STRATA_GFX906_ATTN_QUERY_SWIZZLE"); return v && v[0] == '1';
     }();
-    if (!use_gfx906_q8_opt && query_swizzle && gfx906_dev && kv_mode == 1) return false;
-    if (gfx906_dev && kv_mode == 1 && dm906 == 1) return false;
+    if (!use_gfx906_i8_sdot4 && !use_gfx906_q8_opt && query_swizzle && gfx906_dev && kv_mode == 1) return false;
+    if (!use_gfx906_i8_sdot4 && gfx906_dev && kv_mode == 1 && dm906 == 1) return false;
 #endif
     const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
     const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
@@ -2056,6 +2062,10 @@ bool qsa_decode_attn_slots_impl(const float* q, const QsaAttnSlotPools& pools, c
             part_acc, part_m, part_l, n_chunks, (int) cap, stride);
     } else if (use_gfx906_k8t4) {
         attn_chunk_gfx906_opt_slots_kernel<false, true><<<grid, THREADS, 0, st>>>(
+            q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+            part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+    } else if (use_gfx906_i8_sdot4) {
+        gfx906_attn_i8_sdot4_slots_kernel<<<grid, THREADS, 0, st>>>(
             q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
             part_acc, part_m, part_l, n_chunks, (int) cap, stride);
     } else if (use_gfx906_q8_opt) {
@@ -2301,7 +2311,11 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
     else
 #endif
 #if defined(STRATA_HIP_GFX906)
-    if (kv_mode == 5 && gfx906_dot2_attn_mode() > 0 && query_swizzle_gfx906_device())
+    if (kv_mode == 1 && gfx906_i8_sdot4_attn_on() && query_swizzle_gfx906_device())
+        gfx906_attn_i8_sdot4_kernel<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv,
+                                                              (int) s.page_size, scale, part_acc, part_m,
+                                                              part_l, n_chunks, 0, 0);
+    else if (kv_mode == 5 && gfx906_dot2_attn_mode() > 0 && query_swizzle_gfx906_device())
         attn_chunk_kernel_gfx906_opt<false, true><<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv,
                                                                             (int) s.page_size, scale, part_acc, part_m,
                                                                             part_l, n_chunks, 0, 0);

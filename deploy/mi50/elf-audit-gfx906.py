@@ -57,6 +57,11 @@ AUDIT_RULES: list[tuple[str, str, str, int]] = [
     ("qsa_decode_attn.cu.o", "Q4-13 QSA Merge Gated Q8", r"gfx906_attn_merge_v2_gated_q8_kernel", 0),
     ("kv_stream.cu.o", "Q4-13 Early KV Prefetch W64", r"gfx906_kv_(prefetch|pf_qproj|pf_norm_rope_mean)_kernel", 0),
     ("kv_stream.cu.o", "Q4-13 Early KV Prefetch Aux", r"kv_pf_(prep|mean_rows)_kernel", 0),
+    ("qsa_decode_attn.cu.o", "Q4-14 QSA INT8 sdot4 Attn", r"gfx906_attn_i8_sdot4(_slots)?_kernel", 0),
+    ("qsa_decode_attn.cu.o", "Q4-14 QSA INT8 Opt Legacy", r"attn_chunk_(kernel_gfx906_opt|gfx906_opt_slots_kernel)", 0),
+    ("qsa_prompt_attn.cu.o", "Q4-14 QSA Prompt Attn", r"prompt_attn_gfx906_kernel", 0),
+    ("qsa_prompt_attn.cu.o", "Q4-14 QSA Prompt Attn INT8 sdot4", r"gfx906_prompt_attn_i8_sdot4_kernel", 0),
+    ("kv_q8.cu.o", "Q4-14 KV Q8 Append", r"kv_append_q8(_slots)?_kernel", 0),
 ]
 
 
