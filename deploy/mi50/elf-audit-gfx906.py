@@ -61,6 +61,7 @@ AUDIT_RULES: list[tuple[str, str, str, int]] = [
     ("qsa_decode_attn.cu.o", "Q4-14 QSA INT8 Opt Legacy", r"attn_chunk_(kernel_gfx906_opt|gfx906_opt_slots_kernel)", 0),
     ("qsa_prompt_attn.cu.o", "Q4-14 QSA Prompt Attn", r"prompt_attn_gfx906_kernel", 0),
     ("qsa_prompt_attn.cu.o", "Q4-14 QSA Prompt Attn INT8 sdot4", r"gfx906_prompt_attn_i8_sdot4_kernel", 0),
+    ("qsa_prompt_attn.cu.o", "Q4-15 QSA Prompt Attn FP16 v2", r"gfx906_prompt_attn_f16_v2_kernel", 0),
     ("kv_q8.cu.o", "Q4-14 KV Q8 Append", r"kv_append_q8(_slots)?_kernel", 0),
     ("gemm.cu.o", "Q4-15 Direct Q8_0 Prefill", r"gfx906_(quant_f16_to_q8_soa64|dense_q8_gemm_(64x128|64x64))_kernel", 0),
 ]

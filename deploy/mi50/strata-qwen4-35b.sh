@@ -968,6 +968,7 @@ for _k, _v in [
     ("STRATA_GFX906_QSA_SLOTS_I8", "${STRATA_GFX906_QSA_SLOTS_I8:-}"),
     ("STRATA_GFX906_PA_I8_SDOT4", "${STRATA_GFX906_PA_I8_SDOT4:-}"),
     ("STRATA_GFX906_DENSE_Q8_GEMM", "${STRATA_GFX906_DENSE_Q8_GEMM:-}"),
+    ("STRATA_GFX906_PA_F16_V2", "${STRATA_GFX906_PA_F16_V2:-}"),
 ]:
     if _v:
         env[_k] = _v
