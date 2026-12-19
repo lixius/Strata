@@ -1456,3 +1456,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   endif()
 endif()
 endmacro()
+
+if(STRATA_HIP)
+  add_executable(gfx906_hc_prefill_i8_parity EXCLUDE_FROM_ALL
+    src/prefill/gfx906_hc_prefill_i8_parity.cu
+  )
+  target_link_libraries(gfx906_hc_prefill_i8_parity PRIVATE strata_gpu_opts strata_kernels strata_prefill)
+  strata_configure_gpu_sources(src/prefill/gfx906_hc_prefill_i8_parity.cu)
+endif()

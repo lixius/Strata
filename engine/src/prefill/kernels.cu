@@ -9,6 +9,10 @@
 #include "strata/core/per_device_flag.hpp"
 #include "strata/core/device_error_exit.hpp"
 
+#if defined(STRATA_HIP_GFX906)
+#include "../kernels/cuda/gfx906_hc_prefill_i8.cuh"
+#endif
+
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -4010,6 +4014,53 @@ bool gr_write_norm_rs_inject_gfx906(float* R, const float* bo, const float* inj_
 bool gr_norm_down_silu_gfx906(const float* R, const float* rs, const float* w_norm, const void* w_down,
                               bool is_q8_soa64, uint16_t* lo16, int64_t T, void* stream) {
     return pf906_hc::launch_gr_norm_down_silu(R, rs, w_norm, w_down, is_q8_soa64, lo16, T, stream);
+}
+bool gr_hc_pf_i8_available() {
+    return pf906_hc::is_gfx906_device() && gfx906_hc_i8::hc_pf_i8_enabled();
+}
+int64_t gr_hc_pf_i8_min_t() {
+    return gfx906_hc_i8::hc_pf_i8_min_t();
+}
+bool gr_norm_rs_inj_q8_gfx906(const float* R, const float* w_norm, const uint16_t* w_inj, float eps,
+                              float* rs, float* inj, void* xq_buf, int64_t T, void* stream) {
+    if (!gr_hc_pf_i8_available()) return false;
+    const bool ok = gfx906_hc_i8::launch_hc_norm_rs_inj_q8<N>(
+        R, w_norm, w_inj, eps, rs, inj, xq_buf, T, (hipStream_t) stream);
+    if (ok) check("gfx906_hc_norm_rs_inj_q8");
+    return ok;
+}
+bool gr_write_norm_rs_inj_q8_gfx906(float* R, const float* bo, const float* inj_cur, int64_t inj_ld,
+                                    const float* w_norm_next, const uint16_t* w_inj_next, float eps,
+                                    float* rs, float* inj_next, void* xq_buf, int64_t T, void* stream) {
+    if (!gr_hc_pf_i8_available()) return false;
+    const bool ok = gfx906_hc_i8::launch_hc_write_norm_rs_inj_q8<N>(
+        R, bo, inj_cur, inj_ld, w_norm_next, w_inj_next, eps, rs, inj_next, xq_buf, T, (hipStream_t) stream);
+    if (ok) check("gfx906_hc_write_norm_rs_inj_q8");
+    return ok;
+}
+bool gr_down_silu_q8_gfx906(const void* xq_buf, const void* w_down_soa64, void* loq_buf,
+                            uint16_t* lo16_opt, int64_t T, void* stream) {
+    if (!gr_hc_pf_i8_available()) return false;
+    const bool ok = gfx906_hc_i8::launch_hc_down_silu_q8_64x64<N, LR>(
+        xq_buf, w_down_soa64, loq_buf, lo16_opt, g_act_f16_host != 0, T, (hipStream_t) stream);
+    if (ok) check("gfx906_hc_down_silu_q8");
+    return ok;
+}
+bool gr_upmix_q8_gfx906(const void* loq_buf, const void* w_up_soa64, const float* R, const float* rs,
+                        const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h,
+                        int64_t T, void* stream) {
+    if (!gr_hc_pf_i8_available()) return false;
+    const bool ok = gfx906_hc_i8::launch_hc_upmix_q8_64x64<N, LR>(
+        loq_buf, w_up_soa64, R, rs, w_norm, mixed, mixed16, mixed_h, g_act_f16_host != 0, T, (hipStream_t) stream);
+    if (ok) check("gfx906_hc_upmix_q8");
+    return ok;
+}
+bool gr_quant_lo16_to_q8_gfx906(const uint16_t* lo16, void* loq_buf, int64_t T, void* stream) {
+    if (!gr_hc_pf_i8_available()) return false;
+    const bool ok = gfx906_hc_i8::launch_hc_quant_lo16_to_q8<LR>(
+        lo16, loq_buf, g_act_f16_host != 0, T, (hipStream_t) stream);
+    if (ok) check("gfx906_hc_quant_lo16_to_q8");
+    return ok;
 }
 #endif
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
