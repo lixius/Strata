@@ -55,14 +55,14 @@ void check(const char* what, bool ok) {
     if (!ok) ++bad;
 }
 
-// 1. qsa_decode_attn_slots: fp16 (mode 0) & k8t4 (mode 5) across 1..16 slots
-void test_qsa_attn_slots(int nq, bool k8t4) {
+// 1. qsa_decode_attn_slots: fp16 (fmt=0), int8 (fmt=1), & k8t4 (fmt=5) across 1..16 slots
+void test_qsa_attn_slots(int nq, int fmt) {
     const k::QsaShapes s = k::qsa_real_shapes();
     const int64_t HD = s.head_dim, NKV = s.n_head_kv, NH = s.n_head, PS = s.page_size;
     const int64_t ctx = 4096, pages = ctx / PS, prow = pages * NKV * PS;
     const int64_t cap = k::qsa_selection_width(1000000, s);
     const size_t stride = (size_t) k::qsa_decode_attn_scratch_floats(cap, s);
-    std::mt19937 rng(101 + nq * 17 + (k8t4 ? 7 : 0));
+    std::mt19937 rng(101 + nq * 17 + fmt * 7);
     std::normal_distribution<float> nd(0.f, 0.5f);
 
     std::vector<float> q((size_t) nq * NH * HD);
@@ -81,9 +81,13 @@ void test_qsa_attn_slots(int nq, bool k8t4) {
         for (int64_t i = 0; i < w; ++i) ids[(size_t) r * cap + i] = (int32_t) ((i * 3 + r) % nkv);
         std::vector<int32_t> pt((size_t) pages);
         for (int64_t p = 0; p < pages; ++p) pt[(size_t) p] = (int32_t) ((p * 7 + r * 13) % pages);
+        if (fmt == 1) {
+            // Exercise non-resident (-1) page holes in INT8 multi-slot attention.
+            for (int64_t p = 0; p < pages; p += 29) pt[(size_t) p] = -1;
+        }
         auto* d_pt = up(pt); allocs.push_back(d_pt);
         sp.p[r].page_table = d_pt;
-        if (k8t4) {
+        if (fmt == 5) {
             std::vector<int8_t> kq((size_t) prow * HD);
             std::vector<uint16_t> ks((size_t) prow * (HD / k::KV_Q8_GROUP));
             std::vector<uint8_t> vq4((size_t) prow * k::kv_turbo4_bytes_per_head((int) HD));
@@ -93,6 +97,16 @@ void test_qsa_attn_slots(int nq, bool k8t4) {
             auto* d_kq = up(kq); auto* d_ks = up(ks); auto* d_vq = up(vq4);
             allocs.push_back(d_kq); allocs.push_back(d_ks); allocs.push_back(d_vq);
             sp.p[r].k_q = d_kq; sp.p[r].k_scale = d_ks; sp.p[r].v_q4 = d_vq; sp.p[r].kv_turbo4 = true;
+        } else if (fmt == 1) {
+            std::vector<int8_t> kq((size_t) prow * HD), vq((size_t) prow * HD);
+            std::vector<uint16_t> ks((size_t) prow * (HD / k::KV_Q8_GROUP)), vs((size_t) prow * (HD / k::KV_Q8_GROUP));
+            for (auto& x : kq) x = (int8_t) ((int)(rng() % 255) - 127);
+            for (auto& x : vq) x = (int8_t) ((int)(rng() % 255) - 127);
+            for (auto& x : ks) x = f2h(0.005f + 0.03f * (float)(rng() % 50) / 50.0f);
+            for (auto& x : vs) x = f2h(0.005f + 0.03f * (float)(rng() % 50) / 50.0f);
+            auto* d_kq = up(kq); auto* d_vq = up(vq); auto* d_ks = up(ks); auto* d_vs = up(vs);
+            allocs.push_back(d_kq); allocs.push_back(d_vq); allocs.push_back(d_ks); allocs.push_back(d_vs);
+            sp.p[r].k_q = d_kq; sp.p[r].v_q = d_vq; sp.p[r].k_scale = d_ks; sp.p[r].v_scale = d_vs;
         } else {
             std::vector<uint16_t> kp((size_t) prow * HD), vp((size_t) prow * HD);
             for (auto& x : kp) x = f2h(nd(rng));
@@ -120,8 +134,9 @@ void test_qsa_attn_slots(int nq, bool k8t4) {
     ck(cudaDeviceSynchronize(), "sync");
     auto a = down(d_out, (size_t) nq * NH * HD), b = down(d_ref, (size_t) nq * NH * HD);
     bool same = ran && std::memcmp(a.data(), b.data(), a.size() * 4) == 0;
+    const char* fname = fmt == 5 ? "k8t4" : (fmt == 1 ? "int8" : "fp16");
     char msg[96];
-    std::snprintf(msg, sizeof msg, "qsa_decode_attn_slots %s nq=%d (bitwise vs per-slot)", k8t4 ? "k8t4" : "fp16", nq);
+    std::snprintf(msg, sizeof msg, "qsa_decode_attn_slots %s nq=%d (bitwise vs per-slot)", fname, nq);
     check(msg, same);
     cudaFree((void*) d_q); cudaFree((void*) d_ids); cudaFree((void*) d_steps);
     cudaFree(d_scr); cudaFree(d_out); cudaFree(d_ref);
@@ -342,12 +357,12 @@ void test_indexer_groups(int nq, bool with_snap) {
     (void)st; cudaFree((void*) d_raw); cudaFree((void*) d_gam); cudaFree((void*) d_steps);
 }
 
-// 5. kv_append_fp16_slots & kv_append_k8t4_slots (with VRAM + host mirror + page=-1!)
-void test_kv_append_slots(int nq, bool k8t4) {
+// 5. kv_append_fp16_slots, kv_append_q8_slots & kv_append_k8t4_slots (with VRAM + host mirror + page=-1!)
+void test_kv_append_slots(int nq, int fmt) {
     const k::QsaShapes s = k::qsa_real_shapes();
     const int64_t HD = s.head_dim, NKV = s.n_head_kv, PS = s.page_size;
     const int64_t pages = 64, vslots = 32, hrows = pages * NKV * PS, vrows = vslots * NKV * PS;
-    std::mt19937 rng(505 + nq * 23 + (k8t4 ? 1 : 0));
+    std::mt19937 rng(505 + nq * 23 + fmt * 7);
     std::normal_distribution<float> nd(0.f, 0.5f);
     std::vector<float> kc((size_t) nq * NKV * HD), vc((size_t) nq * NKV * HD);
     for (auto& x : kc) x = nd(rng);
@@ -357,7 +372,7 @@ void test_kv_append_slots(int nq, bool k8t4) {
     const float* d_kc = up(kc); const float* d_vc = up(vc); const int32_t* d_steps = up(steps);
 
     bool same = true;
-    if (!k8t4) {
+    if (fmt == 0) {
         k::KvAppendFp16Slots fs{}; fs.n = nq;
         std::vector<uint16_t*> kg(nq), vg(nq), hkg(nq), hvg(nq), kr(nq), vr(nq), hkr(nq), hvr(nq);
         std::vector<int32_t*> pts(nq);
@@ -389,6 +404,54 @@ void test_kv_append_slots(int nq, bool k8t4) {
                    std::memcmp(hc.data(), hd.data(), hc.size() * 2) == 0;
             cudaFree(kg[i]); cudaFree(vg[i]); cudaFree(hkg[i]); cudaFree(hvg[i]);
             cudaFree(kr[i]); cudaFree(vr[i]); cudaFree(hkr[i]); cudaFree(hvr[i]); cudaFree(pts[i]);
+        }
+    } else if (fmt == 1) {
+        k::KvAppendQ8Slots qs{}; qs.n = nq;
+        const size_t q_vsz = (size_t) vrows * HD, s_vsz = (size_t) vrows * (HD / k::KV_Q8_GROUP);
+        const size_t q_hsz = (size_t) hrows * HD, s_hsz = (size_t) hrows * (HD / k::KV_Q8_GROUP);
+        std::vector<int8_t*> kqg(nq), vqg(nq), hkqg(nq), hvqg(nq), kqr(nq), vqr(nq), hkqr(nq), hvqr(nq);
+        std::vector<uint16_t*> ksg(nq), vsg(nq), hksg(nq), hvsg(nq), ksr(nq), vsr(nq), hksr(nq), hvsr(nq);
+        std::vector<int32_t*> pts(nq);
+        for (int i = 0; i < nq; ++i) {
+            std::vector<int32_t> pt((size_t) pages, -1);
+            if (i % 3 != 0) pt[(size_t) ((3 + i * 11) / PS)] = (i * 5) % vslots;
+            pts[i] = up(pt);
+            kqg[i] = up(std::vector<int8_t>(q_vsz, 0)); kqr[i] = up(std::vector<int8_t>(q_vsz, 0));
+            vqg[i] = up(std::vector<int8_t>(q_vsz, 0)); vqr[i] = up(std::vector<int8_t>(q_vsz, 0));
+            ksg[i] = up(std::vector<uint16_t>(s_vsz, 0)); ksr[i] = up(std::vector<uint16_t>(s_vsz, 0));
+            vsg[i] = up(std::vector<uint16_t>(s_vsz, 0)); vsr[i] = up(std::vector<uint16_t>(s_vsz, 0));
+            hkqg[i] = up(std::vector<int8_t>(q_hsz, 0)); hkqr[i] = up(std::vector<int8_t>(q_hsz, 0));
+            hvqg[i] = up(std::vector<int8_t>(q_hsz, 0)); hvqr[i] = up(std::vector<int8_t>(q_hsz, 0));
+            hksg[i] = up(std::vector<uint16_t>(s_hsz, 0)); hksr[i] = up(std::vector<uint16_t>(s_hsz, 0));
+            hvsg[i] = up(std::vector<uint16_t>(s_hsz, 0)); hvsr[i] = up(std::vector<uint16_t>(s_hsz, 0));
+            qs.k_q[i] = kqg[i]; qs.v_q[i] = vqg[i]; qs.k_scale[i] = ksg[i]; qs.v_scale[i] = vsg[i];
+            qs.page_table[i] = pts[i];
+            qs.host_k_q[i] = hkqg[i]; qs.host_v_q[i] = hvqg[i];
+            qs.host_k_scale[i] = hksg[i]; qs.host_v_scale[i] = hvsg[i];
+        }
+        k::kv_append_q8_slots(qs, d_steps, k::kStepCount, d_kc, d_vc, (int) (NKV * HD), false, s, g_stream);
+        for (int i = 0; i < nq; ++i) {
+            k::KvHostPools hp{};
+            hp.k_q = hkqr[i]; hp.v_q = hvqr[i]; hp.k_scale = hksr[i]; hp.v_scale = hvsr[i];
+            k::kv_append_q8_step(kqr[i], vqr[i], ksr[i], vsr[i], pts[i], d_steps + (size_t) i * k::kStepCount,
+                                 d_kc + (size_t) i * NKV * HD, d_vc + (size_t) i * NKV * HD, s, g_stream, &hp);
+        }
+        ck(cudaDeviceSynchronize(), "sync");
+        for (int i = 0; i < nq; ++i) {
+            same = same &&
+                down(kqg[i], q_vsz) == down(kqr[i], q_vsz) &&
+                down(vqg[i], q_vsz) == down(vqr[i], q_vsz) &&
+                down(ksg[i], s_vsz) == down(ksr[i], s_vsz) &&
+                down(vsg[i], s_vsz) == down(vsr[i], s_vsz) &&
+                down(hkqg[i], q_hsz) == down(hkqr[i], q_hsz) &&
+                down(hvqg[i], q_hsz) == down(hvqr[i], q_hsz) &&
+                down(hksg[i], s_hsz) == down(hksr[i], s_hsz) &&
+                down(hvsg[i], s_hsz) == down(hvsr[i], s_hsz);
+            cudaFree(kqg[i]); cudaFree(vqg[i]); cudaFree(ksg[i]); cudaFree(vsg[i]);
+            cudaFree(hkqg[i]); cudaFree(hvqg[i]); cudaFree(hksg[i]); cudaFree(hvsg[i]);
+            cudaFree(kqr[i]); cudaFree(vqr[i]); cudaFree(ksr[i]); cudaFree(vsr[i]);
+            cudaFree(hkqr[i]); cudaFree(hvqr[i]); cudaFree(hksr[i]); cudaFree(hvsr[i]);
+            cudaFree(pts[i]);
         }
     } else {
         k::KvAppendK8T4Slots ks{}; ks.n = nq;
@@ -436,19 +499,20 @@ void test_kv_append_slots(int nq, bool k8t4) {
             cudaFree(hksg[i]); cudaFree(hksr[i]); cudaFree(hvqg[i]); cudaFree(hvqr[i]); cudaFree(pts[i]);
         }
     }
+    const char* fname = fmt == 5 ? "k8t4" : (fmt == 1 ? "q8" : "fp16");
     char msg[96];
-    std::snprintf(msg, sizeof msg, "kv_append_%s_slots nq=%d (VRAM+host mirror, bitwise)", k8t4 ? "k8t4" : "fp16", nq);
+    std::snprintf(msg, sizeof msg, "kv_append_%s_slots nq=%d (VRAM+host mirror, bitwise)", fname, nq);
     check(msg, same);
     cudaFree((void*) d_kc); cudaFree((void*) d_vc); cudaFree((void*) d_steps);
 }
 
-// 6. kv_stream_resolve_groups (including n_slots < 1024!)
-void test_kv_resolve_groups(int nq, int n_slots) {
+// 6. kv_stream_resolve_groups (FP16 & INT8, including n_slots < 1024!)
+void test_kv_resolve_groups(int nq, int n_slots, int fmt = k::kKvF16) {
     const k::QsaShapes s = k::qsa_real_shapes();
-    const int64_t HD = s.head_dim, NKV = s.n_head_kv, PS = s.page_size;
+    const int64_t HD = s.head_dim, NKV = s.n_head_kv, PS = s.page_size, NG = HD / k::KV_Q8_GROUP;
     const int64_t n_blocks = std::max(n_slots * 2, 256);
     const int64_t cap = std::min<int64_t>((n_slots - 8) * PS, 256);
-    std::mt19937 rng(606 + nq * 31 + n_slots);
+    std::mt19937 rng(606 + nq * 31 + n_slots + fmt * 13);
     std::vector<int32_t> ids((size_t) nq * cap, 0), steps((size_t) nq * k::kStepCount, 0);
     for (int i = 0; i < nq; ++i) {
         const int64_t w = std::min<int64_t>(cap, (n_slots / 2) * PS);
@@ -472,6 +536,8 @@ void test_kv_resolve_groups(int nq, int n_slots) {
     std::vector<void*> allocs;
     const size_t h_elems = (size_t) n_blocks * NKV * PS * HD;
     const size_t v_elems = (size_t) n_slots * NKV * PS * HD;
+    const size_t h_sc = (size_t) n_blocks * NKV * PS * NG;
+    const size_t v_sc = (size_t) n_slots * NKV * PS * NG;
     for (int i = 0; i < nq; ++i) {
         auto make_map = [&]() -> k::KvStreamMap {
             k::KvStreamMap m{};
@@ -488,52 +554,93 @@ void test_kv_resolve_groups(int nq, int n_slots) {
         };
         rg.map[i] = make_map();
         mr[i] = make_map();
-        std::vector<uint16_t> hk(h_elems), hv(h_elems);
-        for (size_t j = 0; j < h_elems; ++j) { hk[j] = (uint16_t)((j + i * 7) & 0xffff); hv[j] = (uint16_t)((j * 3 + i) & 0xffff); }
-        uint16_t* d_hk = up(hk); uint16_t* d_hv = up(hv);
-        uint16_t* d_vkg = up(std::vector<uint16_t>(v_elems, 0)); uint16_t* d_vvg = up(std::vector<uint16_t>(v_elems, 0));
-        uint16_t* d_vkr = up(std::vector<uint16_t>(v_elems, 0)); uint16_t* d_vvr = up(std::vector<uint16_t>(v_elems, 0));
-        allocs.insert(allocs.end(), {d_hk, d_hv, d_vkg, d_vvg, d_vkr, d_vvr});
-        rg.slots[i].k_pool = d_vkg; rg.slots[i].v_pool = d_vvg; rg.slots[i].page_table = rg.map[i].page_table;
-        rg.host[i].k_pool = d_hk; rg.host[i].v_pool = d_hv;
-        rg.fmt[i] = k::kKvF16; rg.first[i] = i; rg.ntok[i] = 1;
-        sr_p[i].k_pool = d_vkr; sr_p[i].v_pool = d_vvr; sr_p[i].page_table = mr[i].page_table;
-        hr_p[i].k_pool = d_hk; hr_p[i].v_pool = d_hv;
+        rg.fmt[i] = fmt; rg.first[i] = i; rg.ntok[i] = 1;
+        if (fmt == k::kKvInt8) {
+            std::vector<int8_t> hk(h_elems), hv(h_elems);
+            std::vector<uint16_t> hks(h_sc), hvs(h_sc);
+            for (size_t j = 0; j < h_elems; ++j) { hk[j] = (int8_t) ((j + i * 7) & 0xff); hv[j] = (int8_t) ((j * 3 + i) & 0xff); }
+            for (size_t j = 0; j < h_sc; ++j) { hks[j] = (uint16_t) ((j * 5 + i) & 0xffff); hvs[j] = (uint16_t) ((j * 11 + i) & 0xffff); }
+            auto* d_hk = up(hk); auto* d_hv = up(hv); auto* d_hks = up(hks); auto* d_hvs = up(hvs);
+            auto* d_vkg = up(std::vector<int8_t>(v_elems, 0)); auto* d_vvg = up(std::vector<int8_t>(v_elems, 0));
+            auto* d_vksg = up(std::vector<uint16_t>(v_sc, 0)); auto* d_vvsg = up(std::vector<uint16_t>(v_sc, 0));
+            auto* d_vkr = up(std::vector<int8_t>(v_elems, 0)); auto* d_vvr = up(std::vector<int8_t>(v_elems, 0));
+            auto* d_vksr = up(std::vector<uint16_t>(v_sc, 0)); auto* d_vvsr = up(std::vector<uint16_t>(v_sc, 0));
+            allocs.insert(allocs.end(), {d_hk, d_hv, d_hks, d_hvs, d_vkg, d_vvg, d_vksg, d_vvsg, d_vkr, d_vvr, d_vksr, d_vvsr});
+            rg.slots[i].k_q = d_vkg; rg.slots[i].v_q = d_vvg; rg.slots[i].k_scale = d_vksg; rg.slots[i].v_scale = d_vvsg;
+            rg.slots[i].page_table = rg.map[i].page_table;
+            rg.host[i].k_q = d_hk; rg.host[i].v_q = d_hv; rg.host[i].k_scale = d_hks; rg.host[i].v_scale = d_hvs;
+            sr_p[i].k_q = d_vkr; sr_p[i].v_q = d_vvr; sr_p[i].k_scale = d_vksr; sr_p[i].v_scale = d_vvsr;
+            sr_p[i].page_table = mr[i].page_table;
+            hr_p[i].k_q = d_hk; hr_p[i].v_q = d_hv; hr_p[i].k_scale = d_hks; hr_p[i].v_scale = d_hvs;
+        } else {
+            std::vector<uint16_t> hk(h_elems), hv(h_elems);
+            for (size_t j = 0; j < h_elems; ++j) { hk[j] = (uint16_t)((j + i * 7) & 0xffff); hv[j] = (uint16_t)((j * 3 + i) & 0xffff); }
+            uint16_t* d_hk = up(hk); uint16_t* d_hv = up(hv);
+            uint16_t* d_vkg = up(std::vector<uint16_t>(v_elems, 0)); uint16_t* d_vvg = up(std::vector<uint16_t>(v_elems, 0));
+            uint16_t* d_vkr = up(std::vector<uint16_t>(v_elems, 0)); uint16_t* d_vvr = up(std::vector<uint16_t>(v_elems, 0));
+            allocs.insert(allocs.end(), {d_hk, d_hv, d_vkg, d_vvg, d_vkr, d_vvr});
+            rg.slots[i].k_pool = d_vkg; rg.slots[i].v_pool = d_vvg; rg.slots[i].page_table = rg.map[i].page_table;
+            rg.host[i].k_pool = d_hk; rg.host[i].v_pool = d_hv;
+            sr_p[i].k_pool = d_vkr; sr_p[i].v_pool = d_vvr; sr_p[i].page_table = mr[i].page_table;
+            hr_p[i].k_pool = d_hk; hr_p[i].v_pool = d_hv;
+        }
     }
     k::kv_stream_resolve_groups(rg, d_ids, d_steps, cap, s, g_stream);
     for (int i = 0; i < nq; ++i)
-        k::kv_stream_resolve(mr[i], sr_p[i], hr_p[i], k::kKvF16, d_ids + (size_t) i * cap,
+        k::kv_stream_resolve(mr[i], sr_p[i], hr_p[i], fmt, d_ids + (size_t) i * cap,
                              d_steps + (size_t) i * k::kStepCount, 1, cap, s, g_stream);
     ck(cudaDeviceSynchronize(), "sync");
     bool same = true;
     const size_t blk_elems = (size_t) NKV * PS * HD;
+    const size_t blk_sc = (size_t) NKV * PS * NG;
     for (int i = 0; i < nq; ++i) {
         auto pt_g = down(rg.map[i].page_table, (size_t) n_blocks);
         auto pt_r = down(mr[i].page_table, (size_t) n_blocks);
         auto sb_g = down(rg.map[i].slot_block, (size_t) n_slots);
         auto ctl_g = down(rg.map[i].ctl, k::kKvCtlInts);
         auto ctl_r = down(mr[i].ctl, k::kKvCtlInts);
-        auto vk_g = down(rg.slots[i].k_pool, v_elems);
-        auto vv_g = down(rg.slots[i].v_pool, v_elems);
-        auto hk_g = down(rg.host[i].k_pool, h_elems);
-        auto hv_g = down(rg.host[i].v_pool, h_elems);
         if (ctl_g != ctl_r) { same = false; break; }
         std::vector<int> used((size_t) n_slots, 0);
-        for (int64_t b = 0; b < n_blocks; ++b) {
-            if ((pt_g[(size_t) b] >= 0) != (pt_r[(size_t) b] >= 0)) { same = false; break; }
-            const int sl = pt_g[(size_t) b];
-            if (sl >= 0) {
-                if (sl >= n_slots || used[(size_t) sl]++ != 0 || sb_g[(size_t) sl] != b) { same = false; break; }
-                if (std::memcmp(vk_g.data() + (size_t) sl * blk_elems, hk_g.data() + (size_t) b * blk_elems, blk_elems * 2) != 0 ||
-                    std::memcmp(vv_g.data() + (size_t) sl * blk_elems, hv_g.data() + (size_t) b * blk_elems, blk_elems * 2) != 0) {
-                    same = false; break;
+        if (fmt == k::kKvInt8) {
+            auto vk_g = down(rg.slots[i].k_q, v_elems), vv_g = down(rg.slots[i].v_q, v_elems);
+            auto vks_g = down(rg.slots[i].k_scale, v_sc), vvs_g = down(rg.slots[i].v_scale, v_sc);
+            auto hk_g = down(rg.host[i].k_q, h_elems), hv_g = down(rg.host[i].v_q, h_elems);
+            auto hks_g = down(rg.host[i].k_scale, h_sc), hvs_g = down(rg.host[i].v_scale, h_sc);
+            for (int64_t b = 0; b < n_blocks; ++b) {
+                if ((pt_g[(size_t) b] >= 0) != (pt_r[(size_t) b] >= 0)) { same = false; break; }
+                const int sl = pt_g[(size_t) b];
+                if (sl >= 0) {
+                    if (sl >= n_slots || used[(size_t) sl]++ != 0 || sb_g[(size_t) sl] != b) { same = false; break; }
+                    if (std::memcmp(vk_g.data() + (size_t) sl * blk_elems, hk_g.data() + (size_t) b * blk_elems, blk_elems) != 0 ||
+                        std::memcmp(vv_g.data() + (size_t) sl * blk_elems, hv_g.data() + (size_t) b * blk_elems, blk_elems) != 0 ||
+                        std::memcmp(vks_g.data() + (size_t) sl * blk_sc, hks_g.data() + (size_t) b * blk_sc, blk_sc * 2) != 0 ||
+                        std::memcmp(vvs_g.data() + (size_t) sl * blk_sc, hvs_g.data() + (size_t) b * blk_sc, blk_sc * 2) != 0) {
+                        same = false; break;
+                    }
+                }
+            }
+        } else {
+            auto vk_g = down(rg.slots[i].k_pool, v_elems);
+            auto vv_g = down(rg.slots[i].v_pool, v_elems);
+            auto hk_g = down(rg.host[i].k_pool, h_elems);
+            auto hv_g = down(rg.host[i].v_pool, h_elems);
+            for (int64_t b = 0; b < n_blocks; ++b) {
+                if ((pt_g[(size_t) b] >= 0) != (pt_r[(size_t) b] >= 0)) { same = false; break; }
+                const int sl = pt_g[(size_t) b];
+                if (sl >= 0) {
+                    if (sl >= n_slots || used[(size_t) sl]++ != 0 || sb_g[(size_t) sl] != b) { same = false; break; }
+                    if (std::memcmp(vk_g.data() + (size_t) sl * blk_elems, hk_g.data() + (size_t) b * blk_elems, blk_elems * 2) != 0 ||
+                        std::memcmp(vv_g.data() + (size_t) sl * blk_elems, hv_g.data() + (size_t) b * blk_elems, blk_elems * 2) != 0) {
+                        same = false; break;
+                    }
                 }
             }
         }
         if (!same) break;
     }
     char msg[96];
-    std::snprintf(msg, sizeof msg, "kv_stream_resolve_groups n_slots=%d nq=%d (bitwise)", n_slots, nq);
+    std::snprintf(msg, sizeof msg, "kv_stream_resolve_groups %s n_slots=%d nq=%d (bitwise)",
+                  fmt == k::kKvInt8 ? "int8" : "fp16", n_slots, nq);
     check(msg, same);
     cudaFree((void*) d_ids); cudaFree((void*) d_steps);
     for (void* p : allocs) cudaFree(p);
@@ -782,22 +889,28 @@ int main() {
                 k::kWindowMaxT, k::gdn_state_fp16_enabled() ? 1 : 0);
     for (int nq : {1, 4, 8, 12, 16}) {
         if (nq > k::kWindowMaxT) continue;
-        test_qsa_attn_slots(nq, false);
-        test_qsa_attn_slots(nq, true);
+        test_qsa_attn_slots(nq, 0);
+        test_qsa_attn_slots(nq, 1);
+        test_qsa_attn_slots(nq, 5);
         test_gdn_conv_groups(nq, false);
         test_gdn_conv_groups(nq, true);
         test_gdn_step_qfuse_and_canary(nq, false);
         test_gdn_step_qfuse_and_canary(nq, true);
         test_indexer_groups(nq, false);
         test_indexer_groups(nq, true);
-        test_kv_append_slots(nq, false);
-        test_kv_append_slots(nq, true);
+        test_kv_append_slots(nq, 0);
+        test_kv_append_slots(nq, 1);
+        test_kv_append_slots(nq, 5);
         test_ple_slots(nq, false);
         test_ple_slots(nq, true);
     }
     for (int ns : {64, 128, 512, 1024}) {
-        test_kv_resolve_groups(8, ns);
-        if (k::kWindowMaxT >= 16) test_kv_resolve_groups(16, ns);
+        test_kv_resolve_groups(8, ns, k::kKvF16);
+        test_kv_resolve_groups(8, ns, k::kKvInt8);
+        if (k::kWindowMaxT >= 16) {
+            test_kv_resolve_groups(16, ns, k::kKvF16);
+            test_kv_resolve_groups(16, ns, k::kKvInt8);
+        }
     }
     // Stage 13: speculative multi-row per-slot commit kernels (C=1x8, C=2x8, C=4x4, C=8x2)
     for (auto [ng, ntok] : std::vector<std::pair<int, int>>{{1, 8}, {2, 8}, {4, 4}, {8, 2}, {4, 2}}) {

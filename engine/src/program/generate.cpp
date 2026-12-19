@@ -1360,7 +1360,8 @@ void usage() {
                  "                       UD-Q4_K_XL set, where the batched path is quicker from 26 tokens; 0 = off)\n"
                  "  --prefill-yield-tokens N  --serve --batch: a prompt read beside decoding slots goes in pieces of N\n"
                  "                       tokens (on the prompt chunk grid) with ONE decode step for every slot between\n"
-                 "                       two (default: STRATA_PREFILL_YIELD_TOKENS, unset = off; 0 = off)\n"
+                 "                       two (default: STRATA_PREFILL_YIELD_TOKENS, unset = off; 0 = off;\n"
+                 "                       STRATA_PREFILL_YIELD_MODE=chunk yields at whole chunk boundaries)\n"
                  "  --prefill-head-alias --serve: unload the native output head while each fresh prompt is read,\n"
                  "                       then release prompt buffers and reload it before decode\n"
                  "  --suffix-draft N     prompt lookup: draft from an earlier repeat of the last N+ tokens of context\n"
@@ -21211,6 +21212,23 @@ int main(int argc, char** argv) {
                 }
                 return true;
             };
+            namespace pyr = strata::program::prefill_yield;
+            static const pyr::Mode py_mode_cfg = pyr::mode_setting(std::getenv("STRATA_PREFILL_YIELD_MODE"));
+            static const int64_t py_tokens = pyr::tokens_setting(
+                o.prefill_yield_tokens, std::getenv("STRATA_PREFILL_YIELD_TOKENS"), std::getenv("STRATA_Q4_ARCH"));
+            static const pyr::Mode py_eff_mode = pyr::effective_mode(py_mode_cfg, py_tokens);
+            static const bool py_exact = pyr::exact_setting(std::getenv("STRATA_PREFILL_YIELD_TOKENS_EXACT"));
+            static const int64_t py_chunk_cap = pyr::chunk_cap_setting(std::getenv("STRATA_PREFILL_YIELD_CHUNK"));
+            static const double py_min_wait_ms = pyr::min_wait_ms_setting(std::getenv("STRATA_PREFILL_YIELD_MIN_WAIT_MS"));
+            static const int py_steps = pyr::decode_steps_setting(std::getenv("STRATA_PREFILL_YIELD_STEPS"), py_eff_mode);
+            static const bool py_conc1_env = [] {
+                const char* v = std::getenv("STRATA_BATCH_CONCURRENT_READ");
+                return v != nullptr && std::atoi(v) != 0;
+            }();
+            static const bool py_pr_conc_env = [] {
+                const char* v = std::getenv("STRATA_PIPED_CONCURRENT");
+                return v != nullptr && std::atoi(v) != 0;
+            }();
             // lend the slots `tokens` batched prompt tokens need: the prompt path's buffers for min(chunk, tokens
             // rounded up to 256), laid out in the last of the slots it may borrow - per participant, out of that
             // participant's own cache, and marking only that participant's own layers
@@ -21256,8 +21274,24 @@ int main(int argc, char** argv) {
                 const int64_t want_seg = o.prefill_head_alias ? o.prefill_chunk
                                        : split_small > 0 && tokens <= split_small_max ? std::min(want_full, split_small)
                                                                                      : want_full;
+                // Mode::Chunk beside active decoding writers: cap the borrowed chunk so each whole chunk stays short
+                // (~1-2 s) and leaves most experts resident in VRAM for yielded decode steps (0 change when idle / P=1).
+                int64_t py_loan_cap = 0;
+                if (py_eff_mode == pyr::Mode::Chunk && exact <= 0 && !o.prefill_head_alias) {
+                    pyr::ReadState py_ls;
+                    py_ls.mode = py_mode_cfg;
+                    py_ls.tokens = py_tokens;
+                    py_ls.writers = batch_on();
+                    py_ls.text_only = req_imgs.empty();
+                    py_ls.other_concurrent = py_conc1_env || (piped && py_pr_conc_env);
+                    py_ls.lends_experts = !o.no_prefill_borrow;
+                    py_ls.chunk_cap = py_chunk_cap;
+                    py_loan_cap = pyr::loan_cap(py_ls, o.prefill_chunk);
+                }
                 // `exact`: a planned segment read on - the loan it was read with (what is left would size another)
-                const int64_t want = exact > 0 ? std::min(exact, o.prefill_chunk) : want_seg;
+                const int64_t want = exact > 0 ? std::min(exact, o.prefill_chunk)
+                                   : py_loan_cap > 0 ? std::min(want_seg, py_loan_cap)
+                                                     : want_seg;
                 if (want <= 0) {
                     e = "prefill: cannot lend buffers for an empty request segment";
                     return false;
@@ -21303,7 +21337,7 @@ int main(int argc, char** argv) {
                         int64_t need_p = part_slots(p, want_p, tail_p);
                         int64_t want_cut = want;   // the chunk this request asked for (the equal one when keep_equal took it)
 #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
-                        if (pf_declined_eq > 0 && want == want_full) {
+                        if (pf_declined_eq > 0 && want == want_full && py_loan_cap == 0) {
                             const int64_t eq_w = loan_chunk(tokens, pf_declined_eq);
                             const int64_t eq_tail = tail_for(eq_w);
                             const int64_t eq_need = part_slots(p, eq_w, eq_tail);
@@ -21924,22 +21958,18 @@ int main(int argc, char** argv) {
                     }
                     return true;
                 }
-                // Opt-in: STRATA_PREFILL_YIELD_TOKENS=N / --prefill-yield-tokens N (unset / 0: this block is skipped and
-                // nothing below changes).  Beside decoding writer slots the read goes in sub-pieces of N tokens on the
-                // read's chunk grid (prefill_yield.hpp: the plan's chunk, else the buffers'), and between two sub-pieces
-                // every writer runs exactly ONE decode step - off the pipeline one batch window (batch_step); on the
-                // pipelined groups one window per active group (pump), then the pipeline is drained before the next
-                // sub-piece.  Token-budgeted: no timer.  A BYIELD is taken at a sub-piece end on the grid.  With no
-                // writer decoding (from the start, or once the last one finished) the rest of the read goes on below,
-                // as before.  STRATA_PREFILL_YIELD_TOKENS_EXACT=1: whole grid chunks only (the reader reads the same
-                // chunks as off; the writers' rows never depend on the read) and off where the read lends expert slots.
+                // Opt-in prefill yielding beside active decoding slots (prefill_yield.hpp):
+                //   - STRATA_PREFILL_YIELD_MODE=chunk: whole-chunk boundary / wait-aware yield (keeps native chunk size,
+                //     optional STRATA_PREFILL_YIELD_CHUNK / STRATA_PREFILL_YIELD_MIN_WAIT_MS / STRATA_PREFILL_YIELD_STEPS).
+                //   - STRATA_PREFILL_YIELD_TOKENS=N / --prefill-yield-tokens N (legacy): token-budgeted sub-pieces on the
+                //     read's chunk grid with one decode step between pieces (STRATA_PREFILL_YIELD_TOKENS_EXACT=1 keeps
+                //     whole grid chunks only).
+                //   - STRATA_PREFILL_YIELD_MODE=off (or unset with tokens==0): skipped completely (0 overhead).
+                // With no writer decoding (from the start, or once the last one finished) the rest runs below as before.
                 // STRATA_PIPED_CONCURRENT (above) and STRATA_BATCH_CONCURRENT_READ win when they are on.
-                static const int64_t py_tokens = strata::program::prefill_yield::tokens_setting(
-                    o.prefill_yield_tokens, std::getenv("STRATA_PREFILL_YIELD_TOKENS"), std::getenv("STRATA_Q4_ARCH"));
-                if (py_tokens > 0) {
-                    namespace pyr = strata::program::prefill_yield;
-                    static const bool py_exact = pyr::exact_setting(std::getenv("STRATA_PREFILL_YIELD_TOKENS_EXACT"));
+                if (py_eff_mode != pyr::Mode::Off) {
                     pyr::ReadState py_rs;
+                    py_rs.mode = py_mode_cfg;
                     py_rs.tokens = py_tokens;
                     py_rs.exact = py_exact;
                     py_rs.writers = batch_on();
@@ -21947,87 +21977,158 @@ int main(int argc, char** argv) {
                     py_rs.other_concurrent = conc1;
                     py_rs.lends_experts = !o.no_prefill_borrow;
                     py_rs.grid = planned ? plan.chunk : C;
+                    py_rs.chunk_cap = py_chunk_cap;
                     const int64_t py_piece = pyr::sub_piece(py_rs);
                     if (py_piece > 0) {
                         const int64_t py_a = a0;
                         const auto py_t0 = Clock::now();
+                        auto py_wait_t0 = py_t0;
                         const int64_t py_rows0 = pipe_rows;
-                        int64_t py_pieces = 0, py_rounds = 0, py_stuck = 0;
+                        int64_t py_pieces = 0, py_yields = 0, py_rounds = 0, py_stuck = 0;
                         double py_dec_ms = 0.0;
                         int64_t q = a0;
+                        auto drain_ctrl = [&](bool allow_byield, int& out_ys) {
+                            // a BSTOP that came meanwhile ends its slot at its next window; a BYIELD (on the grid,
+                            // before segment end) is for this read
+                            std::lock_guard<std::mutex> lk(in_mu);
+                            for (auto it = in_lines.begin(); it != in_lines.end();) {
+                                if (it->rfind("BSTOP ", 0) == 0) {
+                                    const int b = std::atoi(it->c_str() + 6);
+                                    if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
+                                    it = in_lines.erase(it);
+                                } else if (allow_byield && out_ys < 0 && it->rfind("BYIELD ", 0) == 0) {
+                                    out_ys = std::atoi(it->c_str() + 7);
+                                    it = in_lines.erase(it);
+                                } else {
+                                    ++it;
+                                }
+                            }
+                        };
+                        auto any_slot_stopping = [&]() {
+                            for (const BSlot& b : bs)
+                                if (b.active && b.stop) return true;
+                            return false;
+                        };
+                        struct PromptReadGuard {
+                            bool& flag;
+                            explicit PromptReadGuard(bool& f) : flag(f) { flag = true; }
+                            ~PromptReadGuard() { flag = false; }
+                        };
                         while (q < b0) {
+                            if (stop_req.load()) {
+                                e = "cancelled";
+                                return false;
+                            }
                             const int64_t r = pyr::piece_end(q, b0, py_piece);
                             if (!run(q, r)) return false;
                             ++py_pieces;
                             q = r;
-                            if (q >= b0) break;
+                            const bool at_end = q >= b0;
+                            if (at_end && py_eff_mode != pyr::Mode::Chunk) break;
                             int ys = -1;
-                            const bool grid_pt = pyr::on_grid(py_a, q, py_rs.grid);
-                            {   // a BSTOP that came meanwhile ends its slot at its next window; a BYIELD (on the grid) is
-                                // for this read
-                                std::lock_guard<std::mutex> lk(in_mu);
-                                for (auto it = in_lines.begin(); it != in_lines.end();) {
-                                    if (it->rfind("BSTOP ", 0) == 0) {
-                                        const int b = std::atoi(it->c_str() + 6);
-                                        if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
-                                        it = in_lines.erase(it);
-                                    } else if (grid_pt && ys < 0 && it->rfind("BYIELD ", 0) == 0) {
-                                        ys = std::atoi(it->c_str() + 7);
-                                        it = in_lines.erase(it);
-                                    } else {
-                                        ++it;
-                                    }
-                                }
-                            }
-                            if (ys >= 0 && give_way(ys, q, e)) return false;
+                            const bool grid_pt = !at_end && pyr::on_grid(py_a, q, py_rs.grid);
+                            drain_ctrl(grid_pt, ys);
+                            if (!at_end && ys >= 0 && give_way(ys, q, e)) return false;
                             if (!batch_on()) break;   // the last writer finished: the rest goes on below, as before
-                            const auto td = Clock::now();
-                            in_prompt_read = true;
-                            if (piped) {   // one window per active group, then nothing in flight before the next piece
-                                pyr::PipedRound round(pg.size());
-                                round.start([&](int gi) { return group_active(gi); });
-                                for (bool over = !round.owes_any(); !over;) {
-                                    if (!pump(true)) {
-                                        in_prompt_read = false; batch_fatal = true; e = "a pipelined batch window failed";
-                                        return false;
-                                    }
-                                    over = round.after_pump([&](int gi) { return pg[(size_t) gi].inflight; },
-                                                            [&](int gi) { return group_active(gi); }, pipe_inflight());
-                                }
-                                if (!pipe_drain()) {
-                                    in_prompt_read = false; batch_fatal = true; e = "a pipelined batch window failed";
-                                    return false;
-                                }
-                                if (round.stuck) ++py_stuck;
-                            } else if (!batch_step()) {
-                                in_prompt_read = false; batch_fatal = true; e = "a batch window failed";
-                                return false;
+                            const double wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - py_wait_t0).count();
+                            if (!pyr::should_yield(py_eff_mode, true, at_end, wait_ms, py_min_wait_ms, any_slot_stopping())) {
+                                if (at_end) break;
+                                continue;
                             }
-                            in_prompt_read = false;
+                            const auto td = Clock::now();
+                            int64_t burst_rounds = 0;
+                            {
+                                const PromptReadGuard prg(in_prompt_read);
+                                for (int step = 0; step < py_steps && batch_on(); ++step) {
+                                    if (step > 0) {
+                                        if (stop_req.load()) break;
+                                        int ign_ys = -1;
+                                        drain_ctrl(false, ign_ys);
+                                    }
+                                    if (piped) {   // one window per active group, then nothing in flight before the next step/piece
+                                        pyr::PipedRound round(pg.size());
+                                        round.start([&](int gi) { return group_active(gi); });
+                                        if (!round.owes_any()) break;
+                                        for (bool over = false; !over;) {
+                                            if (!pump(true)) {
+                                                batch_fatal = true;
+                                                e = "a pipelined batch window failed";
+                                                return false;
+                                            }
+                                            over = round.after_pump([&](int gi) { return pg[(size_t) gi].inflight; },
+                                                                    [&](int gi) { return group_active(gi); }, pipe_inflight());
+                                        }
+                                        if (!pipe_drain()) {
+                                            batch_fatal = true;
+                                            e = "a pipelined batch window failed";
+                                            return false;
+                                        }
+                                        ++burst_rounds;
+                                        ++py_rounds;
+                                        if (round.stuck) {
+                                            ++py_stuck;
+                                            break;
+                                        }
+                                    } else {
+                                        if (!batch_step()) {
+                                            batch_fatal = true;
+                                            e = "a batch window failed";
+                                            return false;
+                                        }
+                                        ++burst_rounds;
+                                        ++py_rounds;
+                                    }
+                                }
+                            }
                             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - td).count();
-                            ++il_parts;
-                            il_ms += ms;
-                            ++py_rounds;
-                            py_dec_ms += ms;
-                            if (trace) {
-                                std::fprintf(stderr, "strata trace: prefill yield: read to %lld, then one decode step "
-                                                     "(%.1f ms)\n", (long long) q, ms);
-                                std::fflush(stderr);
+                            py_wait_t0 = Clock::now();
+                            if (burst_rounds > 0) {
+                                ++py_yields;
+                                ++il_parts;
+                                il_ms += ms;
+                                py_dec_ms += ms;
+                                if (trace) {
+                                    std::fprintf(stderr, "strata trace: prefill yield (%s): read to %lld, then %lld decode step(s) "
+                                                         "(%.1f ms, waited %.0f ms)\n",
+                                                 py_eff_mode == pyr::Mode::Chunk ? "chunk" : "tokens", (long long) q,
+                                                 (long long) burst_rounds, ms, wait_ms);
+                                    std::fflush(stderr);
+                                }
+                            }
+                            if (at_end || !batch_on()) break;
+                        }
+                        if (py_rounds > 0 || py_stuck > 0) {
+                            if (py_eff_mode == pyr::Mode::Chunk) {
+                                std::fprintf(stderr, "strata batch: prefill yield (chunk mode, %lld-token chunks, steps=%d, min_wait=%.0fms): "
+                                                     "read %lld tokens in %lld pieces in %.0f ms; %lld decode steps across %lld yields (%.0f ms%s%s)\n",
+                                             (long long) py_piece, py_steps, py_min_wait_ms, (long long) (q - py_a),
+                                             (long long) py_pieces,
+                                             std::chrono::duration<double, std::milli>(Clock::now() - py_t0).count(),
+                                             (long long) py_rounds, (long long) py_yields, py_dec_ms,
+                                             piped ? (", " + std::to_string((long long) (pipe_rows - py_rows0)) + " rows").c_str()
+                                                   : "",
+                                             py_stuck > 0 ? (", " + std::to_string((long long) py_stuck) +
+                                                             " rounds where a group could not start").c_str()
+                                                          : "");
+                            } else {
+                                std::fprintf(stderr, "strata batch: prefill yield (%lld-token pieces%s): read %lld tokens in %lld "
+                                                     "pieces in %.0f ms; %lld decode steps between them (%.0f ms%s%s)\n",
+                                             (long long) py_piece, py_exact ? ", exact" : "", (long long) (q - py_a),
+                                             (long long) py_pieces,
+                                             std::chrono::duration<double, std::milli>(Clock::now() - py_t0).count(),
+                                             (long long) py_rounds, py_dec_ms,
+                                             piped ? (", " + std::to_string((long long) (pipe_rows - py_rows0)) + " rows").c_str()
+                                                   : "",
+                                             py_stuck > 0 ? (", " + std::to_string((long long) py_stuck) +
+                                                             " rounds where a group could not start").c_str()
+                                                          : "");
                             }
                         }
-                        if (py_rounds > 0 || py_stuck > 0)   // (a read of one piece had no step to report)
-                            std::fprintf(stderr, "strata batch: prefill yield (%lld-token pieces%s): read %lld tokens in %lld "
-                                                 "pieces in %.0f ms; %lld decode steps between them (%.0f ms%s%s)\n",
-                                         (long long) py_piece, py_exact ? ", exact" : "", (long long) (q - py_a),
-                                         (long long) py_pieces,
-                                         std::chrono::duration<double, std::milli>(Clock::now() - py_t0).count(),
-                                         (long long) py_rounds, py_dec_ms,
-                                         piped ? (", " + std::to_string((long long) (pipe_rows - py_rows0)) + " rows").c_str()
-                                               : "",
-                                         py_stuck > 0 ? (", " + std::to_string((long long) py_stuck) +
-                                                         " rounds where a group could not start").c_str()
-                                                      : "");
                         if (q >= b0) return true;
+                        if (stop_req.load()) {
+                            e = "cancelled";
+                            return false;
+                        }
                         a0 = q;   // no writer decodes any more: the rest of the read goes on below, as before
                     }
                 }

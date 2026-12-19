@@ -1,0 +1,50 @@
+{
+  "ctx18k_g0": {
+    "wall_s": 10.54,
+    "prompt_tokens": 19760,
+    "completion_tokens": 256,
+    "text_head": "The document repeats five distinct themes (DOC18K-A through E) cyclically. Summarize them.**Summary of the five recurring architectural themes**\n\nThe document cycles through five distinct technical passages (labeled DOC18K‑A through DOC18K‑"
+  },
+  "ctx18k_g1": {
+    "wall_s": 10.933,
+    "prompt_tokens": 19761,
+    "completion_tokens": 256,
+    "text_head": "The user asks to explain how Vega20 wavefront scheduling interacts with sparse attention top-k gathering. I should ground in the provided sections (DOC18K-A and DOC18K-B), and be careful about what's actually in the documents vs. what I'm i"
+  },
+  "ctx79k_t1": {
+    "wall_s": 39.097,
+    "prompt_tokens": 79015,
+    "completion_tokens": 320,
+    "text_head": "The document is highly repetitive: 1065 sections cycling through 5 unique checkpoint contents (DOC72K-A through DOC72K-E). The user asks to summarize the five technical themes in detail. I should note the repetition and summarize the five t"
+  },
+  "ctx79k_t2": {
+    "wall_s": 2.593,
+    "prompt_tokens": 79359,
+    "completion_tokens": 320,
+    "text_head": "The user asks how the five mechanisms interact under memory bandwidth constraints. The document itself only contains five one-sentence statements — it doesn't contain the interaction analysis. So I should synthesize: explain how the mechani"
+  },
+  "ctx169k_t1": {
+    "wall_s": 84.795,
+    "prompt_tokens": 168764,
+    "completion_tokens": 320,
+    "text_head": "The user wants a list of key architectural tradeoffs described across the sections. There are five repeating document types (A–E). Each describes some tradeoff. Let me extract them.\n\nDOC150K-A: GPU microarchitecture — wavefront scheduling b"
+  },
+  "ctx169k_t2": {
+    "wall_s": 2.354,
+    "prompt_tokens": 169110,
+    "completion_tokens": 320,
+    "text_head": "The user asks: \"Which bottleneck dominates at 169K context length and why?\"\n\nBut wait — the document never actually specifies anything about 169K context length. Let me check. The sections describe:\n- A: GPU microarchitecture, Vega20 gfx906"
+  },
+  "ctx245k_t1": {
+    "wall_s": 125.529,
+    "prompt_tokens": 245583,
+    "completion_tokens": 320,
+    "text_head": "The user wants a structured summary of the memory, attention, and caching principles in the archive. The archive consists of 5 distinct content types (DOC245K-A through E) repeated cyclically across 3195 sections. Let me summarize the disti"
+  },
+  "ctx245k_t2": {
+    "wall_s": 2.604,
+    "prompt_tokens": 245937,
+    "completion_tokens": 320,
+    "text_head": "The user is asking a specific technical question: \"Explain how KV cache quantization reduces PCIe Gen3 bottlenecks at 245K context.\"\n\nInteresting — this question isn't actually answered directly in the archive. The archive contains five rec"
+  }
+}

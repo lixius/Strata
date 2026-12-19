@@ -176,6 +176,226 @@ int main() {
     CHECK(py::q4_pass_tokens(2048, 600, false, true) == 512);
     CHECK(py::q4_pass_tokens(0, 512, false, true) == 1);
 
+    // ---- Stage Q4-14: STRATA_PREFILL_YIELD_MODE=chunk (whole-chunk boundary / wait-aware yield) ----
+    // mode_setting & effective_mode: backward-compatible Auto, explicit Off kill switch, Tokens, Chunk
+    CHECK(py::mode_setting(nullptr) == py::Mode::Auto);
+    CHECK(py::mode_setting("") == py::Mode::Auto);
+    CHECK(py::mode_setting("0") == py::Mode::Off);
+    CHECK(py::mode_setting("off") == py::Mode::Off);
+    CHECK(py::mode_setting("OFF") == py::Mode::Off);
+    CHECK(py::mode_setting("none") == py::Mode::Off);
+    CHECK(py::mode_setting("false") == py::Mode::Off);
+    CHECK(py::mode_setting("chunk") == py::Mode::Chunk);
+    CHECK(py::mode_setting("CHUNK") == py::Mode::Chunk);
+    CHECK(py::mode_setting("chunks") == py::Mode::Chunk);
+    CHECK(py::mode_setting("whole") == py::Mode::Chunk);
+    CHECK(py::mode_setting("1") == py::Mode::Chunk);
+    CHECK(py::mode_setting("tokens") == py::Mode::Tokens);
+    CHECK(py::mode_setting("token") == py::Mode::Tokens);
+    CHECK(py::mode_setting("subchunk") == py::Mode::Tokens);
+    CHECK(py::mode_setting("unknown_val") == py::Mode::Auto);
+
+    CHECK(py::effective_mode(py::Mode::Auto, 0) == py::Mode::Off);
+    CHECK(py::effective_mode(py::Mode::Auto, 512) == py::Mode::Tokens);
+    CHECK(py::effective_mode(py::Mode::Off, 512) == py::Mode::Off);      // explicit Off overrides tokens/STRATA_Q4_ARCH
+    CHECK(py::effective_mode(py::Mode::Tokens, 0) == py::Mode::Off);
+    CHECK(py::effective_mode(py::Mode::Tokens, 1024) == py::Mode::Tokens);
+    CHECK(py::effective_mode(py::Mode::Chunk, 0) == py::Mode::Chunk);
+    CHECK(py::effective_mode(py::Mode::Chunk, 512) == py::Mode::Chunk);  // chunk mode ignores legacy token budget
+
+    // chunk_cap_setting: default 4096, explicit 0/off/none/full disables cap, positive rounds down to 256 grid
+    CHECK(py::chunk_cap_setting(nullptr) == py::kDefaultChunkCap);
+    CHECK(py::chunk_cap_setting("") == py::kDefaultChunkCap);
+    CHECK(py::chunk_cap_setting("abc") == py::kDefaultChunkCap);
+    CHECK(py::chunk_cap_setting("4096x") == py::kDefaultChunkCap);
+    CHECK(py::chunk_cap_setting("0") == 0);
+    CHECK(py::chunk_cap_setting("-1") == 0);
+    CHECK(py::chunk_cap_setting("off") == 0);
+    CHECK(py::chunk_cap_setting("none") == 0);
+    CHECK(py::chunk_cap_setting("FULL") == 0);
+    CHECK(py::chunk_cap_setting("2048") == 2048);
+    CHECK(py::chunk_cap_setting("4096") == 4096);
+    CHECK(py::chunk_cap_setting("3000") == 2816);   // 11 * 256
+    CHECK(py::chunk_cap_setting("100") == 256);     // floored to kMinChunkCap
+
+    // min_wait_ms_setting: unset / <=0 / non-finite -> 0.0
+    CHECK(py::min_wait_ms_setting(nullptr) == 0.0);
+    CHECK(py::min_wait_ms_setting("") == 0.0);
+    CHECK(py::min_wait_ms_setting("0") == 0.0);
+    CHECK(py::min_wait_ms_setting("-50") == 0.0);
+    CHECK(py::min_wait_ms_setting("abc") == 0.0);
+    CHECK(py::min_wait_ms_setting("100ms") == 0.0);
+    CHECK(py::min_wait_ms_setting("nan") == 0.0);
+    CHECK(py::min_wait_ms_setting("inf") == 0.0);
+    CHECK(py::min_wait_ms_setting("500") == 500.0);
+    CHECK(py::min_wait_ms_setting("125.5") == 125.5);
+
+    // decode_steps_setting: defaults to 2 in Chunk mode, 1 in Tokens/Off, clamped to [1, kMaxDecodeSteps]
+    CHECK(py::decode_steps_setting(nullptr, py::Mode::Chunk) == py::kDefaultChunkSteps);
+    CHECK(py::decode_steps_setting(nullptr, py::Mode::Tokens) == 1);
+    CHECK(py::decode_steps_setting(nullptr, py::Mode::Off) == 1);
+    CHECK(py::decode_steps_setting("", py::Mode::Chunk) == py::kDefaultChunkSteps);
+    CHECK(py::decode_steps_setting("0", py::Mode::Chunk) == py::kDefaultChunkSteps);
+    CHECK(py::decode_steps_setting("-3", py::Mode::Chunk) == py::kDefaultChunkSteps);
+    CHECK(py::decode_steps_setting("bad", py::Mode::Chunk) == py::kDefaultChunkSteps);
+    CHECK(py::decode_steps_setting("1", py::Mode::Chunk) == 1);
+    CHECK(py::decode_steps_setting("4", py::Mode::Chunk) == 4);
+    CHECK(py::decode_steps_setting("999", py::Mode::Chunk) == py::kMaxDecodeSteps);
+    CHECK(py::decode_steps_setting("3", py::Mode::Tokens) == 3);
+
+    // loan_cap: single-stream P=1 (writers=false) gets 0 (zero overhead / unchanged chunk); active writers cap 32K -> 4096
+    {
+        py::ReadState s;
+        s.mode = py::Mode::Chunk;
+        s.writers = false;
+        s.lends_experts = true;
+        s.chunk_cap = 4096;
+        CHECK(py::loan_cap(s, 32768) == 0);   // P=1 / no active writers: keep full 32K chunk
+
+        s.writers = true;
+        CHECK(py::loan_cap(s, 32768) == 4096);
+        CHECK(py::loan_cap(s, 2048) == 2048); // never inflates past max_chunk
+        CHECK(py::loan_cap(s, 128) == 128);
+        s.chunk_cap = 2048;
+        CHECK(py::loan_cap(s, 32768) == 2048);
+        s.chunk_cap = 0;
+        CHECK(py::loan_cap(s, 32768) == 0);   // explicit uncapped chunk mode
+        s.chunk_cap = 4096;
+        s.text_only = false;
+        CHECK(py::loan_cap(s, 32768) == 0);
+        s.text_only = true;
+        s.other_concurrent = true;
+        CHECK(py::loan_cap(s, 32768) == 0);
+        s.other_concurrent = false;
+        s.mode = py::Mode::Auto;
+        s.tokens = 512;
+        CHECK(py::loan_cap(s, 32768) == 0);   // legacy token mode does not change loan sizing
+        s.mode = py::Mode::Off;
+        CHECK(py::loan_cap(s, 32768) == 0);
+    }
+
+    // sub_piece in Mode::Chunk: whole native chunks intact (no sub-chunk slicing on borrowed buffers), 0 on P=1 / Off
+    {
+        py::ReadState s;
+        s.mode = py::Mode::Chunk;
+        s.writers = false;
+        s.lends_experts = true;
+        s.grid = 4096;
+        CHECK(py::sub_piece(s) == 0);         // P=1: zero overhead, usual path
+
+        s.writers = true;
+        CHECK(py::sub_piece(s) == 4096);      // exact native chunk
+        s.grid = 2048;
+        CHECK(py::sub_piece(s) == 2048);
+        s.tokens = 512;                       // legacy token value does NOT sub-slice chunk mode!
+        s.grid = 4096;
+        CHECK(py::sub_piece(s) == 4096);
+        s.chunk_cap = 1024;                   // borrowed buffers: still keeps full native grid (no sub-slicing!)
+        CHECK(py::sub_piece(s) == 4096);
+
+        // owned buffers (!lends_experts): honors chunk_cap cleanly on grid divisors, keeps full grid when uncapped
+        s.lends_experts = false;
+        s.grid = 8192;
+        s.chunk_cap = 4096;
+        CHECK(py::sub_piece(s) == 4096);
+        CHECK(8192 % py::sub_piece(s) == 0);
+        s.chunk_cap = 0;
+        CHECK(py::sub_piece(s) == 8192);
+        s.chunk_cap = 4096;
+        s.grid = 2048;
+        CHECK(py::sub_piece(s) == 2048);
+
+        // non-text, other concurrent, explicit Off -> 0
+        s.text_only = false;
+        CHECK(py::sub_piece(s) == 0);
+        s.text_only = true;
+        s.other_concurrent = true;
+        CHECK(py::sub_piece(s) == 0);
+        s.other_concurrent = false;
+        s.mode = py::Mode::Off;
+        s.tokens = 512;
+        CHECK(py::sub_piece(s) == 0);
+    }
+
+    // should_yield: wait-aware gating, end-of-segment refill protection, BSTOP immediate wakeup, legacy Tokens compat
+    CHECK(!py::should_yield(py::Mode::Off, true, false, 5000.0, 0.0));
+    CHECK(!py::should_yield(py::Mode::Chunk, false, false, 5000.0, 0.0));
+    CHECK(!py::should_yield(py::Mode::Chunk, false, false, 5000.0, 0.0, true));
+    // legacy Tokens: strictly token-budgeted (!at_end), never yields at segment end
+    CHECK(py::should_yield(py::Mode::Tokens, true, false, 0.0, 10000.0));
+    CHECK(!py::should_yield(py::Mode::Tokens, true, true, 10000.0, 0.0));
+    // Chunk mode with min_wait_ms = 0: always yields at intermediate boundaries; at end requires >= kEndYieldMinWaitMs
+    CHECK(py::should_yield(py::Mode::Chunk, true, false, 0.0, 0.0));
+    CHECK(py::should_yield(py::Mode::Chunk, true, false, 1800.0, 0.0));
+    CHECK(!py::should_yield(py::Mode::Chunk, true, true, 150.0, 0.0));                  // short tail skips redundant end yield
+    CHECK(py::should_yield(py::Mode::Chunk, true, true, py::kEndYieldMinWaitMs, 0.0)); // full final chunk yields before refill
+    // Chunk mode with min_wait_ms = 1000: gates intermediate & end yields until elapsed >= 1000 ms
+    CHECK(!py::should_yield(py::Mode::Chunk, true, false, 550.0, 1000.0));
+    CHECK(!py::should_yield(py::Mode::Chunk, true, false, 999.9, 1000.0));
+    CHECK(py::should_yield(py::Mode::Chunk, true, false, 1000.0, 1000.0));
+    CHECK(!py::should_yield(py::Mode::Chunk, true, true, 500.0, 1000.0));
+    CHECK(py::should_yield(py::Mode::Chunk, true, true, 1200.0, 1000.0));
+    // BSTOP pending (stopping=true): bypasses min_wait_ms and end floor so cancelled writer settles immediately
+    CHECK(py::should_yield(py::Mode::Chunk, true, false, 10.0, 5000.0, true));
+    CHECK(py::should_yield(py::Mode::Chunk, true, true, 10.0, 5000.0, true));
+
+    // Simulated chunk-mode schedule: 33,000-token prompt on 32K-capable GPU with 4096 cap (8 full chunks + 232-tok tail)
+    {
+        py::ReadState s;
+        s.mode = py::Mode::Chunk;
+        s.writers = true;
+        s.lends_experts = true;
+        s.chunk_cap = 4096;
+        const int64_t capped = py::loan_cap(s, 32768);
+        CHECK(capped == 4096);
+        s.grid = capped;
+        const int64_t piece = py::sub_piece(s);
+        CHECK(piece == 4096);
+        int pieces = 0, yields = 0;
+        for (int64_t q = 0, b0 = 33000; q < b0;) {
+            const int64_t r = py::piece_end(q, b0, piece);
+            const double chunk_ms = (double) (r - q) * 0.46;   // ~1884 ms per 4096 chunk, ~107 ms for 232-tok tail
+            ++pieces;
+            q = r;
+            const bool at_end = q >= b0;
+            if (!at_end) CHECK(py::on_grid(0, q, s.grid));
+            if (py::should_yield(py::Mode::Chunk, true, at_end, chunk_ms, 0.0)) ++yields;
+        }
+        CHECK(pieces == 9);
+        CHECK(yields == 8);   // 8 full chunks yielded; tiny 232-tok tail (~107 ms < 250 ms) skipped redundant end yield
+    }
+
+    // Exact-multiple 32,768-token prompt (8 x 4096): yields after all 8 chunks (including end yield before refill)
+    {
+        int pieces = 0, yields = 0;
+        for (int64_t q = 0, b0 = 32768; q < b0;) {
+            const int64_t r = py::piece_end(q, b0, 4096);
+            ++pieces;
+            q = r;
+            if (py::should_yield(py::Mode::Chunk, true, q >= b0, 1900.0, 0.0)) ++yields;
+        }
+        CHECK(pieces == 8);
+        CHECK(yields == 8);
+    }
+
+    // MIN_WAIT_MS gating with 1024-token chunks (~550 ms each) and min_wait_ms = 1500 ms: yields every 3rd chunk
+    {
+        int pieces = 0, yields = 0;
+        double wait_ms = 0.0;
+        for (int64_t q = 0, b0 = 8192; q < b0;) {
+            const int64_t r = py::piece_end(q, b0, 1024);
+            ++pieces;
+            q = r;
+            wait_ms += 550.0;
+            if (py::should_yield(py::Mode::Chunk, true, q >= b0, wait_ms, 1500.0)) {
+                ++yields;
+                wait_ms = 0.0;
+            }
+        }
+        CHECK(pieces == 8);
+        CHECK(yields == 2);   // chunks 3 (1650 ms) and 6 (1650 ms); chunks 7-8 accumulate 1100 ms < 1500 ms
+    }
+
     if (fails == 0) std::printf("prefill_yield_test: ok\n");
     return fails == 0 ? 0 : 1;
 }

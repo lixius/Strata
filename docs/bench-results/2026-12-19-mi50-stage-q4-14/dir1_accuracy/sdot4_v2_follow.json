@@ -1,0 +1,16 @@
+{
+  "kl_32k": {
+    "prompt_tokens": 30877,
+    "completion_tokens": 128,
+    "wall_s": 16.18,
+    "content_head": "",
+    "reasoning_head": "The user wants a detailed, structured engineering analysis covering four topics from the archive: memory hierarchy bottlenecks, sparse attention indexing, register allocation tradeoffs, and speculativ"
+  },
+  "kl_76k": {
+    "prompt_tokens": 73179,
+    "completion_tokens": 128,
+    "wall_s": 35.872,
+    "content_head": "",
+    "reasoning_head": "The user wants a synthesis of the systems engineering principles across the entries into a multi-section technical design review covering HBM2 bandwidth, NUMA virtual memory, compiler register pressur"
+  }
+}
