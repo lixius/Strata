@@ -3081,6 +3081,7 @@ __global__ void __launch_bounds__(PA906_TH, 3) prompt_attn_gfx906_kernel(
 }
 
 #include "gfx906_qsa_prompt_i8.cuh"
+#include "gfx906_qsa_prompt_f16.cuh"
 
 bool gfx906_pa_enabled() {
     static const bool on = [] {
@@ -3115,8 +3116,13 @@ bool launch_gfx906(const float* q, const QsaAttnPools& pools, const int32_t* ids
             const float* qfq = gate_qf + (size_t) q0 * s.n_head * 2 * HD;
             uint16_t* o16q = gate_o16 + (size_t) q0 * gate_ld;
             if (kv_fp16) {
-                if (fast) prompt_attn_gfx906_kernel<false, true, 1><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, nullptr, (int) cap, qfq, o16q, gate_ld);
-                else prompt_attn_gfx906_kernel<true, true, 1><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, nullptr, (int) cap, qfq, o16q, gate_ld);
+                if (gfx906_pa_f16_v2_on()) {
+                    if (fast) gfx906_prompt_attn_f16_v2_kernel<false, true><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, nullptr, (int) cap, qfq, o16q, gate_ld);
+                    else gfx906_prompt_attn_f16_v2_kernel<true, true><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, nullptr, (int) cap, qfq, o16q, gate_ld);
+                } else {
+                    if (fast) prompt_attn_gfx906_kernel<false, true, 1><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, nullptr, (int) cap, qfq, o16q, gate_ld);
+                    else prompt_attn_gfx906_kernel<true, true, 1><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, nullptr, (int) cap, qfq, o16q, gate_ld);
+                }
             } else if (gfx906_pa_i8_sdot4_on()) {
                 if (fast) gfx906_prompt_attn_i8_sdot4_kernel<false, true><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, nullptr, (int) cap, qfq, o16q, gate_ld);
                 else gfx906_prompt_attn_i8_sdot4_kernel<true, true><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, nullptr, (int) cap, qfq, o16q, gate_ld);
@@ -3130,8 +3136,13 @@ bool launch_gfx906(const float* q, const QsaAttnPools& pools, const int32_t* ids
                 if (fast) prompt_attn_gfx906_kernel<false, false, 2><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap);
                 else prompt_attn_gfx906_kernel<true, false, 2><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap);
             } else if (kv_fp16) {
-                if (fast) prompt_attn_gfx906_kernel<false, false, 1><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap);
-                else prompt_attn_gfx906_kernel<true, false, 1><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap);
+                if (gfx906_pa_f16_v2_on()) {
+                    if (fast) gfx906_prompt_attn_f16_v2_kernel<false, false><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap);
+                    else gfx906_prompt_attn_f16_v2_kernel<true, false><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap);
+                } else {
+                    if (fast) prompt_attn_gfx906_kernel<false, false, 1><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap);
+                    else prompt_attn_gfx906_kernel<true, false, 1><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap);
+                }
             } else if (gfx906_pa_i8_sdot4_on()) {
                 if (fast) gfx906_prompt_attn_i8_sdot4_kernel<false, false><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap);
                 else gfx906_prompt_attn_i8_sdot4_kernel<true, false><<<grid, PA906_TH, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap);

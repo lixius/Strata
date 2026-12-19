@@ -1,0 +1,43 @@
+{
+  "n_reqs": 0,
+  "tot_tok": 0,
+  "tot_ms": 0,
+  "tot_acc": 0,
+  "tot_att": 0,
+  "tot_rnd": 0,
+  "agg_tok_s": 0.0,
+  "ms_rnd": 0.0,
+  "tok_rnd": 0.0,
+  "acc_pct": 0.0,
+  "tot_prompt_read_tok": 0,
+  "tot_prompt_ms": 0,
+  "vram_free_mib": 1011,
+  "major_faults_lines": [
+    "strata serve: file tier I/O this request: the OS read 0.0 MB from storage (0 major faults) for 0.0 MB of expert reads",
+    "strata serve: file tier I/O this request: the OS read 0.0 MB from storage (0 major faults) for 0.0 MB of expert reads",
+    "strata serve: file tier I/O this request: the OS read 0.0 MB from storage (0 major faults) for 0.0 MB of expert reads",
+    "strata serve: file tier I/O this request: the OS read 0.0 MB from storage (0 major faults) for 0.0 MB of expert reads",
+    "strata serve: file tier I/O this request: the OS read 0.0 MB from storage (0 major faults) for 0.0 MB of expert reads"
+  ],
+  "kv_lines": [
+    "strata generate: KV streaming: 49152 of 524288 cells per QSA layer in VRAM, the K/V in 10.00 GiB of pinned RAM",
+    "strata prefill: HIP device 0 gfx906:sramecc+:xnack- - STRATA_HIP_PROMPT_F16=1: the prompt's 16-bit GEMMs run FP16 in and out (rocBLAS is tuned only for that on gfx103x; not bit-identical to the default)",
+    "PROFILE, ranked by routing frequency, no eviction.",
+    "strata serve: every expert is in the GPU cache (10240 of 10240): the CPU prefill share has nothing to take, so it is not armed by default (STRATA_PREFILL_CPU_SHARE=auto forces it)",
+    "strata serve: KV streaming: 100.00% of 1930 block reads hit VRAM, 0 misses (0.0 MiB read from RAM)",
+    "strata serve: KV streaming: 100.00% of 2760 block reads hit VRAM, 0 misses (0.0 MiB read from RAM)",
+    "strata serve: KV streaming: 100.00% of 2880 block reads hit VRAM, 0 misses (0.0 MiB read from RAM)",
+    "strata serve: KV streaming: 100.00% of 2310 block reads hit VRAM, 0 misses (0.0 MiB read from RAM)",
+    "strata serve: KV streaming: 100.00% of 3380 block reads hit VRAM, 0 misses (0.0 MiB read from RAM)",
+    "strata serve: KV streaming: 100.00% of 3510 block reads hit VRAM, 0 misses (0.0 MiB read from RAM)",
+    "strata serve: KV streaming: 100.00% of 2760 block reads hit VRAM, 0 misses (0.0 MiB read from RAM)"
+  ],
+  "yield_lines": [],
+  "error_lines": [],
+  "reqs": [],
+  "tag": "p2_sanity_new",
+  "kv_mode": "fp16",
+  "kv_resident": 49152,
+  "parallel": 2,
+  "rc": 0
+}

@@ -351,6 +351,118 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     cudaFree((void*) pl.k_q4); cudaFree((void*) pl.v_q4);
     return ok1 && ok2 ? 0 : 1;
 }
+
+#if defined(STRATA_HIP_GFX906)
+// Verify and time the fused gated FP16-KV path (`qsa_prompt_attn_batch_gated`, GATE=true) used by prefill.cpp.
+int run_fp16_gated(int64_t ctx, int64_t nq, int reps, int64_t extra_ld = 0) {
+    const k::QsaShapes s = k::qsa_real_shapes();
+    const int64_t HD = s.head_dim, NKV = s.n_head_kv, NH = s.n_head, PS = s.page_size;
+    const int64_t pages = (ctx + PS - 1) / PS, rows = pages * NKV * PS;
+    std::mt19937 rng(4242 + (unsigned) extra_ld);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<uint16_t> kh((size_t) (rows * HD)), vh((size_t) (rows * HD));
+    for (auto& x : kh) x = f2h(nd(rng) * 1.5f);
+    for (auto& x : vh) x = f2h(nd(rng));
+    std::vector<int32_t> table((size_t) pages);
+    for (int64_t i = 0; i < pages; ++i) table[(size_t) i] = (int32_t) i;
+    std::shuffle(table.begin(), table.end(), rng);
+    const int64_t cap = k::qsa_selection_width(ctx, s);
+    std::vector<int32_t> ids((size_t) (nq * cap), 0), steps((size_t) (nq * k::kStepCount), 0);
+    std::vector<float> q((size_t) (nq * NH * HD)), qf((size_t) (nq * NH * 2 * HD));
+    for (int64_t i = 0; i < nq; ++i) {
+        for (int64_t h = 0; h < NH; ++h) {
+            for (int64_t d = 0; d < HD; ++d) {
+                const float qv = nd(rng) * 2.0f;
+                const float gv = nd(rng) * 1.5f;
+                q[(size_t) ((i * NH + h) * HD + d)] = qv;
+                qf[(size_t) ((i * NH + h) * 2 * HD + d)] = qv;
+                qf[(size_t) ((i * NH + h) * 2 * HD + HD + d)] = gv;
+            }
+        }
+    }
+    std::vector<int32_t> old_cells;
+    for (int64_t i = 0; i < nq; ++i) {
+        const int64_t pos = ctx - nq + i, nkv = pos + 1;
+        const int64_t w = k::qsa_selection_width(nkv, s);
+        int32_t* sel = ids.data() + i * cap;
+        steps[(size_t) (i * k::kStepCount + k::kStepWidth)] = (int32_t) w;
+        if (w == nkv) {
+            for (int64_t c = 0; c < w; ++c) sel[c] = (int32_t) c;
+            continue;
+        }
+        const int64_t recent = 512, older = w - recent;
+        if ((int64_t) old_cells.size() != older) {
+            std::vector<int32_t> all((size_t) (nkv - recent));
+            for (int64_t c = 0; c < nkv - recent; ++c) all[(size_t) c] = (int32_t) c;
+            std::shuffle(all.begin(), all.end(), rng);
+            old_cells.assign(all.begin(), all.begin() + older);
+        } else {
+            std::uniform_int_distribution<int64_t> pick(0, older - 1), any(0, nkv - recent - 1);
+            for (int r = 0; r < older / 32; ++r) {
+                const int32_t c = (int32_t) any(rng);
+                if (std::find(old_cells.begin(), old_cells.end(), c) == old_cells.end()) old_cells[(size_t) pick(rng)] = c;
+            }
+        }
+        std::vector<int32_t> v(old_cells);
+        for (int64_t c = nkv - recent; c < nkv; ++c) v.push_back((int32_t) c);
+        std::sort(v.begin(), v.end());
+        std::copy(v.begin(), v.end(), sel);
+    }
+    k::QsaAttnPools pl;
+    pl.k_pool = up(kh); pl.v_pool = up(vh); pl.page_table = up(table);
+    const int32_t* d_ids = up(ids);
+    const int32_t* d_steps = up(steps);
+    const float* d_q = up(q);
+    const float* d_qf = up(qf);
+    const int64_t ld16 = NH * HD + extra_ld;
+    float* d_ref = nullptr;
+    uint16_t* d_o16 = nullptr;
+    ck(cudaMalloc(&d_ref, (size_t) (nq * NH * HD) * 4), "malloc");
+    ck(cudaMalloc(&d_o16, (size_t) (nq * ld16) * 2), "malloc");
+    ck(cudaMemset(d_o16, 0, (size_t) (nq * ld16) * 2), "memset");
+    if (!k::qsa_prompt_attn_batch(d_q, pl, d_ids, d_steps, cap, s, d_ref, nq, nullptr)) {
+        std::fprintf(stderr, "qsa_prompt_attn_batch (gated ref) failed\n"); std::exit(2);
+    }
+    if (!k::qsa_prompt_attn_batch_gated(d_q, pl, d_ids, d_steps, cap, s, d_qf, d_o16, ld16, nq, nullptr)) {
+        std::fprintf(stderr, "qsa_prompt_attn_batch_gated refused the pools\n"); std::exit(2);
+    }
+    ck(cudaDeviceSynchronize(), "gated sync");
+    std::vector<float> ref((size_t) (nq * NH * HD));
+    std::vector<uint16_t> o16((size_t) (nq * ld16));
+    ck(cudaMemcpy(ref.data(), d_ref, ref.size() * 4, cudaMemcpyDeviceToHost), "down ref");
+    ck(cudaMemcpy(o16.data(), d_o16, o16.size() * 2, cudaMemcpyDeviceToHost), "down o16");
+    double max_diff = 0.0, max_scale = 0.0;
+    for (int64_t i = 0; i < nq; ++i) {
+        for (int64_t h = 0; h < NH; ++h) {
+            for (int64_t d = 0; d < HD; ++d) {
+                const float g = qf[(size_t) ((i * NH + h) * 2 * HD + HD + d)];
+                const float want = h2f(f2h(ref[(size_t) ((i * NH + h) * HD + d)] * (1.0f / (1.0f + std::exp(-g)))));
+                const float got = h2f(o16[(size_t) (i * ld16 + h * HD + d)]);
+                max_diff = std::max(max_diff, (double) std::fabs(want - got));
+                max_scale = std::max(max_scale, (double) std::fabs(want));
+            }
+        }
+    }
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0); cudaEventCreate(&e1);
+    float ms = 0.0f;
+    cudaEventRecord(e0);
+    for (int r = 0; r < reps; ++r) {
+        k::qsa_prompt_attn_batch_gated(d_q, pl, d_ids, d_steps, cap, s, d_qf, d_o16, ld16, nq, nullptr);
+    }
+    cudaEventRecord(e1);
+    ck(cudaEventSynchronize(e1), "gated time");
+    cudaEventElapsedTime(&ms, e0, e1);
+    const bool ok = max_diff <= std::max(2e-3 * max_scale, 1e-3);
+    std::printf("%s fp16-gated (extra_ld=%lld) ctx %lld, %lld queries: max_diff %.3g (scale %.3g); %.3f ms per chunk\n",
+                ok ? "PASS" : "FAIL", (long long) extra_ld, (long long) ctx, (long long) nq, max_diff, max_scale, ms / reps);
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    cudaFree((void*) d_ids); cudaFree((void*) d_steps); cudaFree((void*) d_q); cudaFree((void*) d_qf);
+    cudaFree(d_ref); cudaFree(d_o16);
+    cudaFree((void*) pl.k_pool); cudaFree((void*) pl.v_pool); cudaFree((void*) pl.page_table);
+    return ok ? 0 : 1;
+}
+#endif
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -379,6 +491,10 @@ int main(int argc, char** argv) {
     fails += run(1, ctx, nq, reps);
 #if defined(STRATA_HIP_GFX906)
     fails += run(0, ctx, nq, reps);   // FP16 KV: compare prompt_attn_gfx906_kernel INT8 vs FP16 directly on MI50
+    fails += run(0, 1500, std::min<int64_t>(nq, 1500), reps);
+    fails += run(0, 2100, std::min<int64_t>(nq, 256), reps);
+    fails += run_fp16_gated(ctx, nq, reps, 0);
+    fails += run_fp16_gated(2100, std::min<int64_t>(nq, 256), reps, 1);
 #elif !defined(__HIP_PLATFORM_AMD__)
     fails += run(0, ctx, nq, reps);   // FP16 KV: the RDNA4 kernel takes int8 KV only
     fails += run(2, ctx, nq, reps);   // Q4_0 KV (mode 4)

@@ -63,6 +63,14 @@ inline bool hier_splitk_enabled() {
     return on;
 }
 
+inline bool hier_ks4_all_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_Q8_SOA64_HIER_KS4");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    return on;
+}
+
 constexpr int kMaxRows = 3072;
 constexpr int kMaxPartFloats = 8 * 8 * kMaxRows;   // covers KS=16 x NCOLS<=4 and KS=8 x NCOLS<=8
 constexpr int kSlots = 2;
@@ -369,6 +377,7 @@ __global__ void gfx906_q80_soa64_hier_splitk_kernel(
     int n_in, int n_out) {
     static_assert(sizeof(Q81Block) == 36, "Q81Block must be 36 bytes (9 uint32s)");
     static_assert(NW >= 2, "hierarchical splitk requires NW >= 2");
+    static_assert(KS_BLK * NCOLS <= 64, "hier_splitk exceeds kMaxPartFloats (64 * kMaxRows)");
     __shared__ float s_red[NW - 1][NCOLS][64];
     __shared__ int s_last;
 
@@ -499,6 +508,15 @@ inline void q8_soa64_splitk_gfx906_launch(const Q8Packed& w, const Q81Block* x, 
         if constexpr (NCOLS <= 4) {
             gfx906_q80_soa64_hier_splitk_kernel<NCOLS, 4, 2><<<dim3(unsigned(n_rt), 4u), 128, 0, s>>>(
                 base, x, part, cnt, y, w.n_in, w.n_out);
+            return;
+        } else if constexpr (NCOLS <= 8) {
+            if (gfx906_soa64_sk::hier_ks4_all_enabled()) {
+                gfx906_q80_soa64_hier_splitk_kernel<NCOLS, 4, 2><<<dim3(unsigned(n_rt), 4u), 128, 0, s>>>(
+                    base, x, part, cnt, y, w.n_in, w.n_out);
+            } else {
+                gfx906_q80_soa64_hier_splitk_kernel<NCOLS, 2, 4><<<dim3(unsigned(n_rt), 2u), 256, 0, s>>>(
+                    base, x, part, cnt, y, w.n_in, w.n_out);
+            }
             return;
         } else {
             gfx906_q80_soa64_hier_splitk_kernel<NCOLS, 2, 4><<<dim3(unsigned(n_rt), 2u), 256, 0, s>>>(

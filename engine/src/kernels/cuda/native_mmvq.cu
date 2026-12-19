@@ -5341,26 +5341,83 @@ __device__ __forceinline__ bool split4_better(float va, int ia, float vb, int ib
     return (va > vb) || (va == vb && ia < ib);
 }
 
+__device__ __forceinline__ float split4_readlane_f32(float v, int lane) {
+    return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v), lane));
+}
+
+__device__ __forceinline__ float split4_wave64_sum(float v) {
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0xb1, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x4e, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x124, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x128, 0xf, 0xf, false));
+    const float r0 = split4_readlane_f32(v, 0);
+    const float r1 = split4_readlane_f32(v, 16);
+    const float r2 = split4_readlane_f32(v, 32);
+    const float r3 = split4_readlane_f32(v, 48);
+    return (r0 + r1) + (r2 + r3);
+}
+
+__device__ __forceinline__ float split4_wave64_max(float v) {
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0xb1, 0xf, 0xf, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x4e, 0xf, 0xf, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x124, 0xf, 0xf, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x128, 0xf, 0xf, false)));
+    const float r0 = split4_readlane_f32(v, 0);
+    const float r1 = split4_readlane_f32(v, 16);
+    const float r2 = split4_readlane_f32(v, 32);
+    const float r3 = split4_readlane_f32(v, 48);
+    return fmaxf(fmaxf(r0, r1), fmaxf(r2, r3));
+}
+
+template<int Ctrl>
+__device__ __forceinline__ void split4_dpp_argmax_step(float& bv, int& bi) {
+    const float ov = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(bv), Ctrl, 0xf, 0xf, false));
+    const int oi = __builtin_amdgcn_mov_dpp(bi, Ctrl, 0xf, 0xf, false);
+    if (split4_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+}
+
+__device__ __forceinline__ void split4_wave64_argmax(float& bv, int& bi) {
+    split4_dpp_argmax_step<0xb1>(bv, bi);
+    split4_dpp_argmax_step<0x4e>(bv, bi);
+    split4_dpp_argmax_step<0x124>(bv, bi);
+    split4_dpp_argmax_step<0x128>(bv, bi);
+    float v0 = split4_readlane_f32(bv, 0),  v1 = split4_readlane_f32(bv, 16);
+    float v2 = split4_readlane_f32(bv, 32), v3 = split4_readlane_f32(bv, 48);
+    int i0 = __builtin_amdgcn_readlane(bi, 0),  i1 = __builtin_amdgcn_readlane(bi, 16);
+    int i2 = __builtin_amdgcn_readlane(bi, 32), i3 = __builtin_amdgcn_readlane(bi, 48);
+    if (split4_better(v1, i1, v0, i0)) { v0 = v1; i0 = i1; }
+    if (split4_better(v3, i3, v2, i2)) { v2 = v3; i2 = i3; }
+    if (split4_better(v2, i2, v0, i0)) { v0 = v2; i0 = i2; }
+    bv = v0; bi = i0;
+}
+
+// Stage Q4-15: AS4 s_load x + AS1 slc pipelined Plane A/B + 3-blk/CU for NCOLS=5..8 (0-ULP bitwise exact).
 template<int NCOLS>
-__launch_bounds__(256, NCOLS <= 4 ? 4 : 2)
+__launch_bounds__(256, NCOLS <= 4 ? 4 : 3)
 __global__ void gfx906_q80_head_split4_full_kernel(const uint8_t* __restrict__ w_s4,
                                                    const Q81Block* __restrict__ x, float* __restrict__ y,
                                                    int n_in, int n_out) {
+    static_assert(sizeof(Q81Block) == 36, "Q81Block must be 36 bytes (9 uint32s)");
     const int tid = int(threadIdx.x);
-    const int wave = tid >> 6;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
     const int lane = tid & 63;
     const int tg = int(blockIdx.x) * 4 + wave;
     const int row = (tg << 6) + lane;
     if (row >= n_out) return;
     const int nb = n_in >> 5;
-    const uint8_t* const ta = w_s4 + std::size_t(tg) * std::size_t(nb) * 2176u;
-    const uint8_t* const tb = ta + std::size_t(nb) * 1152u;
+    const uint32_t l2 = uint32_t(lane) * 2u;
+    const uint32_t l16 = uint32_t(lane) * 16u;
+    const uint8_t* const ta0 = w_s4 + std::size_t(tg) * std::size_t(nb) * 2176u;
+    gfx906_soa64_sk::GPtr bp_a = gfx906_soa64_sk::u_gptr(ta0);
+    gfx906_soa64_sk::GPtr bp_b = gfx906_soa64_sk::u_gptr(ta0 + std::size_t(nb) * 1152u);
+    gfx906_soa64_sk::CU32P xbase = gfx906_soa64_sk::u_cptr(x);
+    const uint32_t nb_u32 = uint32_t(nb) * 9u;
 
     float acc[NCOLS];
 #pragma unroll
     for (int j = 0; j < NCOLS; ++j) acc[j] = 0.0f;
 
-    auto eval_kb = [&](uint16_t d_raw, gfx906_u32x4 hi, gfx906_u32x4 lo, int kb) {
+    auto eval_kb = [&](uint16_t d_raw, gfx906_soa64_sk::U32x4a16 hi, gfx906_soa64_sk::U32x4a16 lo, uint32_t kb_u) {
         const float wd = __half2float(__ushort_as_half(d_raw));
         const int q0 = int((((hi[0] & 0x0F0F0F0Fu) << 4) | (lo[0] & 0x0F0F0F0Fu)) ^ 0x80808080u);
         const int q1 = int(((hi[0] & 0xF0F0F0F0u) | ((lo[0] >> 4) & 0x0F0F0F0Fu)) ^ 0x80808080u);
@@ -5370,12 +5427,17 @@ __global__ void gfx906_q80_head_split4_full_kernel(const uint8_t* __restrict__ w
         const int q5 = int(((hi[2] & 0xF0F0F0F0u) | ((lo[2] >> 4) & 0x0F0F0F0Fu)) ^ 0x80808080u);
         const int q6 = int((((hi[3] & 0x0F0F0F0Fu) << 4) | (lo[3] & 0x0F0F0F0Fu)) ^ 0x80808080u);
         const int q7 = int(((hi[3] & 0xF0F0F0F0u) | ((lo[3] >> 4) & 0x0F0F0F0Fu)) ^ 0x80808080u);
+        gfx906_soa64_sk::CU32P xp = xbase + kb_u * 9u;
 #pragma unroll
         for (int j = 0; j < NCOLS; ++j) {
-            const Q81Block* xb = x + std::size_t(j) * std::size_t(nb) + kb;
-            const q8_u32x4a4 x0 = *reinterpret_cast<const q8_u32x4a4*>(xb->qs);
-            const q8_u32x4a4 x1 = *reinterpret_cast<const q8_u32x4a4*>(xb->qs + 16);
-            const float xd = __low2float(xb->ds);
+            if constexpr (NCOLS > 4) {
+                if (j == 4) __builtin_amdgcn_sched_barrier(0);
+            }
+            const uint32_t ds_raw = xp[0];
+            const gfx906_soa64_sk::U32x4a4 x0 = *reinterpret_cast<const gfx906_soa64_sk::U32x4a4 __attribute__((address_space(4)))*>(xp + 1);
+            const gfx906_soa64_sk::U32x4a4 x1 = *reinterpret_cast<const gfx906_soa64_sk::U32x4a4 __attribute__((address_space(4)))*>(xp + 5);
+            xp += nb_u32;
+            const float xd = __half2float(__ushort_as_half(uint16_t(ds_raw & 0xFFFFu)));
             int s0 = STRATA_DP4A(q0, int(x0[0]), 0);
             s0 = STRATA_DP4A(q1, int(x0[1]), s0);
             s0 = STRATA_DP4A(q2, int(x0[2]), s0);
@@ -5388,21 +5450,24 @@ __global__ void gfx906_q80_head_split4_full_kernel(const uint8_t* __restrict__ w
         }
     };
 
-    uint16_t d_cur = nt_load_u16(ta + lane * 2);
-    gfx906_u32x4 h_cur = nt_load_u4(ta + 128u + lane * 16);
-    gfx906_u32x4 l_cur = nt_load_u4(tb + lane * 16);
-    for (int kb = 0; kb < nb - 1; ++kb) {
-        const uint8_t* const pa_n = ta + std::size_t(kb + 1) * 1152u;
-        const uint8_t* const pb_n = tb + std::size_t(kb + 1) * 1024u;
-        const uint16_t d_nxt = nt_load_u16(pa_n + lane * 2);
-        const gfx906_u32x4 h_nxt = nt_load_u4(pa_n + 128u + lane * 16);
-        const gfx906_u32x4 l_nxt = nt_load_u4(pb_n + lane * 16);
+    uint16_t d_cur = gfx906_soa64_sk::g_nt16(bp_a, l2);
+    gfx906_soa64_sk::U32x4a16 h_cur = gfx906_soa64_sk::g_nt4(bp_a, 128u + l16);
+    gfx906_soa64_sk::U32x4a16 l_cur = gfx906_soa64_sk::g_nt4(bp_b, l16);
+    const uint32_t nb_m1 = uint32_t(nb - 1);
+#pragma nounroll
+    for (uint32_t kb_u = 0; kb_u < nb_m1; ++kb_u) {
+        gfx906_soa64_sk::GPtr ba_n = bp_a + 1152u;
+        gfx906_soa64_sk::GPtr bb_n = bp_b + 1024u;
+        const uint16_t d_nxt = gfx906_soa64_sk::g_nt16(ba_n, l2);
+        const gfx906_soa64_sk::U32x4a16 h_nxt = gfx906_soa64_sk::g_nt4(ba_n, 128u + l16);
+        const gfx906_soa64_sk::U32x4a16 l_nxt = gfx906_soa64_sk::g_nt4(bb_n, l16);
         __builtin_amdgcn_sched_barrier(0);
-        eval_kb(d_cur, h_cur, l_cur, kb);
+        eval_kb(d_cur, h_cur, l_cur, kb_u);
         __builtin_amdgcn_sched_barrier(0);
+        bp_a = ba_n; bp_b = bb_n;
         d_cur = d_nxt; h_cur = h_nxt; l_cur = l_nxt;
     }
-    eval_kb(d_cur, h_cur, l_cur, nb - 1);
+    eval_kb(d_cur, h_cur, l_cur, nb_m1);
 
 #pragma unroll
     for (int j = 0; j < NCOLS; ++j) y[std::size_t(j) * std::size_t(n_out) + row] = acc[j];
@@ -5490,31 +5555,35 @@ gfx906_split4_prep_kernel(const Q81Block* __restrict__ x, float* __restrict__ x_
         const float xd = __low2float(xb->ds);
         norm_sq += (xd * xd) * float(s2);
     }
-#pragma unroll
-    for (int o = 32; o > 0; o >>= 1) norm_sq += strata_shfl_xor(norm_sq, o, 64);
+    norm_sq = split4_wave64_sum(norm_sq);
     if (lane == 0) x_norm[j] = sqrtf(norm_sq);
 }
 
-// Launch 2 (Stage 1): streams ONLY Plane A (72 KB contiguous per tile = 52.9% of head bytes), slc non-temporal + 2x kb unrolled!
-// Uses Q81Block::ds.y (already loaded in the same 32-bit s_load as d_x!) for the -120.5 bias -> 0 extra loads, <=56 SGPR, 0 LDS!
+// Launch 2 (Stage 1): streams ONLY Plane A (72 KB contiguous per tile = 52.9% of head bytes).
+// Stage Q4-15: AS4 s_load x & x_norm, AS1 slc 1-step-ahead pipelined kb loop, DPP max (0-ULP bitwise exact, 0 LDS, 16 waves/CU).
 template<int NCOLS>
 __launch_bounds__(256, 4)
 __global__ void gfx906_split4_stage1_kernel(const uint8_t* __restrict__ w_s4, const float* __restrict__ rho,
                                             const Q81Block* __restrict__ x, const float* __restrict__ x_norm,
                                             float* __restrict__ tile_hi, int nb, int n_tiles) {
+    static_assert(sizeof(Q81Block) == 36, "Q81Block must be 36 bytes (9 uint32s)");
     const int tid = int(threadIdx.x);
-    const int wave = tid >> 6;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
     const int lane = tid & 63;
     const int tg = int(blockIdx.x) * 4 + wave;
     if (tg >= n_tiles) return;
     const int row = (tg << 6) + lane;
-    const uint8_t* const ta = w_s4 + std::size_t(tg) * std::size_t(nb) * 2176u;
+    const uint32_t l2 = uint32_t(lane) * 2u;
+    const uint32_t l16 = uint32_t(lane) * 16u;
+    gfx906_soa64_sk::GPtr bp = gfx906_soa64_sk::u_gptr(w_s4 + std::size_t(tg) * std::size_t(nb) * 2176u);
+    gfx906_soa64_sk::CU32P xbase = gfx906_soa64_sk::u_cptr(x);
+    const uint32_t nb_u32 = uint32_t(nb) * 9u;
 
     float acc[NCOLS];
 #pragma unroll
     for (int j = 0; j < NCOLS; ++j) acc[j] = 0.0f;
 
-    auto eval_kb = [&](uint16_t d_raw, gfx906_u32x4 hi, int kb) {
+    auto eval_kb = [&](uint16_t d_raw, gfx906_soa64_sk::U32x4a16 hi, uint32_t kb_u) {
         const float wd = __half2float(__ushort_as_half(d_raw));
         const float wd16 = wd * 16.0f;
         const float wd_bias = wd * (-120.5f);
@@ -5522,12 +5591,18 @@ __global__ void gfx906_split4_stage1_kernel(const uint8_t* __restrict__ w_s4, co
         const int h2 = int(hi[1] & 0x0F0F0F0Fu), h3 = int((hi[1] >> 4) & 0x0F0F0F0Fu);
         const int h4 = int(hi[2] & 0x0F0F0F0Fu), h5 = int((hi[2] >> 4) & 0x0F0F0F0Fu);
         const int h6 = int(hi[3] & 0x0F0F0F0Fu), h7 = int((hi[3] >> 4) & 0x0F0F0F0Fu);
+        gfx906_soa64_sk::CU32P xp = xbase + kb_u * 9u;
 #pragma unroll
         for (int j = 0; j < NCOLS; ++j) {
-            const Q81Block* xb = x + std::size_t(j) * std::size_t(nb) + kb;
-            const q8_u32x4a4 x0 = *reinterpret_cast<const q8_u32x4a4*>(xb->qs);
-            const q8_u32x4a4 x1 = *reinterpret_cast<const q8_u32x4a4*>(xb->qs + 16);
-            const float2 xds = __half22float2(xb->ds);
+            if constexpr (NCOLS > 4) {
+                if (j == 4) __builtin_amdgcn_sched_barrier(0);
+            }
+            const uint32_t ds_raw = xp[0];
+            const gfx906_soa64_sk::U32x4a4 x0 = *reinterpret_cast<const gfx906_soa64_sk::U32x4a4 __attribute__((address_space(4)))*>(xp + 1);
+            const gfx906_soa64_sk::U32x4a4 x1 = *reinterpret_cast<const gfx906_soa64_sk::U32x4a4 __attribute__((address_space(4)))*>(xp + 5);
+            xp += nb_u32;
+            const float xd = __half2float(__ushort_as_half(uint16_t(ds_raw & 0xFFFFu)));
+            const float xs = __half2float(__ushort_as_half(uint16_t(ds_raw >> 16)));
             int s = STRATA_DP4A(h0, int(x0[0]), 0);
             s = STRATA_DP4A(h1, int(x0[1]), s);
             s = STRATA_DP4A(h2, int(x0[2]), s);
@@ -5536,29 +5611,31 @@ __global__ void gfx906_split4_stage1_kernel(const uint8_t* __restrict__ w_s4, co
             s = STRATA_DP4A(h5, int(x1[1]), s);
             s = STRATA_DP4A(h6, int(x1[2]), s);
             s = STRATA_DP4A(h7, int(x1[3]), s);
-            acc[j] = fmaf(wd16 * xds.x, float(s), fmaf(wd_bias, xds.y, acc[j]));
+            acc[j] = fmaf(wd16 * xd, float(s), fmaf(wd_bias, xs, acc[j]));
         }
     };
 
-    for (int kb = 0; kb < nb; kb += 2) {
-        const uint8_t* const pa0 = ta + std::size_t(kb) * 1152u;
-        const uint8_t* const pa1 = pa0 + 1152u;
-        const uint16_t d0 = nt_load_u16(pa0 + lane * 2);
-        const gfx906_u32x4 h0 = nt_load_u4(pa0 + 128u + lane * 16);
-        const uint16_t d1 = nt_load_u16(pa1 + lane * 2);
-        const gfx906_u32x4 h1 = nt_load_u4(pa1 + 128u + lane * 16);
+    uint16_t d_cur = gfx906_soa64_sk::g_nt16(bp, l2);
+    gfx906_soa64_sk::U32x4a16 h_cur = gfx906_soa64_sk::g_nt4(bp, 128u + l16);
+    const uint32_t nb_m1 = uint32_t(nb - 1);
+#pragma nounroll
+    for (uint32_t kb_u = 0; kb_u < nb_m1; ++kb_u) {
+        gfx906_soa64_sk::GPtr bn = bp + 1152u;
+        const uint16_t d_nxt = gfx906_soa64_sk::g_nt16(bn, l2);
+        const gfx906_soa64_sk::U32x4a16 h_nxt = gfx906_soa64_sk::g_nt4(bn, 128u + l16);
         __builtin_amdgcn_sched_barrier(0);
-        eval_kb(d0, h0, kb);
-        eval_kb(d1, h1, kb + 1);
+        eval_kb(d_cur, h_cur, kb_u);
         __builtin_amdgcn_sched_barrier(0);
+        bp = bn; d_cur = d_nxt; h_cur = h_nxt;
     }
+    eval_kb(d_cur, h_cur, nb_m1);
 
     const float r_rho = 0.04f * rho[row];
+    const float __attribute__((address_space(4)))* xn_c =
+        reinterpret_cast<const float __attribute__((address_space(4)))*>(gfx906_soa64_sk::u_cptr(x_norm));
 #pragma unroll
     for (int j = 0; j < NCOLS; ++j) {
-        float hi = fmaf(r_rho, x_norm[j], acc[j]);
-#pragma unroll
-        for (int o = 32; o > 0; o >>= 1) hi = fmaxf(hi, strata_shfl_xor(hi, o, 64));
+        const float hi = split4_wave64_max(fmaf(r_rho, xn_c[j], acc[j]));
         if (lane == 0) tile_hi[std::size_t(j) * std::size_t(n_tiles) + tg] = hi;
     }
 }
@@ -5597,12 +5674,7 @@ gfx906_split4_filter_kernel(const float* __restrict__ tile_hi, int32_t* __restri
             const int buf = k & 1;
             float rv = bv;
             int ri = bi;
-#pragma unroll
-            for (int o = 32; o > 0; o >>= 1) {
-                const float ov = strata_shfl_xor(rv, o, 64);
-                const int oi = strata_shfl_xor(ri, o, 64);
-                if (split4_better(ov, oi, rv, ri)) { rv = ov; ri = oi; }
-            }
+            split4_wave64_argmax(rv, ri);
             if (lane == 0) { wv[buf][wave] = rv; wi[buf][wave] = ri; }
             __syncthreads();
             float gv = wv[buf][0];
@@ -5634,12 +5706,7 @@ gfx906_split4_filter_kernel(const float* __restrict__ tile_hi, int32_t* __restri
                     if (split4_better(v, tg, bv, bi)) { bv = v; bi = tg; }
                 }
             }
-#pragma unroll
-            for (int o = 32; o > 0; o >>= 1) {
-                const float ov = strata_shfl_xor(bv, o, 64);
-                const int oi = strata_shfl_xor(bi, o, 64);
-                if (split4_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
-            }
+            split4_wave64_argmax(bv, bi);
             if (lane == 0) { wv[buf][wave] = bv; wi[buf][wave] = bi; }
             __syncthreads();
             float gv = wv[buf][0];
@@ -5655,17 +5722,18 @@ gfx906_split4_filter_kernel(const float* __restrict__ tile_hi, int32_t* __restri
     }
 }
 
-// Launch 4 (Stage 2): 1 tile per Wave64 (16 Wave64s/col = 1,024 exact Q8_0 rows/col, 0 LDS, <15 us!).
+// Launch 4 (Stage 2): 1 tile per Wave64 (32 Wave64s/col = 2,048 exact Q8_0 rows/col, AS4 s_load x + AS1 slc pipelined).
 __global__ void __launch_bounds__(256, 4)
 gfx906_split4_stage2_kernel(const uint8_t* __restrict__ w_s4,
                             const Q81Block* __restrict__ x, const int32_t* __restrict__ surv_tiles,
                             float* __restrict__ s2_val, int32_t* __restrict__ s2_idx, int nb) {
+    static_assert(sizeof(Q81Block) == 36, "Q81Block must be 36 bytes (9 uint32s)");
     const int j = int(blockIdx.y);
     const int tid = int(threadIdx.x);
-    const int wave = tid >> 6;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
     const int lane = tid & 63;
-    const int w_global = int(blockIdx.x) * 4 + wave;   // 0..15
-    const int tg = surv_tiles[std::size_t(j) * kSplit4TopTiles + w_global];
+    const int w_global = int(blockIdx.x) * 4 + wave;
+    const int tg = __builtin_amdgcn_readfirstlane(surv_tiles[std::size_t(j) * kSplit4TopTiles + w_global]);
     const std::size_t out_off = std::size_t(j) * (kSplit4TopTiles * 64u) + std::size_t(w_global) * 64u + lane;
     if (tg < 0) {
         s2_val[out_off] = -INFINITY;
@@ -5673,50 +5741,58 @@ gfx906_split4_stage2_kernel(const uint8_t* __restrict__ w_s4,
         return;
     }
     const int row = (tg << 6) + lane;
-    const uint8_t* const ta = w_s4 + std::size_t(tg) * std::size_t(nb) * 2176u;
-    const uint8_t* const tb = ta + std::size_t(nb) * 1152u;
-    const Q81Block* const xj = x + std::size_t(j) * std::size_t(nb);
+    const uint32_t l2 = uint32_t(lane) * 2u;
+    const uint32_t l16 = uint32_t(lane) * 16u;
+    const uint8_t* const ta0 = w_s4 + std::size_t(tg) * std::size_t(nb) * 2176u;
+    gfx906_soa64_sk::GPtr bp_a = gfx906_soa64_sk::u_gptr(ta0);
+    gfx906_soa64_sk::GPtr bp_b = gfx906_soa64_sk::u_gptr(ta0 + std::size_t(nb) * 1152u);
+    gfx906_soa64_sk::CU32P xbase = gfx906_soa64_sk::u_cptr(x + std::size_t(j) * std::size_t(nb));
     float acc = 0.0f;
-    for (int kb = 0; kb < nb; kb += 2) {
-        const uint8_t* const pa0 = ta + std::size_t(kb) * 1152u;
-        const uint8_t* const pa1 = pa0 + 1152u;
-        const uint8_t* const pb0 = tb + std::size_t(kb) * 1024u;
-        const uint8_t* const pb1 = pb0 + 1024u;
-        const uint16_t d0 = reinterpret_cast<const uint16_t*>(pa0)[lane];
-        const uint4 h0 = reinterpret_cast<const uint4*>(pa0 + 128u)[lane];
-        const uint4 l0 = reinterpret_cast<const uint4*>(pb0)[lane];
-        const uint16_t d1 = reinterpret_cast<const uint16_t*>(pa1)[lane];
-        const uint4 h1 = reinterpret_cast<const uint4*>(pa1 + 128u)[lane];
-        const uint4 l1 = reinterpret_cast<const uint4*>(pb1)[lane];
+
+    auto eval1 = [&](uint16_t dr, gfx906_soa64_sk::U32x4a16 hi, gfx906_soa64_sk::U32x4a16 lo, uint32_t kb_u) {
+        const float wd = __half2float(__ushort_as_half(dr));
+        const int q0 = int((((hi[0] & 0x0F0F0F0Fu) << 4) | (lo[0] & 0x0F0F0F0Fu)) ^ 0x80808080u);
+        const int q1 = int(((hi[0] & 0xF0F0F0F0u) | ((lo[0] >> 4) & 0x0F0F0F0Fu)) ^ 0x80808080u);
+        const int q2 = int((((hi[1] & 0x0F0F0F0Fu) << 4) | (lo[1] & 0x0F0F0F0Fu)) ^ 0x80808080u);
+        const int q3 = int(((hi[1] & 0xF0F0F0F0u) | ((lo[1] >> 4) & 0x0F0F0F0Fu)) ^ 0x80808080u);
+        const int q4 = int((((hi[2] & 0x0F0F0F0Fu) << 4) | (lo[2] & 0x0F0F0F0Fu)) ^ 0x80808080u);
+        const int q5 = int(((hi[2] & 0xF0F0F0F0u) | ((lo[2] >> 4) & 0x0F0F0F0Fu)) ^ 0x80808080u);
+        const int q6 = int((((hi[3] & 0x0F0F0F0Fu) << 4) | (lo[3] & 0x0F0F0F0Fu)) ^ 0x80808080u);
+        const int q7 = int(((hi[3] & 0xF0F0F0F0u) | ((lo[3] >> 4) & 0x0F0F0F0Fu)) ^ 0x80808080u);
+        gfx906_soa64_sk::CU32P xp = xbase + kb_u * 9u;
+        const uint32_t ds_raw = xp[0];
+        const gfx906_soa64_sk::U32x4a4 x0 = *reinterpret_cast<const gfx906_soa64_sk::U32x4a4 __attribute__((address_space(4)))*>(xp + 1);
+        const gfx906_soa64_sk::U32x4a4 x1 = *reinterpret_cast<const gfx906_soa64_sk::U32x4a4 __attribute__((address_space(4)))*>(xp + 5);
+        const float xd = __half2float(__ushort_as_half(uint16_t(ds_raw & 0xFFFFu)));
+        int s0 = STRATA_DP4A(q0, int(x0[0]), 0);
+        s0 = STRATA_DP4A(q1, int(x0[1]), s0);
+        s0 = STRATA_DP4A(q2, int(x0[2]), s0);
+        s0 = STRATA_DP4A(q3, int(x0[3]), s0);
+        s0 = STRATA_DP4A(q4, int(x1[0]), s0);
+        s0 = STRATA_DP4A(q5, int(x1[1]), s0);
+        s0 = STRATA_DP4A(q6, int(x1[2]), s0);
+        s0 = STRATA_DP4A(q7, int(x1[3]), s0);
+        acc = fmaf(wd * xd, float(s0), acc);
+    };
+
+    uint16_t d_cur = gfx906_soa64_sk::g_nt16(bp_a, l2);
+    gfx906_soa64_sk::U32x4a16 h_cur = gfx906_soa64_sk::g_nt4(bp_a, 128u + l16);
+    gfx906_soa64_sk::U32x4a16 l_cur = gfx906_soa64_sk::g_nt4(bp_b, l16);
+    const uint32_t nb_m1 = uint32_t(nb - 1);
+#pragma nounroll
+    for (uint32_t kb_u = 0; kb_u < nb_m1; ++kb_u) {
+        gfx906_soa64_sk::GPtr ba_n = bp_a + 1152u;
+        gfx906_soa64_sk::GPtr bb_n = bp_b + 1024u;
+        const uint16_t d_nxt = gfx906_soa64_sk::g_nt16(ba_n, l2);
+        const gfx906_soa64_sk::U32x4a16 h_nxt = gfx906_soa64_sk::g_nt4(ba_n, 128u + l16);
+        const gfx906_soa64_sk::U32x4a16 l_nxt = gfx906_soa64_sk::g_nt4(bb_n, l16);
         __builtin_amdgcn_sched_barrier(0);
-        auto eval1 = [&](uint16_t dr, uint4 hi, uint4 lo, int kbi) {
-            const float wd = __half2float(__ushort_as_half(dr));
-            const int q0 = int((((hi.x & 0x0F0F0F0Fu) << 4) | (lo.x & 0x0F0F0F0Fu)) ^ 0x80808080u);
-            const int q1 = int(((hi.x & 0xF0F0F0F0u) | ((lo.x >> 4) & 0x0F0F0F0Fu)) ^ 0x80808080u);
-            const int q2 = int((((hi.y & 0x0F0F0F0Fu) << 4) | (lo.y & 0x0F0F0F0Fu)) ^ 0x80808080u);
-            const int q3 = int(((hi.y & 0xF0F0F0F0u) | ((lo.y >> 4) & 0x0F0F0F0Fu)) ^ 0x80808080u);
-            const int q4 = int((((hi.z & 0x0F0F0F0Fu) << 4) | (lo.z & 0x0F0F0F0Fu)) ^ 0x80808080u);
-            const int q5 = int(((hi.z & 0xF0F0F0F0u) | ((lo.z >> 4) & 0x0F0F0F0Fu)) ^ 0x80808080u);
-            const int q6 = int((((hi.w & 0x0F0F0F0Fu) << 4) | (lo.w & 0x0F0F0F0Fu)) ^ 0x80808080u);
-            const int q7 = int(((hi.w & 0xF0F0F0F0u) | ((lo.w >> 4) & 0x0F0F0F0Fu)) ^ 0x80808080u);
-            const Q81Block* xb = xj + kbi;
-            const q8_u32x4a4 x0 = *reinterpret_cast<const q8_u32x4a4*>(xb->qs);
-            const q8_u32x4a4 x1 = *reinterpret_cast<const q8_u32x4a4*>(xb->qs + 16);
-            const float xd = __low2float(xb->ds);
-            int s0 = STRATA_DP4A(q0, int(x0[0]), 0);
-            s0 = STRATA_DP4A(q1, int(x0[1]), s0);
-            s0 = STRATA_DP4A(q2, int(x0[2]), s0);
-            s0 = STRATA_DP4A(q3, int(x0[3]), s0);
-            s0 = STRATA_DP4A(q4, int(x1[0]), s0);
-            s0 = STRATA_DP4A(q5, int(x1[1]), s0);
-            s0 = STRATA_DP4A(q6, int(x1[2]), s0);
-            s0 = STRATA_DP4A(q7, int(x1[3]), s0);
-            acc = fmaf(wd * xd, float(s0), acc);
-        };
-        eval1(d0, h0, l0, kb);
-        eval1(d1, h1, l1, kb + 1);
+        eval1(d_cur, h_cur, l_cur, kb_u);
         __builtin_amdgcn_sched_barrier(0);
+        bp_a = ba_n; bp_b = bb_n;
+        d_cur = d_nxt; h_cur = h_nxt; l_cur = l_nxt;
     }
+    eval1(d_cur, h_cur, l_cur, nb_m1);
     s2_val[out_off] = acc;
     s2_idx[out_off] = row;
 }
@@ -5754,12 +5830,7 @@ gfx906_split4_merge_kernel(const float* __restrict__ s2_val, const int32_t* __re
         const int buf = k & 1;
         float rv = bv;
         int ri = bi;
-#pragma unroll
-        for (int o = 32; o > 0; o >>= 1) {
-            const float ov = strata_shfl_xor(rv, o, 64);
-            const int oi = strata_shfl_xor(ri, o, 64);
-            if (split4_better(ov, oi, rv, ri)) { rv = ov; ri = oi; }
-        }
+        split4_wave64_argmax(rv, ri);
         if (lane == 0) { wv[buf][wave] = rv; wi[buf][wave] = ri; }
         __syncthreads();
         float gv = wv[buf][0];

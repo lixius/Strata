@@ -14,6 +14,10 @@
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
 #include "dense_i8.h"
 #endif
+#if defined(STRATA_HIP_GFX906)
+#include "strata/kernels/native_mmvq.hpp"
+#include "../kernels/cuda/gfx906_dense_i8_gemm.cuh"
+#endif
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -1579,6 +1583,40 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     }
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
     if (beta == 0.0f && (ldx == 0 || ldx == K) && native_mmq(X, ggml_type, W_blocks, Y, T, N, K, ldy)) return;
+#endif
+#if defined(STRATA_HIP_GFX906)
+    // Stage Q4-15: Direct Q8_0 (SoA64 + SoA16) W8A8 sdot4 prefill GEMM (+0 B VRAM, reuses scratch_).
+    // Opt-out: STRATA_GFX906_DENSE_Q8_GEMM=0, STRATA_BIT_EXACT=1, or STRATA_DENSE_I8=0 (unless forced =1).
+    static const bool dbg_nan_q8 = std::getenv("STRATA_DBG_NAN") != nullptr;
+    if (ggml_type == 8 && beta == 0.0f && (ldx == 0 || ldx == K) && !upmix_set_ && !g_f16_range_host && !dbg_nan_q8 &&
+        T >= 16 && K >= 128 && (K & 127) == 0 && scratch_ != nullptr && scratch_elems_ > 0 &&
+        strata::prefill::gfx906_q8::dense_q8_gemm_enabled(strata_dense_i8_mode() == 1)) {
+        const int8_t* pqs = nullptr;
+        const void* pd = nullptr;
+        int pn_in = 0, pn_out = 0;
+        if (strata::kernels::native_q8_0_packed_lookup(W_blocks, &pqs, &pd, &pn_in, &pn_out) &&
+            pqs != nullptr && pn_in == K && pn_out == N) {
+            const bool is_soa64 = strata::kernels::native_q8_0_soa64_shape(pn_in, pn_out);
+            const bool is_soa16 = !is_soa64 && (pn_out % 16 == 0);
+            if (is_soa64 || is_soa16) {
+                if (side_scratch_) (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+                const bool ok = strata::prefill::gfx906_q8::launch_dense_q8_gemm(
+                    X, reinterpret_cast<const uint8_t*>(pqs), is_soa16, Y, T, N, K, ldy,
+                    scratch_, static_cast<size_t>(scratch_elems_) * sizeof(uint16_t),
+                    reinterpret_cast<hipStream_t>(stream_));
+                if (ok) {
+                    static std::atomic<bool> said_q8{false};
+                    if (!said_q8.exchange(true)) {
+                        std::fprintf(stderr,
+                                     "prefill gemm: gfx906 direct Q8_0 (SoA64+SoA16) W8A8 sdot4 enabled "
+                                     "(+0 B VRAM; STRATA_GFX906_DENSE_Q8_GEMM=0 disables)\n");
+                    }
+                    if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+                    return;
+                }
+            }
+        }
+    }
 #endif
 #if !defined(__HIPCC__)
     if (ggml_type == 40 && (ldx == 0 || ldx == K) &&

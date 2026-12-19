@@ -38,6 +38,7 @@ AUDIT_RULES: list[tuple[str, str, str, int]] = [
     ("native_bf16.cu.o", "Q4-9 BF16 W64 Router", r"gfx906_bf16_w64_v2_kernel", 0),
     ("verify_kernels.cu.o", "Q4-9 Route+Plan 256x8", r"r906_route_and_plan_256x8", 0),
     ("dflash2.cu.o", "Q4-9 DFlash2 Q4 SoA64", r"(gfx906_df2_q4_soa64_kernel|df2_q4_soa64_tile_kernel)", 0),
+    ("dflash2.cu.o", "Q4-15 DFlash2 Fused GU+CtxKV", r"gfx906_df2_(q4_soa64_gu_swiglu|ctx_kv_q4_soa64)_kernel", 0),
     ("dflash2.cu.o", "Q4-9 DFlash2 FP16 Attn", r"gfx906_df2_(attn_part|attn_merge|kv_ring_f16)", 0),
     ("qsa_select.cu.o", "Q4-11 QSA Wave64 Scores", r"gfx906_qsa_block_scores_(multi|slots|slot_groups|rows)_kernel", 0),
     ("qsa_select.cu.o", "Q4-11 QSA Wave64 Top-K", r"gfx906_qsa_topk_kernel", 0),
@@ -61,7 +62,9 @@ AUDIT_RULES: list[tuple[str, str, str, int]] = [
     ("qsa_decode_attn.cu.o", "Q4-14 QSA INT8 Opt Legacy", r"attn_chunk_(kernel_gfx906_opt|gfx906_opt_slots_kernel)", 0),
     ("qsa_prompt_attn.cu.o", "Q4-14 QSA Prompt Attn", r"prompt_attn_gfx906_kernel", 0),
     ("qsa_prompt_attn.cu.o", "Q4-14 QSA Prompt Attn INT8 sdot4", r"gfx906_prompt_attn_i8_sdot4_kernel", 0),
+    ("qsa_prompt_attn.cu.o", "Q4-15 QSA Prompt Attn FP16 v2", r"gfx906_prompt_attn_f16_v2_kernel", 0),
     ("kv_q8.cu.o", "Q4-14 KV Q8 Append", r"kv_append_q8(_slots)?_kernel", 0),
+    ("gemm.cu.o", "Q4-15 Direct Q8_0 Prefill", r"gfx906_(quant_f16_to_q8_soa64|dense_q8_gemm_(64x128|64x64))_kernel", 0),
 ]
 
 

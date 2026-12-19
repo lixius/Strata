@@ -441,7 +441,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
     bool ok = dev(&d_meta_, kernels::kDf2MetaWords) && dev(&xq_, kernels::native_q8_1_bytes(N_, kRows) + 4096) && dev(&xil_, kernels::native_q8_1_il_bytes(N_, kRows) + 4096) &&
               dev(&xqp_, B * block_width + 4096) && dev(&xdp_, B * (block_width / 32) + 64) &&
               dev(&xqc_, B * context_width + 4096) && dev(&xdc_, B * (context_width / 32) + 64) && dev(&rt_ctx_, 2 * B * 128) && dev(&rope_inv_, 64) &&
-              dev(&fcy_, B * N_) && dev(&hctx_, B * N_) && dev(&kc_, B * NKV_ * HD_) && dev(&vc_, B * NKV_ * HD_) && dev(&h_, B * N_) && dev(&xn_, B * N_) &&
+              dev(&fcy_, B * N_) && dev(&hctx_, B * N_) && dev(&kc_, (size_t) std::max(1, L_) * 2u * B * NKV_ * HD_) && dev(&vc_, B * NKV_ * HD_) && dev(&h_, B * N_) && dev(&xn_, B * N_) &&
               dev(&xc_, B * N_) && dev(&dyn_, B * (size_t) conv_stride()) && dev(&q_, B * NH_ * HD_) && dev(&qn_, B * NH_ * HD_) && dev(&k_, B * NKV_ * HD_) && dev(&v_, B * NKV_ * HD_) &&
               dev(&kblk_, B * NKV_ * HD_) && dev(&ao_, B * NH_ * HD_) && dev(&o_, B * N_) && dev(&gate_, B * I_) && dev(&up_, B * I_) && dev(&mlp_, B * N_) &&
               dev(&part_, part_chunks * (size_t) (NH_ / 4) * 32 * 130) && dev(&fn_, B * N_) && dev(&topval_, kDrafts * 16) && dev(&toptok_, kDrafts * 16) &&
@@ -642,6 +642,40 @@ void Dflash2Drafter::gemm(std::initializer_list<const char*> names, std::initial
 bool Dflash2Drafter::record_kv(int n, cudaStream_t cs, const uint8_t* xq, const float* xd, const int32_t* pos, std::string& err) {
     using namespace kernels;
     try {
+#if defined(STRATA_HIP_GFX906)
+        if (!fork_ && ring_fp16_ && L_ >= 1 && L_ <= Df2CtxKvMats::kMaxLayers && n >= 1 && n <= kRows) {
+            Df2CtxKvMats km{};
+            Df2KvRingMulti rm{};
+            km.n_layers = L_;
+            km.n_kv_out = NKV_ * HD_;
+            rm.n_layers = L_;
+            bool all_q4 = true;
+            int n_in = 0;
+            for (int l = 0; l < L_; ++l) {
+                const std::string p = "layers." + std::to_string(l) + ".";
+                const Tensor& tk = find(p + "self_attn.k_proj.weight");
+                const Tensor& tv = find(p + "self_attn.v_proj.weight");
+                if (tk.dtype != "q4_0" || tv.dtype != "q4_0" ||
+                    (int) tk.rows != km.n_kv_out || (int) tv.rows != km.n_kv_out ||
+                    tk.cols != tv.cols || (l > 0 && (int) tk.cols != n_in)) {
+                    all_q4 = false;
+                    break;
+                }
+                if (l == 0) n_in = (int) tk.cols;
+                km.kp[l] = blob_ + tk.off;
+                km.vp[l] = blob_ + tv.off;
+                rm.gk[l] = f32(p + "self_attn.k_norm.weight");
+                rm.kring_f16[l] = kring_[l];
+                rm.vring_f16[l] = vring_[l];
+            }
+            if (all_q4 && df2_ctx_kv_q4_gfx906(km, xq, xd, kc_, n_in, n, cs)) {
+                stamp("gemm:kp_fused");
+                df2_kv_ring_f16_multi_gfx906(rm, kc_, n, 0, pos, rt_ctx_, kRing, n, NKV_, eps_, cs, tag_, d_meta_ + 18);
+                stamp("df2_kv_ring_fused");
+                return true;
+            }
+        }
+#endif
         for (int l = 0; l < L_; ++l) {
             const std::string p = "layers." + std::to_string(l) + ".";
             const std::string kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
@@ -739,12 +773,33 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope, 
             stamp("gemm:mkp");
             if (!skip_part("small")) df2_conv_quant(xn_, dyn_, cs_stride, base_m, B, N_, group_, xqp_, xdp_, cs);
             stamp("df2_conv_quant");
-            if (!skip_part("mlp")) gemm({gp.c_str(), up.c_str()}, {gate_, up_}, B, cs, xqp_, xdp_);
-            stamp("gemm:gp");
-            if (!skip_part("small")) df2_swiglu_quant(gate_, up_, B, I_, xqp_, xdp_, cs);
-            stamp("df2_swiglu_quant");
-            if (!skip_part("mlp")) gemm({(p + "mlp.down_proj.weight").c_str()}, {mlp_}, B, cs, xqp_, xdp_);
-            stamp("gemm:mlp.down_proj");
+#if defined(STRATA_HIP_GFX906)
+            bool gu_fused = false;
+            if (!skip_part("mlp") && !skip_part("small")) {
+                const Tensor& tg = find(gp);
+                const Tensor& tu = find(up);
+                if (tg.dtype == "q4_0" && tu.dtype == "q4_0" &&
+                    (int) tg.rows == I_ && (int) tu.rows == I_ && tg.cols == tu.cols) {
+                    // Reuse unused gate_/up_ (B*I_*4 bytes each, 4x/32x larger than planar xq/xd) to avoid aliasing xqp_/xdp_.
+                    gu_fused = df2_gu_swiglu_q4_gfx906(blob_ + tg.off, blob_ + tu.off, xqp_, xdp_,
+                                                       gate_, up_, (int) tg.cols, I_, B, cs);
+                }
+            }
+            if (gu_fused) {
+                stamp("gemm:gp_swiglu");
+                gemm({(p + "mlp.down_proj.weight").c_str()}, {mlp_}, B, cs,
+                     reinterpret_cast<const uint8_t*>(gate_), up_);
+                stamp("gemm:mlp.down_proj");
+            } else
+#endif
+            {
+                if (!skip_part("mlp")) gemm({gp.c_str(), up.c_str()}, {gate_, up_}, B, cs, xqp_, xdp_);
+                stamp("gemm:gp");
+                if (!skip_part("small")) df2_swiglu_quant(gate_, up_, B, I_, xqp_, xdp_, cs);
+                stamp("df2_swiglu_quant");
+                if (!skip_part("mlp")) gemm({(p + "mlp.down_proj.weight").c_str()}, {mlp_}, B, cs, xqp_, xdp_);
+                stamp("gemm:mlp.down_proj");
+            }
             // the next layer's input norm, or after the last layer the final norm (-> fn_, plus fused Q8_1 head input xq_ for rows 1..ndraft)
             const bool is_last = (l + 1 == L_);
             const std::string next_gamma = !is_last ? "layers." + std::to_string(l + 1) + ".input_layernorm.weight" : std::string("norm.weight");
@@ -1983,6 +2038,50 @@ bool Dflash2Drafter::draft_slots_batch(const BatchSlotItem* items, int n_slots,
                 cudaMemcpyAsync(h_logq_, xqc_, (size_t) sum_kp * N_, cudaMemcpyDeviceToHost, cs_);
                 cudaMemcpyAsync(h_logd_, xdc_, (size_t) sum_kp * (N_ / 32) * sizeof(float), cudaMemcpyDeviceToHost, cs_);
             }
+#if defined(STRATA_HIP_GFX906)
+            bool ctx_fused = false;
+            bool all_ring_f16 = (L_ >= 1 && L_ <= Df2CtxKvMats::kMaxLayers && sum_kp >= 1 && sum_kp <= kRows);
+            for (int s = 0; all_ring_f16 && s < n_slots; ++s) all_ring_f16 = items[s].slot->ring_fp16_;
+            if (all_ring_f16) {
+                Df2CtxKvMats km{};
+                km.n_layers = L_;
+                km.n_kv_out = NKV_ * HD_;
+                bool all_q4 = true;
+                int n_in = 0;
+                for (int l = 0; l < L_; ++l) {
+                    const std::string p = "layers." + std::to_string(l) + ".";
+                    const Tensor& tk = find(p + "self_attn.k_proj.weight");
+                    const Tensor& tv = find(p + "self_attn.v_proj.weight");
+                    if (tk.dtype != "q4_0" || tv.dtype != "q4_0" ||
+                        (int) tk.rows != km.n_kv_out || (int) tv.rows != km.n_kv_out ||
+                        tk.cols != tv.cols || (l > 0 && (int) tk.cols != n_in)) {
+                        all_q4 = false;
+                        break;
+                    }
+                    if (l == 0) n_in = (int) tk.cols;
+                    km.kp[l] = blob_ + tk.off;
+                    km.vp[l] = blob_ + tv.off;
+                }
+                if (all_q4 && df2_ctx_kv_q4_gfx906(km, xqc_, xdc_, kc_, n_in, sum_kp, cs_)) {
+                    for (int s = 0; s < n_slots; ++s) {
+                        Dflash2Drafter* sl = items[s].slot;
+                        Df2KvRingMulti rm{};
+                        rm.n_layers = L_;
+                        for (int l = 0; l < L_; ++l) {
+                            rm.gk[l] = f32("layers." + std::to_string(l) + ".self_attn.k_norm.weight");
+                            rm.kring_f16[l] = sl->kring_[l];
+                            rm.vring_f16[l] = sl->vring_[l];
+                        }
+                        df2_kv_ring_f16_multi_gfx906(
+                            rm, kc_, sum_kp, kp_off[s], bb->d_meta + 76 + kp_off[s],
+                            rt_ctx_ + (size_t) kp_off[s] * 128, kRing, items[s].n_new, NKV_, eps_, cs_,
+                            sl->tag_, bb->d_meta + 72 + s);
+                    }
+                    ctx_fused = true;
+                }
+            }
+            if (!ctx_fused)
+#endif
             for (int l = 0; l < L_; ++l) {
                 const std::string p = "layers." + std::to_string(l) + ".";
                 const std::string kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
@@ -2075,9 +2174,27 @@ bool Dflash2Drafter::draft_slots_batch(const BatchSlotItem* items, int n_slots,
                     df2_conv_quant(bb->xn + r0 * N_, bb->dyn + r0 * (size_t) cs_stride, cs_stride, base_m, b_cnt[s], N_, group_,
                                    bb->xqp + r0 * N_, bb->xdp + r0 * (N_ / 32), cs_);
                 }
-                gemm({gp.c_str(), up.c_str()}, {bb->gate, bb->up}, B_tot, cs_, bb->xqp, bb->xdp);
-                df2_swiglu_quant(bb->gate, bb->up, B_tot, I_, bb->xqp, bb->xdp, cs_);
-                gemm({dp.c_str()}, {bb->mlp}, B_tot, cs_, bb->xqp, bb->xdp);
+#if defined(STRATA_HIP_GFX906)
+                bool gu_fused = false;
+                {
+                    const Tensor& tg = find(gp);
+                    const Tensor& tu = find(up);
+                    if (tg.dtype == "q4_0" && tu.dtype == "q4_0" &&
+                        (int) tg.rows == I_ && (int) tu.rows == I_ && tg.cols == tu.cols) {
+                        gu_fused = df2_gu_swiglu_q4_gfx906(blob_ + tg.off, blob_ + tu.off, bb->xqp, bb->xdp,
+                                                           bb->gate, bb->up, (int) tg.cols, I_, B_tot, cs_);
+                    }
+                }
+                if (gu_fused) {
+                    gemm({dp.c_str()}, {bb->mlp}, B_tot, cs_,
+                         reinterpret_cast<const uint8_t*>(bb->gate), bb->up);
+                } else
+#endif
+                {
+                    gemm({gp.c_str(), up.c_str()}, {bb->gate, bb->up}, B_tot, cs_, bb->xqp, bb->xdp);
+                    df2_swiglu_quant(bb->gate, bb->up, B_tot, I_, bb->xqp, bb->xdp, cs_);
+                    gemm({dp.c_str()}, {bb->mlp}, B_tot, cs_, bb->xqp, bb->xdp);
+                }
                 for (int s = 0; s < n_slots; ++s) {
                     const size_t r0 = (size_t) b_off[s];
                     df2_conv_rms_quant(bb->mlp + r0 * N_, bb->dyn + r0 * (size_t) cs_stride + cs_half, cs_stride, base_m + 2 * N_,

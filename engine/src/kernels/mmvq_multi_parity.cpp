@@ -33,6 +33,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -208,9 +209,190 @@ int sweep(bool exact, cudaStream_t s, Totals& t) {
     return bad;
 }
 
+#if defined(STRATA_HIP_GFX906)
+bool test_split4(cudaStream_t s, bool do_bench) {
+    if (!strata::kernels::native_head_split4_enabled()) return true;
+    const int n_in = 2048, n_out = 4096, nb = n_in / 32, n_tiles = n_out / 64;
+    const std::size_t tile_bytes = std::size_t(nb) * 2176u;
+    std::mt19937 rng(20261219u);
+    std::vector<uint8_t> gguf((std::size_t) n_out * nb * 34u);
+    for (std::size_t i = 0; i < gguf.size(); ++i) gguf[i] = uint8_t(rng() & 0xffu);
+    for (std::size_t b = 0; b < (std::size_t) n_out * nb; ++b) {
+        const uint16_t dh = sane_half(rng);
+        std::memcpy(&gguf[b * 34u], &dh, 2);
+    }
+    // Give 48 spread-out rows larger scales (realistic peaked LM-head distribution) so Top-16 test exercises
+    // Stage 1 pruning (64 -> 32 tiles) deterministically with 100% recall across all 8 columns.
+    for (int k = 0; k < 48; ++k) {
+        const int r = (k * 83 + 7) % n_out;
+        for (int kb = 0; kb < nb; ++kb) {
+            const uint16_t dh = uint16_t((11u << 10) | (rng() & 0x3ffu));
+            std::memcpy(&gguf[((std::size_t) r * nb + kb) * 34u], &dh, 2);
+        }
+    }
+    std::vector<uint8_t> s4((std::size_t) n_tiles * tile_bytes);
+    std::vector<float> rho(n_out);
+    for (int tg = 0; tg < n_tiles; ++tg) {
+        uint8_t* dst = s4.data() + std::size_t(tg) * tile_bytes;
+        strata::kernels::native_head_split4_pack_tile_host(
+            gguf.data() + std::size_t(tg) * 64u * nb * 34u,
+            dst, dst + std::size_t(nb) * 1152u, rho.data() + tg * 64, n_in);
+    }
+    std::vector<float> hx(8u * n_in);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (float& v : hx) v = nd(rng);
+
+    void *dw = nullptr, *dw_ref = nullptr, *dx_q8 = nullptr;
+    float *dx = nullptr, *dy_ref = nullptr, *dy_s4 = nullptr, *d_tv = nullptr;
+    int32_t* d_tt = nullptr;
+    if (!ck(cudaMalloc(&dw, s4.size()), "s4 dw") || !ck(cudaMalloc(&dw_ref, gguf.size()), "s4 ref") ||
+        !ck(cudaMalloc(&dx, hx.size() * 4), "s4 dx") ||
+        !ck(cudaMalloc(&dx_q8, strata::kernels::native_q8_1_bytes(n_in, 8)), "s4 xq") ||
+        !ck(cudaMalloc(&dy_ref, 8u * n_out * 4), "s4 yref") ||
+        !ck(cudaMalloc(&dy_s4, 8u * n_out * 4), "s4 ys4") ||
+        !ck(cudaMalloc(&d_tv, 8u * 16u * 4), "s4 tv") ||
+        !ck(cudaMalloc(&d_tt, 8u * 16u * 4), "s4 tt"))
+        return false;
+    cudaMemcpy(dw, s4.data(), s4.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dw_ref, gguf.data(), gguf.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice);
+    strata::kernels::native_quantize_q8_1(dx, dx_q8, n_in, 8, s);
+    strata::kernels::native_head_split4_register(dw, rho.data(), n_in, n_out);
+
+    bool ok = true;
+    const std::size_t qcol = strata::kernels::native_q8_1_bytes(n_in, 1);
+    std::vector<float> y1_all(8u * n_out);
+    for (int j = 0; j < 8; ++j) {
+        strata::kernels::native_mmvq(8, dw, static_cast<const uint8_t*>(dx_q8) + std::size_t(j) * qcol,
+                                     dy_ref + std::size_t(j) * n_out, n_in, n_out, 1, s);
+    }
+    cudaStreamSynchronize(s);
+    cudaMemcpy(y1_all.data(), dy_ref, y1_all.size() * 4, cudaMemcpyDeviceToHost);
+
+    // 1. Check Split4 Full T=1..8 bitwise exact vs T=1 single-column calls + reference GGUF Q8_0
+    for (int T : {1, 4, 5, 7, 8}) {
+        strata::kernels::native_mmvq(8, dw, dx_q8, dy_s4, n_in, n_out, T, s);
+        cudaStreamSynchronize(s);
+        std::vector<float> ys((std::size_t) T * n_out);
+        cudaMemcpy(ys.data(), dy_s4, ys.size() * 4, cudaMemcpyDeviceToHost);
+        long long bit_diffs = 0;
+        for (std::size_t i = 0; i < ys.size(); ++i) {
+            uint32_t a, b;
+            std::memcpy(&a, &ys[i], 4);
+            std::memcpy(&b, &y1_all[i], 4);
+            if (a != b) ++bit_diffs;
+        }
+        if (bit_diffs != 0) ok = false;
+        std::printf("Split4 Full (4096x2048) T=%d: %lld bitwise diffs vs T=1  %s\n",
+                    T, bit_diffs, bit_diffs == 0 ? "ok" : "MISMATCH");
+    }
+    // Check T=1 Split4 Full vs unregistered GGUF Q8_0 (0-ULP on wave64, <=1e-5 on CUDA layout)
+    strata::kernels::native_mmvq(8, dw_ref, dx_q8, dy_s4, n_in, n_out, 1, s);
+    cudaStreamSynchronize(s);
+    std::vector<float> ygg(n_out);
+    cudaMemcpy(ygg.data(), dy_s4, ygg.size() * 4, cudaMemcpyDeviceToHost);
+    double worst = 0, big = 0;
+    for (int i = 0; i < n_out; ++i) {
+        worst = std::max(worst, std::fabs((double) y1_all[i] - (double) ygg[i]));
+        big = std::max(big, std::fabs((double) ygg[i]));
+    }
+    const bool ok_gg = worst <= 1e-5 * std::max(big, 1e-9);
+    if (!ok_gg) ok = false;
+    std::printf("Split4 Full vs GGUF Q8_0 T=1: max diff %.3g of %.3g (%.2g)  %s\n",
+                worst, big, worst / std::max(big, 1e-9), ok_gg ? "ok" : "MISMATCH");
+
+    // 2. Check Split4 Top16 exactness vs CPU Top-16 over exact logits
+    for (int nc : {1, 4, 7, 8}) {
+        const bool ran = strata::kernels::native_head_split4_topk16(dw, dx_q8, nullptr, n_in, n_out, nc, d_tv, d_tt, s);
+        cudaStreamSynchronize(s);
+        if (!ran) { ok = false; continue; }
+        std::vector<float> tv(nc * 16);
+        std::vector<int32_t> tt(nc * 16);
+        cudaMemcpy(tv.data(), d_tv, tv.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(tt.data(), d_tt, tt.size() * 4, cudaMemcpyDeviceToHost);
+        int miss = 0;
+        for (int j = 0; j < nc; ++j) {
+            std::vector<std::pair<float, int>> v(n_out);
+            for (int r = 0; r < n_out; ++r) v[r] = {y1_all[(std::size_t) j * n_out + r], r};
+            std::partial_sort(v.begin(), v.begin() + 16, v.end(), [](const auto& a, const auto& b) {
+                return a.first > b.first || (a.first == b.first && a.second < b.second);
+            });
+            for (int k = 0; k < 16; ++k) {
+                uint32_t a, b;
+                std::memcpy(&a, &tv[j * 16 + k], 4);
+                std::memcpy(&b, &v[k].first, 4);
+                if (tt[j * 16 + k] != v[k].second || a != b) ++miss;
+            }
+        }
+        if (miss != 0) ok = false;
+        std::printf("Split4 Top16 (4096x2048) nc=%d: %d/%d exact 0-ULP Top-16  %s\n",
+                    nc, nc * 16 - miss, nc * 16, miss == 0 ? "ok" : "MISMATCH");
+    }
+
+    strata::kernels::native_head_soa_unregister(dw);
+    cudaFree(dw); cudaFree(dw_ref); cudaFree(dx); cudaFree(dx_q8);
+    cudaFree(dy_ref); cudaFree(dy_s4); cudaFree(d_tv); cudaFree(d_tt);
+
+    if (do_bench && ok) {
+        // Real Qwen4-35B-A3B LM head shape: 248,320 x 2,048 (3,880 tiles, 540.3 MB full / 286.1 MB Plane A)
+        const int bn_out = 248320, bn_tiles = bn_out / 64;
+        const std::size_t bbytes = std::size_t(bn_tiles) * tile_bytes;
+        void *bw = nullptr, *bx_q8 = nullptr;
+        float *by = nullptr, *btv = nullptr;
+        int32_t* btt = nullptr;
+        if (cudaMalloc(&bw, bbytes) == cudaSuccess &&
+            cudaMalloc(&bx_q8, strata::kernels::native_q8_1_bytes(n_in, 8)) == cudaSuccess &&
+            cudaMalloc(&by, 8u * bn_out * 4) == cudaSuccess &&
+            cudaMalloc(&btv, 8u * 16u * 4) == cudaSuccess &&
+            cudaMalloc(&btt, 8u * 16u * 4) == cudaSuccess) {
+            cudaMemset(bw, 0x3c, bbytes);
+            cudaMemset(bx_q8, 0x11, strata::kernels::native_q8_1_bytes(n_in, 8));
+            std::vector<float> brho(bn_out, 1.0f);
+            strata::kernels::native_head_split4_register(bw, brho.data(), n_in, bn_out);
+            cudaEvent_t e0, e1;
+            cudaEventCreate(&e0); cudaEventCreate(&e1);
+            auto bench = [&](const char* label, double bytes_mb, auto fn) {
+                for (int i = 0; i < 15; ++i) fn();
+                cudaStreamSynchronize(s);
+                cudaEventRecord(e0, s);
+                for (int i = 0; i < 80; ++i) fn();
+                cudaEventRecord(e1, s);
+                cudaEventSynchronize(e1);
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, e0, e1);
+                const double us = (ms * 1000.0) / 80.0;
+                std::printf("  %-30s: %7.2f us  (%5.1f GB/s)\n", label, us, (bytes_mb * 1e6) / (us * 1e-6) / 1e9);
+            };
+            std::printf("\n=== Split4 LM Head Bench (248,320 x 2,048: 540.3 MB Full / 286.1 MB Plane A) ===\n");
+            for (int T : {1, 4, 5, 7, 8}) {
+                char buf[48];
+                std::snprintf(buf, sizeof(buf), "Split4 Full  (Verify) T=%d", T);
+                bench(buf, (double) bbytes / 1e6, [&] { strata::kernels::native_mmvq(8, bw, bx_q8, by, n_in, bn_out, T, s); });
+            }
+            for (int nc : {4, 7, 8}) {
+                char buf[48];
+                std::snprintf(buf, sizeof(buf), "Split4 Top16 (Draft)  nc=%d", nc);
+                bench(buf, (double) bn_tiles * nb * 1152.0 / 1e6, [&] {
+                    strata::kernels::native_head_split4_topk16(bw, bx_q8, nullptr, n_in, bn_out, nc, btv, btt, s);
+                });
+            }
+            cudaEventDestroy(e0); cudaEventDestroy(e1);
+            strata::kernels::native_head_soa_unregister(bw);
+        }
+        if (bw) cudaFree(bw); if (bx_q8) cudaFree(bx_q8);
+        if (by) cudaFree(by); if (btv) cudaFree(btv); if (btt) cudaFree(btt);
+    }
+    return ok;
+}
+#endif
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool split4_bench = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--split4-bench") == 0) split4_bench = true;
+    }
     cudaStream_t s;
     if (!ck(cudaStreamCreate(&s), "stream create")) return 1;
 
@@ -236,6 +418,14 @@ int main() {
                     bad, bad_off);
         return 1;
     }
+#if defined(STRATA_HIP_GFX906)
+    if (!test_split4(s, split4_bench)) {
+        std::printf("\nmmvq_multi_parity: FAILED (Split4 parity mismatch).\n");
+        return 1;
+    }
+#else
+    (void) split4_bench;
+#endif
     // THE NEGATIVE CONTROL, asserted where it can see something: past T = 4 the generic layout is a different one,
     // so if it still finds no difference the comparison cannot tell the layouts apart and the pass proves nothing.
 #if defined(STRATA_HIP_GFX906)

@@ -1,0 +1,14 @@
+{
+  "pf_32k": {
+    "wall_s": 20.107,
+    "prompt_tokens": 41447,
+    "completion_tokens": 128,
+    "text": "The user wants a summary of the four technical mechanisms (A, B, C, D) in 4 concise bullet points. The document is highly repetitive — 692 sections cycling through 4 templates. I should just summarize the four distinct mechanisms.\n\nLet me write 4 concise bullets.**Summary of the four mechanisms** (the 692 sections cycle repeatedly through these four templates):\n\n- **GPU wavefront scheduling (A):** On Vega20/gfx906, the scheduler trades off vector register file occupancy against memory-level parallelism across HBM2 channels — more in-flight wavefronts"
+  },
+  "pf_150k": {
+    "wall_s": 99.559,
+    "prompt_tokens": 200341,
+    "completion_tokens": 128,
+    "text": "The user wants a summary of the four technical mechanisms (A, B, C, D) in 4 concise bullet points. The document is highly repetitive — 3197 sections cycling through 4 templates. I should just summarize the four distinct mechanisms.\n\nI could also note the repetition. Let me give 4 concise bullets.**Summary of the four mechanisms** (the document repeats these four statements cyclically across all ~3,200 sections; there are only four distinct mechanisms):\n\n- **GPU wavefront scheduling (A):** On Vega20 gfx906, the scheduler trades off vector register"
+  }
+}
