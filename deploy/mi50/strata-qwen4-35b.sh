@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
 #  strata-qwen4-35b.sh — AMD Instinct MI50 (gfx906) Qwen4-35B-A3B 生产级部署脚本
-#  支持 UD-Q5_K_XL / UD-Q4_K_XL 全显存常驻 + Engram 内存常驻 (--ple-io ram)
+#  支持 UD-Q6_K_XL / UD-Q5_K_XL / UD-Q4_K_XL 全显存常驻 + Engram 内存常驻 (--ple-io ram)
 #  完整启用 Stage Q4-0 ~ Q4-13 全部 gfx906 专核（连续 Dense+HC VRAM Slab 省 572 MiB 显存、纯 FP32 Q8_0 HCF / 64-row SoA HC、
 #  SoA64 宽稠密 Q8_0 + out-proj Split-K、Split-K Wave64 BF16 Router + O(1) Bitmask Plan、
 #  i8b64 V4 K-quant + 0-spill 融合 HC Prefill（免 dead mixed/xn16 + 16-bit DF2 Tap + PLE 异步预传）+ 0-spill GDN Chunk Scan + blk.39 末层早退、
@@ -11,6 +11,8 @@
 #  用法:
 #    ./strata-qwen4-35b.sh --preset q5-prod -d                   # 线上生产固定档 (默认 MODEL=sc117: SC117/Qwen4-35B-A3B-abliterated UD-Q5_K_XL + q5-p2-512k + 0.0.0.0:8082 + 36G/8G/1024 会话缓存)
 #    ./strata-qwen4-35b.sh --preset q5-prod-i8 -d                # 生产 INT8 KV 评估档 (P=2×512K INT8 KV + 96K 驻显存窗, ~10.3 GiB 锁页内存, 独立 -kv-int8 SSD 分桶)
+#    ./strata-qwen4-35b.sh --preset q6-512k -d                   # UD-Q6_K_XL 单路最高精度档 (P=1×512K FP16 + 96K 零缺页驻显存窗, 40层全Q6_K专家100%驻显存, 余1,557 MiB, 复用现有Engram)
+#    ./strata-qwen4-35b.sh --preset q6-512k-i8 -d                # UD-Q6_K_XL 单路超长上下文档 (P=1×512K INT8 KV + 192K 零缺页驻显存窗, 余1,491 MiB, 仅5.16 GiB锁页内存, 200K 99.64%命中)
 #    ./strata-qwen4-35b.sh --preset q5-prod --model huihui -d    # 线上切回 Huihui abliterated UD-Q5_K_XL (沿用独立 SSD 会话缓存)
 #    ./strata-qwen4-35b.sh --preset q5-prod --model official -d  # 线上切回原版 unsloth/Qwen4-35B-A3B-GGUF UD-Q5_K_XL (自动沿用原模型独立 SSD 会话缓存)
 #    ./strata-qwen4-35b.sh --preset q5-512k --model sc117 -d     # 任意 q5-* 档均默认 sc117，支持 --model sc117|abliterated|huihui|official 或 MODEL=...
@@ -30,9 +32,9 @@
 #    ./strata-qwen4-35b.sh stop | restart | status | logs [engine] | build
 #
 #  常用环境变量覆盖:
-#    PRESET=q5-prod|q5-prod-i8|q5-mtp|q5-256k|q5-512k|q5-1m|q4-mtp|q5-solo|q4-solo|q5-p2|q5-p2-512k|q4-p4|q5-p4|q4-p8
-#    MODEL=sc117|huihui|official (也可传 --model sc117|abliterated|huihui|official; 所有 q5-* 预设默认 sc117, q4-* 默认 official;
-#                                 sc117/huihui 均复用现有逐字节一致的 Q8_0 Engram/分片2/MTP/DFlash2/Vision, 仅切换分片1与独立 pack/SSD缓存目录)
+#    PRESET=q5-prod|q5-prod-i8|q6-512k|q6-512k-i8|q5-mtp|q5-256k|q5-512k|q5-1m|q4-mtp|q5-solo|q4-solo|q5-p2|q5-p2-512k|q4-p4|q5-p4|q4-p8
+#    MODEL=sc117|huihui|official (也可传 --model sc117|abliterated|huihui|official; 所有 q5-*/q6-* 预设默认 sc117, q4-* 默认 official;
+#                                 sc117/huihui 均复用现有逐字节一致的 BF16/Q8_0 Engram/分片2/MTP/DFlash2/Vision, 仅切换分片1与独立 pack/SSD缓存目录)
 #    CTX=65536|262144|524288|1048576  KV_TYPE=fp16|int8|k8t4  KV_RESIDENT=0|49152 (0=全显存, >0=流式KV驻显存窗; Stage Q4-13 Dense Slab 省 572 MiB 后 P=2 默认升级至 49152/48K)
 #    DRAFTING=auto|dflash2|mtp|dual|off (auto 在单路与 P=2/4 档优先启用 DFlash2 q4_0-selq4, 缺失时单路回退 MTP / 多路回退 off;
 #                                        dual/learn 启动引擎原生 --draft auto 双驻 DFlash2+MTP 并在推理中按请求类型 Bandit 自动切换, 仅支持单路 P=1)
@@ -264,6 +266,34 @@ case "$PRESET" in
     [[ "$CONV_CACHE_MIN_FREE_MIB_SET" == "0" ]] && CONV_CACHE_MIN_FREE_MIB=8192
     [[ "$CONV_CACHE_MIN_TOKENS_SET" == "0" ]] && CONV_CACHE_MIN_TOKENS=1024
     ;;
+  q6-512k|q6)
+    [[ "$MODEL_SET" == "0" ]] && MODEL="sc117"
+    [[ "$QUANT_SET" == "0" ]] && QUANT="q6_k_xl"
+    [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=1
+    [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="fp16"
+    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=98304
+    [[ "$CTX_SET" == "0" ]] && CTX=524288
+    [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=1
+    [[ "$SPEC_SET" == "0" ]] && SPEC=8
+    [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
+    DF2_DEFAULT_SPEC=8
+    [[ "$CONV_CACHE_MIN_FREE_MIB_SET" == "0" ]] && CONV_CACHE_MIN_FREE_MIB=8192
+    [[ "$CONV_CACHE_MIN_TOKENS_SET" == "0" ]] && CONV_CACHE_MIN_TOKENS=1024
+    ;;
+  q6-512k-i8|q6-i8)
+    [[ "$MODEL_SET" == "0" ]] && MODEL="sc117"
+    [[ "$QUANT_SET" == "0" ]] && QUANT="q6_k_xl"
+    [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=1
+    [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="int8"
+    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=196608
+    [[ "$CTX_SET" == "0" ]] && CTX=524288
+    [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=1
+    [[ "$SPEC_SET" == "0" ]] && SPEC=8
+    [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
+    DF2_DEFAULT_SPEC=8
+    [[ "$CONV_CACHE_MIN_FREE_MIB_SET" == "0" ]] && CONV_CACHE_MIN_FREE_MIB=8192
+    [[ "$CONV_CACHE_MIN_TOKENS_SET" == "0" ]] && CONV_CACHE_MIN_TOKENS=1024
+    ;;
   q4-p4)
     [[ "$QUANT_SET" == "0" ]] && QUANT="q4_k_xl"
     [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=4
@@ -297,16 +327,16 @@ case "$PRESET" in
     [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
     ;;
   *)
-    echo "Unknown PRESET: $PRESET (valid: q5-prod, q5-prod-i8, q5-mtp, q5-256k, q5-512k, q5-1m, q4-mtp, q5-solo, q4-solo, q5-p2, q5-p2-512k, q4-p4, q5-p4, q4-p8)" >&2
+    echo "Unknown PRESET: $PRESET (valid: q5-prod, q5-prod-i8, q6-512k, q6-512k-i8, q5-mtp, q5-256k, q5-512k, q5-1m, q4-mtp, q5-solo, q4-solo, q5-p2, q5-p2-512k, q4-p4, q5-p4, q4-p8)" >&2
     exit 1 ;;
 esac
 
 # Normalize optional model variant:
-#   sc117    = SC117/Qwen4-35B-A3B-abliterated-UD-GGUF (UD-Q5_K_XL, default for q5-*)
+#   sc117    = SC117/Qwen4-35B-A3B-abliterated-UD-GGUF (UD-Q5_K_XL / UD-Q6_K_XL, default for q5-*/q6-*)
 #   huihui   = huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF (UD-Q5_K_XL)
-#   official = unsloth/Qwen4-35B-A3B-GGUF (UD-Q5_K_XL / UD-Q4_K_XL, default for q4-*)
+#   official = unsloth/Qwen4-35B-A3B-GGUF (UD-Q6_K_XL / UD-Q5_K_XL / UD-Q4_K_XL, default for q4-*)
 if [[ -z "$MODEL" ]]; then
-  if [[ "$QUANT" == "q5_k_xl" ]]; then
+  if [[ "$QUANT" == "q5_k_xl" || "$QUANT" == "q6_k_xl" ]]; then
     MODEL="sc117"
   else
     MODEL="official"
@@ -323,8 +353,12 @@ case "$MODEL" in
     echo "Unknown MODEL: '$MODEL' (valid: sc117|abliterated, huihui, official|base)" >&2
     exit 1 ;;
 esac
-if [[ ("$MODEL" == "sc117" || "$MODEL" == "huihui") && "$QUANT" != "q5_k_xl" ]]; then
-  echo "Error: MODEL=$MODEL only has UD-Q5_K_XL installed (preset=$PRESET uses QUANT=$QUANT; use a q5-* preset or pass --model official)." >&2
+if [[ "$MODEL" == "sc117" && "$QUANT" != "q5_k_xl" && "$QUANT" != "q6_k_xl" ]]; then
+  echo "Error: MODEL=$MODEL only has UD-Q5_K_XL / UD-Q6_K_XL installed (preset=$PRESET uses QUANT=$QUANT; use a q5-*/q6-* preset or pass --model official)." >&2
+  exit 1
+fi
+if [[ "$MODEL" == "huihui" && "$QUANT" != "q5_k_xl" ]]; then
+  echo "Error: MODEL=$MODEL only has UD-Q5_K_XL installed (preset=$PRESET uses QUANT=$QUANT; use a q5-* preset or pass --model sc117|official)." >&2
   exit 1
 fi
 
@@ -538,7 +572,22 @@ PLE_BF16_CTR="${PLE_BF16_CTR:-/models/Qwen4-35B-A3B-GGUF/engram/Qwen4-35B-A3B-en
 G2_SET=0; [[ -n "${G2_CTR:-}" ]] && G2_SET=1
 ACTIVE_PLE="default"
 
-if [[ "$QUANT" == "q5_k_xl" ]]; then
+if [[ "$QUANT" == "q6_k_xl" ]]; then
+  if [[ "$MODEL" == "sc117" ]]; then
+    PACK_CTR="${PACK_CTR:-/work/Strata-data/packs/sc117_qwen4_q6kxl}"
+    G1_CTR="${G1_CTR:-/models/SC117-Qwen4-35B-A3B-abliterated-GGUF/UD-Q6_K_XL/Qwen4-35B-A3B-abliterated-UD-Q6_K_XL-00001-of-00002.gguf}"
+    # Reuse existing on-disk PLE-Q8_0 / BF16 Engram (NEVER require/re-download 20.27 GiB Q6_K shard 2 ngram)
+    G2_CTR="${G2_CTR:-$PLE_Q8_CTR}"
+    MTP_CTR="${MTP_CTR:-/work/Strata-data/mtp/qwen4_q5kxl_rt}"
+  else
+    PACK_CTR="${PACK_CTR:-/work/Strata-data/packs/qwen4_q6kxl}"
+    G1_CTR="${G1_CTR:-/models/Qwen4-35B-A3B-GGUF/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf}"
+    G2_CTR="${G2_CTR:-$PLE_Q8_CTR}"
+    MTP_CTR="${MTP_CTR:-/work/Strata-data/mtp/qwen4_q5kxl_rt}"
+  fi
+  MODEL_NAME="${MODEL_NAME:-qwen4-35b-a3b-q6}"
+  ACTIVE_PLE="q8_0"
+elif [[ "$QUANT" == "q5_k_xl" ]]; then
   if [[ "$MODEL" == "sc117" ]]; then
     PACK_CTR="${PACK_CTR:-/work/Strata-data/packs/sc117_qwen4_q5kxl}"
     G1_CTR="${G1_CTR:-/models/SC117-Qwen4-35B-A3B-abliterated-GGUF/UD-Q5_K_XL/Qwen4-35B-A3B-abliterated-UD-Q5_K_XL-00001-of-00002.gguf}"

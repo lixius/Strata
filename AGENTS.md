@@ -100,7 +100,7 @@ follow it whether a person or an agent writes the text. The short version:
 
 ## MI50 (`gfx906`) Local Fork Rules (`mi50` branch)
 
-This personal fork maintains deep AMD Instinct MI50 (`gfx906`, 32 GiB HBM2) optimizations for `Qwen4-35B-A3B` (`q4_lite`, `UD-Q5_K_XL` default `MODEL=sc117` + `BF16` Engram + `QuantMind Uncensored-Agent` DFlash2 + `KV_RESIDENT=49152` FP16 default / optional `--preset q5-prod-i8` `96K` INT8 KV) on branch `mi50`. See **[docs/MI50_QWEN4_35B.md](docs/MI50_QWEN4_35B.md)** for full history, ELF audits, and pitfalls.
+This personal fork maintains deep AMD Instinct MI50 (`gfx906`, 32 GiB HBM2) optimizations for `Qwen4-35B-A3B` (`q4_lite`, `UD-Q5_K_XL` default `MODEL=sc117` + `BF16` Engram + `QuantMind Uncensored-Agent` DFlash2 + `KV_RESIDENT=49152` FP16 default `--preset q5-prod`; optional `--preset q5-prod-i8` `96K` INT8 KV, and single-stream `UD-Q6_K_XL` `--preset q6-512k` `96K` FP16 / `--preset q6-512k-i8` `192K` INT8 KV) on branch `mi50`. See **[docs/MI50_QWEN4_35B.md](docs/MI50_QWEN4_35B.md)** for full history, ELF audits, and pitfalls.
 
 - **Environment & tooling**: Remote MI50 host is `ubuntu@192.168.98.111` (passwordless SSH alias `mi50`), container `strata714`, repo `/home/ubuntu/mi50-rocm/Strata-mi50-q4`, build dir `build-q4lite-mi50`. Use **`./deploy/mi50/dev-mi50.sh`** (`status`, `sync`, `snapshot`, `build`, `audit`, `parity`, `bench`, `deploy`, `rollback`) instead of ad-hoc commands. Never store plaintext credentials in repo files.
 - **Git, modularity & branch hygiene**:

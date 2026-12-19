@@ -1,0 +1,14 @@
+{
+  "pf_32k": {
+    "wall_s": 18.432,
+    "prompt_tokens": 41447,
+    "completion_tokens": 128,
+    "text": "The content is a repeating cycle of four topics: A (GPU microarchitecture/wavefront scheduling on Vega20 gfx906), B (sparse attention with block partitioning and indexer heads), C (speculative decoding), D (Mixture-of-Experts). Summarize in 4 bullets.**Summary of the four recurring mechanisms**\n\n- **GPU wavefront scheduling (Vega20 / gfx906):** On AMD's Vega20, the scheduler must trade off vector general-purpose register (VGPR) file occupancy against memory-level parallelism across HBM2 channels — more in-flight wavefronts"
+  },
+  "pf_150k": {
+    "wall_s": 92.068,
+    "prompt_tokens": 200341,
+    "completion_tokens": 128,
+    "text": "The user wants a summary of the four technical mechanisms (A, B, C, D) in 4 concise bullet points. The document is highly repetitive — 3197 sections cycling through 4 templates. I should just summarize the four distinct mechanisms.\n\nLet me write 4 concise bullets.\n\nAlso worth noting the document is a repeating cycle of these four. But the request is just to summarize the four mechanisms.- **GPU wavefront scheduling (A):** On Vega20 (gfx906), the scheduler trades off vector register file occupancy against memory-level parallelism, balancing how many wavefronts can"
+  }
+}

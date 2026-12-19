@@ -3,7 +3,11 @@
 > **硬件环境**：AMD Instinct MI50 32 GiB HBM2 (`gfx906`, `pp_table` 超频 `1850/1175 MHz`, 实测 D2D `876.7 GB/s`, `FCLK 1278 MHz`) + Intel Xeon E5-2673 v4 @ 2.30GHz（单路 20 核 40 线程）+ 123 GiB RAM + ROCm 7.14 Docker (`strata714`)  
 > **目标模型**：`unsloth/Qwen4-35B-A3B-GGUF`（**`UD-Q4_K_XL`** 与 **`UD-Q5_K_XL`**），**10,240 / 10,240 全权重常驻 32 GiB HBM2 显存（0% CPU 专家未命中）**，Engram（`per_layer_token_embd.weight`）常驻主机内存（`--ple-io ram`）。  
 > **核心战绩（端到端 OpenAI HTTP Server 与 CLI 实测）**：
-> - **`UD-Q5_K_XL` + `BF16` Engram (`40.96 GB` 全锁内存) + `QuantMind Uncensored-Agent DFlash2` + ICLR 2025 Block Verification + Stage Q4-15 全链路优化（最新生产甜点，`SC117` abliterated + 预填充直算 `Q8_0 sdot4` GEMM & 4-blk/CU FP16 QSA 注意力 + 解码 `T=5..8` SH9 & DFlash2/Split4 深度榨干）**：
+> - **`UD-Q5_K_XL` + `BF16` Engram (`40.96 GB` 全锁内存) + `QuantMind Uncensored-Agent DFlash2` + ICLR 2025 Block Verification + Stage Q4-15/16 全链路优化（生产默认 `q5-prod` `P=2×512K` + 新增单路最高精度 `UD-Q6_K_XL` 预设 `--preset q6-512k` / `--preset q6-512k-i8`）**：
+>   - **Stage Q4-16（`mi50-stage-q4-16`，`UD-Q6_K_XL` 单路最高精度预设实测评估，0 B `ngram` 重下载，全量 40 层 `Q6_K` 专家 `10,240/10,240` 100% 常驻显存）**：
+>     - 仅拉取 `SC117` `UD-Q6_K_XL` 分片 1（`28.36 GiB`），复用现有 `BF16`/`Q8_0` Engram；40 层主干专家全部升级为 **`Q6_K` Gate/Up + `Q6_K` Down (`24.61 GiB`, `+2.13 GiB`)**，稠密/HC/词表头 100% 沿用 `Q8_0`（`1,770.7 MiB` Slab、`SoA64`、`Split4`、Direct `Q8_0` prefill 零回退），词嵌入升级 `Q8_0`。
+>     - 实测 VRAM/驻留窗口扫描：`P=1` 下 **`--preset q6-512k`（`FP16 96K` 驻显存）** 实现 **`10,240/10,240` 全专家常驻 + `1,557 MiB` 空闲显存**（`96K` 零缺页窗为 `q5-prod` 的 `2×`）；**`--preset q6-512k-i8`（`INT8 192K` 驻显存）** 实现 **`10,240/10,240` 全专家常驻 + `1,491 MiB` 空闲显存 + 仅 `5.16 GiB` 锁页内存**（200K `99.64%` VRAM 命中，仅 `13.8 MiB` PCIe 读）；`P=2` 会逐出 `193–759` 专家并关闭 `MoE SoA64`（掉至 `48–65 tok/s`），证实 `UD-Q6_K_XL` 严格适合单路高质档。
+>     - 隔离 `:8089` 实测（对比 Stage Q4-15 `UD-Q5_K_XL`）：`q6-512k`（FP16 96K）**41K 预填充 `2,353.8 tok/s` / 200K `2,207.9 tok/s`（反超 Q5！）**、`short24` **`204.74 tok/s`**（`12.65 ms/w`，仅比 Q5 多 `+0.24 ms/w`）、`long8` **`210.61 tok/s`**（`13.81 ms/w`, 18K pp `2,288.4 tok/s`）、`suite7` **`264.31 tok/s`**（`think_math 367.4`, 30K pp `2,302.6`, `keys=True/True/True`）；`q6-512k-i8`（INT8 192K）`suite7` **`272.44 tok/s`**、`41K/200K` 解码 **`197.23 tok/s`**（200K PCIe KV 读量直降 **`-96.4%`**，`388.6 → 13.8 MiB`）。线上默认仍保持 `q5-prod`（`P=2×512K`），单路追求极致精度一键切换 `--preset q6-512k` / `--preset q6-512k-i8`（自动独立 `qwen4-<model>-q6_k_xl*` SSD 分桶，见 §3.11）。
 >   - **Stage Q4-15（`mi50-stage-q4-15`，相对 Stage Q4-14 `83d25a72b` 实测配对，`q4_lite` 与 `flash_next` 41/41 组热核全部 `0 B` spill，`+0 B` 权重显存，8/8 Parity 全通过）**：
 >     - **方向四 — 预填充两大 `gfx906` 专核（`gfx906_dense_i8_gemm.cuh` + `gfx906_qsa_prompt_f16.cuh`）**：① **原地 `Q8_0`（`SoA64+SoA16`）W8A8 `v_dot4_i32_i8` 直算预填充 GEMM**（`64x128` + `64x64` 自动分发，`GROUP_M=8`，30.0 TOP/s，`0 B` spill，`STRATA_GFX906_DENSE_Q8_GEMM=1`），消除全部 250 个稠密 `Q8_0` 矩阵的 `Q8_0 -> FP16` 反量化与 rocBLAS HGEMM 往返（稠密 `Q8_0` 耗时直降 **`-16.9%`**）；② **4-blk/CU 专用 FP16-KV QSA Prompt 注意力 v2**（`pa906_pin_v` 抑制 LLVM LICM 溢出，锁定 **`VGPR=57–59, 0 B spill`**，`STRATA_GFX906_PA_F16_V2=1`），微基准 `32K/2048q` **`16.646 → 12.248 ms (-26.4%, 1.359×)`**（`flash_next G=12`: `26.508 → 21.384 ms, -19.3%`）。端到端零计时开销预填充（`pf_untimed`）：**41K `2,137.3 → 2,350.6 tok/s (+9.98%, -1.76 s)`**、**200K `2,032.4 → 2,203.5 tok/s (+8.42%, -7.65 s)`**、`long8` 18K 均值 **`2,080.8 → 2,283.3 tok/s (+9.73%)`**、`suite7` 30K **`2,101.4 → 2,302.6 tok/s (+9.57%)`**！
 >     - **方向三证伪与无损解码深挖（`gfx906_moe_kquant_soa64.cuh` + `gfx906_q80_soa64_splitk.cuh` + `gfx906_dflash2.cuh` + `native_mmvq.cu`）**：在线反事实探针在 `short24`/`long8`/`suite7` 全量证伪 MI50 `T<=8` Tree8（`+1.10..+1.24 ms/row` 斜率下更新门槛 `0.174–0.405` 严格高于全部 `p1` 分桶次选回收 `0.1686–0.1970`，未合入探针代码，完整记录于 §8.1.13），转向高确定性无损解码优化：① 单遍 `SH9 T=5..8` MoE SoA64 + 均衡 `KS_BLK=4, NW=2` `Q8_0` Hier-SK（`STRATA_VERIFY_PROFILE=1` 实测 `T=5..8` 窗口净降 **`-0.20 ~ -0.36 ms/rnd`**，MoE VRAM hits **`-5.3% ~ -6.5%`**）；② DFlash2 `NW=8` 融合 `GU-SwiGLU+Quant`（`501.9–579.4 GB/s`）+ 融合 5 层 `ctx_kv`/`kv_ring_f16_multi`（`-57.9%` live）+ `vgpr=128` 2-occ `df2_attn` v2（ctx=2047 **`-16.8%`**）+ 0-ULP `Split4` 词表头（`AS4` `s_load` + `slc` 流水 + DPP argmax，`792.7 GB/s @ T1`），DFlash2 非捕获总耗时 `1.890 → 1.781 ms (-5.8%)`，`long8` 18K 满环草稿 **`1.628 → 1.553 ms (-4.6%, -75 µs)`**。
@@ -77,7 +81,7 @@
 | `UD-Q5_K_M` | `25.16 GiB` | `14.31 GiB` | `~21.8 GiB` | `Q6_K` | `~5.4 GiB` / `~4.5 GiB` | 充裕 |
 | **`UD-Q5_K_XL`** | **`25.92 GiB`** | **`14.31 GiB`** | **`22.48 GiB`** | **`Q8_0` (`515 MiB`)** | **`4,975 MiB`** / **`4,127 MiB`** | **实测最佳高精度甜点**：速度几乎持平 Q4，画质显著跃升 |
 | `UD-Q6_K` | `27.18 GiB` | `20.27 GiB` | `~23.8 GiB` | `Q6_K` | `~3.3 GiB` / `~2.3 GiB` | 可行（单路） |
-| `UD-Q6_K_XL` | `28.36 GiB` | `20.27 GiB` | `~25.0 GiB` | `Q8_0` | `~2.1 GiB` / `~1.3 GiB` | 极限全显存，开 MTP 建议配 `--kv k8t4` |
+| **`UD-Q6_K_XL`** | **`28.36 GiB`** | 复用 `BF16` (`39 GiB`) / `Q8_0` (`21 GiB`) | **`24.61 GiB`** (`40L 全 Q6_K`) | **`Q8_0` (`515 MiB`)** | **`2,519 MiB` (`48K`) / `1,557 MiB` (`96K FP16`) / `1,491 MiB` (`192K INT8`)** | **单路最高精度甜点 (`--preset q6-512k` / `q6-512k-i8`)**：`P=1` 全 `10,240` 专家常驻，速度几乎持平 Q5（见 §3.11） |
 | `UD-Q8_K_XL` | `37.75 GiB` | `20.27 GiB` | 超出 32 GiB | `Q8_0` | — | 需 75% GPU + 25% CPU 混合缓存 |
 
 ### 2.2 `UD-Q5_K_XL` 精确张量组成（实测拆解）
@@ -429,6 +433,35 @@
 | **`short24` ABBA** (`48` 题/臂, `12,288` tok/臂) | `204.58 tok/s` (`204.68 / 204.48`)<br>`12.455 ms/w` (ver `10.844`) | **`204.89 tok/s`** (`206.62 / 203.16`)<br>**`12.415 ms/w`** (ver **`10.796`**) | **`+0.15%` tok/s**<br>**`-0.32%` ms/w** | `acc 56.07% → 57.50% (+1.43 pp)`，短文零回归 |
 | **`P=2` 并发校验** (`pair1` + `pair3_greedy`) | `pair1 195.49` / `pair3 250.73 tok/s`<br>`vram_free 1,011 MiB` | `pair1 193.06` / **`pair3 263.92 tok/s`**<br>**`vram_free 1,011 MiB`** | `pair3` **`+5.26%`** | `P=1 4,695 MiB` / `P=2 1,011 MiB` `+0 B` 额外权重显存，0 错误 |
 
+### 3.11 Stage Q4-16：`UD-Q6_K_XL` 单路最高精度预设（`--preset q6-512k` / `--preset q6-512k-i8`）全量实测评估
+
+在 Stage Q4-15（`32499ccd8`）基础上，完成 `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF UD-Q6_K_XL` 的全显存可行性、张量精度审计与隔离 `:8089` 端到端评估（**零字节重下载 `ngram`/分片 2**，严格复用现有 `BF16`/`Q8_0` Engram，所有脚本与原始 JSON 归档于 [`docs/bench-results/2026-12-19-mi50-stage-q4-16/`](bench-results/2026-12-19-mi50-stage-q4-16/SUMMARY.md)）。
+
+#### 3.11.1 `UD-Q6_K_XL` 张量组成与 VRAM / 专家驻留扫描（`512K ctx`, `BF16` Engram, `QuantMind` DFlash2）
+
+- **张量精度对比 `UD-Q5_K_XL`**：40 层主干全部稠密投影、HC、词表头 **100% 沿用 `Q8_0`**（`1,770.7 MiB` Dense+HC Slab、`SoA64+SoA16`、`Split4`、Direct `Q8_0 sdot4` prefill 零改动、零回退）；40 层 10,240 个路由专家从 `32L Q5_K + 8L Q6_K` 全部升级为 **40 层全 `Q6_K` Gate/Up + `Q6_K` Down（`24.61 GiB`, `+2.13 GiB`）**，100% 走 `STRATA_MOE_KQUANT_SOA64=1` 与 `SH9 T=5..8` 快路径；主机端 `token_embd.weight` 由 `Q6_K` 升级为 `Q8_0`（`515 MiB`, 0 VRAM）。
+
+| `UD-Q6_K_XL` 配置（`512K ctx`） | 驻留专家数 | `MoE SoA64` | 空闲显存 | 锁页 KV 内存 | 结论 |
+| :--- | :---: | :---: | ---: | ---: | :--- |
+| `P=1, FP16 48K` | **`10,240 / 10,240 (100%)`** | **开启** | **`2,519 MiB`** | `10.00 GiB` | 零逐出，充裕余量 |
+| **`P=1, FP16 96K` (`--preset q6-512k`)** | **`10,240 / 10,240 (100%)`** | **开启** | **`1,557 MiB`** | `10.00 GiB` | **默认单路 Q6 甜点**：`96K` 零缺页 FP16 窗（`2×` 于 `q5-prod`）+ 100% 专家 |
+| `P=1, INT8 96K` | **`10,240 / 10,240 (100%)`** | **开启** | **`2,487 MiB`** | **`5.16 GiB`** | 省一半内存 + 96K 零缺页 |
+| **`P=1, INT8 192K` (`--preset q6-512k-i8`)** | **`10,240 / 10,240 (100%)`** | **开启** | **`1,491 MiB`** | **`5.16 GiB`** | **超长单路 Q6 甜点**：`192K` 零缺页 INT8 窗 + 200K `99.64%` 命中 + 仅 `5.16 GiB` 内存 |
+| `P=2, FP16 48K` / `INT8 48K` | `9,481` / `10,047` (`<100%`) | **关闭** | `701 MiB` | `20.00` / `10.32 GiB` | 逐出 `193–759` 专家导致速度暴跌至 `48–65 tok/s`，**严格仅推荐 `P=1`** |
+
+#### 3.11.2 隔离 `:8089` 端到端实测对比（`UD-Q6_K_XL` vs Stage Q4-15 `UD-Q5_K_XL`）
+
+| 测试套件（隔离 `:8089`, `CONV_SPILL_MIB=0`, `0` 引擎错误） | `UD-Q5_K_XL`<br>(`q5-prod` FP16 48K) | **`UD-Q6_K_XL`<br>(`q6-512k` FP16 96K)** | `UD-Q6_K_XL`<br>(`FP16 48K`) | **`UD-Q6_K_XL`<br>(`q6-512k-i8` INT8 192K)** |
+| :--- | ---: | ---: | ---: | ---: |
+| **`short24`** (`24` 题 `temp=1.0`, `6,144` tok) | `204.89 tok/s` (`12.415 ms/w`) | **`204.74 tok/s`** (`12.65 ms/w`, `acc 56.73%`) | `206.97 tok/s` (`12.61 ms/w`, `acc 57.84%`) | `200.29 tok/s` (`12.66 ms/w`, `acc 56.17%`) |
+| **`long8`** (`8×18K`, `temp=1.0`, `2,048` tok) | `214.11 tok/s` (`13.78 ms/w`)<br>18K pp `2,283.3 tok/s` | **`210.61 tok/s`** (`13.81 ms/w`, `acc 61.12%`)<br>18K pp **`2,288.4 tok/s`** | — | `197.09 tok/s` (`13.58 ms/w`)<br>18K pp `2,189.9 tok/s` |
+| **`suite7`** (7 场景, `3,306` tok) | `284.49 tok/s` (`14.69 ms/w`)<br>30K pp `2,302.6` / `2,284.3` | **`264.31 tok/s`** (`14.49 ms/w`, `math 367.4`)<br>30K pp **`2,302.6` / `2,285.6`**, `keys=True×3` | — | **`272.44 tok/s`** (`14.96 ms/w`, `py 342.5`, `json 376.8`)<br>30K pp `2,194.2` / `2,181.9`, `keys=True×3` |
+| **`pf_32k_150k` 41K** (`41,447` tok 零计时) | `2,350.6 tok/s` (`17,632 ms`) | **`2,353.8 tok/s` (`17,608 ms`)** | `2,351.9 tok/s` (`17,623 ms`) | `2,244.8 tok/s` (`18,463 ms`) |
+| **`pf_32k_150k` 200K** (`200,341` tok 零计时) | `2,203.5 tok/s` (`90,919 ms`) | **`2,207.9 tok/s` (`90,740 ms`)** | `2,199.0 tok/s` (`91,104 ms`) | `2,135.6 tok/s` (`93,811 ms`) |
+| **200K KV 命中率与解码** | `168.0 tok/s` (`48K` FP16) | **`96.28%` (`260.9 MiB` PCIe, `184.4 tok/s`)** | `94.46%` (`388.6 MiB` PCIe, `181.7 tok/s`) | **`99.64%` (`13.8 MiB` PCIe, `-96.4%`!, `188.3 tok/s`)** |
+
+- **选型建议**：需要 2 路并发请继续使用默认 **`--preset q5-prod`**（`UD-Q5_K_XL` `P=2×512K`）；单路使用且追求最高权重精度（40 层全 `Q6_K` 专家 + `Q8_0` 稠密/词嵌入/词表头 + `BF16` Engram）推荐 **`PLE_MODE=bf16 ./deploy/mi50/strata-qwen4-35b.sh --preset q6-512k -d`**（`FP16 96K` 零缺页窗，预填充持平/反超 Q5，解码仅差 `<2%`）；单路高频 `100K–200K` 超长上下文或需省 `4.84 GiB` 主机内存则选 **`--preset q6-512k-i8`**（`INT8 192K` 零缺页窗）。
+
 ---
 
 ## 4. 端到端 HTTP Server 终极性能总表（`bench_qwen4.py` 实测）
@@ -567,7 +600,10 @@ Qwen4-35B-A3B GGUF 原生声明 `qwen4exp.context_length = 1,048,576`（1M 原�
 #    official 自动选用 OceanZ WiSE-FT 524K，并默认开启无损 Block Verification（DF2_BLOCK_VERIFY=1，退回设 0）与 DF2_PROB_DT=0.75（退回设 1.0）；
 #    分片 2（SHA-256 936673997e... 逐字节一致）/ 21 GiB Q8_0 Engram / blk.40 MTP / Vision mmproj 全部直接复用；
 #    独立使用 packs/sc117_qwen4_q5kxl（773 MiB）与 SSD 桶 qwen4-sc117-q5_k_xl（统一纳入 200 GiB 跨模型共享 LRU 池）。
-./deploy/mi50/strata-qwen4-35b.sh --preset q5-prod -d                   # 线上默认：SC117 + QuantMind DFlash2 + BV=1 + DT=0.75 (P=2, 512K FP16 流式, 0.0.0.0:8082)
+./deploy/mi50/strata-qwen4-35b.sh --preset q5-prod -d                   # 线上默认：SC117 + QuantMind DFlash2 + BV=1 + DT=0.75 (P=2, 512K FP16 流式 48K, 0.0.0.0:8082)
+PLE_MODE=bf16 ./deploy/mi50/strata-qwen4-35b.sh --preset q5-prod-i8 -d  # 双路超长上下文档：P=2×512K INT8 KV + 96K 零缺页窗 (省 9.68 GiB 锁页内存, 独立 -kv-int8 桶)
+PLE_MODE=bf16 ./deploy/mi50/strata-qwen4-35b.sh --preset q6-512k -d     # 单路最高精度档：SC117 UD-Q6_K_XL (40层全Q6_K专家100%驻显存, P=1×512K FP16 96K窗, 余 1,557 MiB, 独立 q6_k_xl 桶)
+PLE_MODE=bf16 ./deploy/mi50/strata-qwen4-35b.sh --preset q6-512k-i8 -d  # 单路最高精度超长档：SC117 UD-Q6_K_XL (P=1×512K INT8 KV 192K窗, 200K 99.64%命中, 仅 5.16 GiB 锁页内存)
 DF2_MODEL=oceanz DF2_BLOCK_VERIFY=0 DF2_PROB_DT=1.0 ./deploy/mi50/strata-qwen4-35b.sh --preset q5-prod -d  # 一键回退至 Q4-11 OceanZ / 逐 token 验证行为
 ./deploy/mi50/strata-qwen4-35b.sh --preset q5-prod --model huihui -d    # 一键切回 Huihui abliterated UD-Q5_K_XL (沿用独立 SSD 缓存)
 ./deploy/mi50/strata-qwen4-35b.sh --preset q5-prod --model official -d  # 一键切回原版 unsloth/Qwen4-35B-A3B-GGUF (沿用原模型 SSD 缓存)

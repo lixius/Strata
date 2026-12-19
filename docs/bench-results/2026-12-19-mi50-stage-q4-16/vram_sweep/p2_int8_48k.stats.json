@@ -1,0 +1,46 @@
+{
+  "n_reqs": 1,
+  "tot_tok": 8,
+  "tot_ms": 123,
+  "tot_acc": 4,
+  "tot_att": 18,
+  "tot_rnd": 4,
+  "agg_tok_s": 65.041,
+  "ms_rnd": 30.75,
+  "tok_rnd": 2.0,
+  "acc_pct": 22.22,
+  "tot_prompt_read_tok": 25,
+  "tot_prompt_ms": 186,
+  "vram_free_mib": 701,
+  "major_faults_lines": [
+    "strata serve: file tier I/O this request: the OS read 29755.4 MB from storage (55 major faults) for 25928.7 MB of expert reads"
+  ],
+  "kv_lines": [
+    "strata generate: KV streaming: 49152 of 524288 cells per QSA layer in VRAM, the K/V in 5.16 GiB of pinned RAM",
+    "strata prefill: HIP device 0 gfx906:sramecc+:xnack- - STRATA_HIP_PROMPT_F16=1: the prompt's 16-bit GEMMs run FP16 in and out (rocBLAS is tuned only for that on gfx103x; not bit-identical to the default)",
+    "PROFILE, ranked by routing frequency, no eviction.",
+    "strata serve: KV streaming: 100.00% of 2600 block reads hit VRAM, 0 misses (0.0 MiB read from RAM)"
+  ],
+  "yield_lines": [],
+  "error_lines": [],
+  "reqs": [
+    {
+      "prompt_tok": 25,
+      "reused_tok": 0,
+      "read_tok": 25,
+      "prompt_ms": 186,
+      "gen_tok": 8,
+      "gen_ms": 123,
+      "tok_s": 65.0,
+      "acc": 4,
+      "att": 18,
+      "rnd": 4,
+      "ms_rnd": 30.75
+    }
+  ],
+  "tag": "p2_int8_48k",
+  "kv_mode": "int8",
+  "kv_resident": 49152,
+  "parallel": 2,
+  "rc": 0
+}
