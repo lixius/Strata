@@ -1023,6 +1023,7 @@ for _k, _v in [
     ("STRATA_DF2_GU_SWIGLU", "${STRATA_DF2_GU_SWIGLU:-}"),
     ("STRATA_DF2_CTX_FUSE", "${STRATA_DF2_CTX_FUSE:-}"),
     ("STRATA_DF2_ATTN_V2", "${STRATA_DF2_ATTN_V2:-}"),
+    ("STRATA_GFX906_MOE_PF_SOA64", "${STRATA_GFX906_MOE_PF_SOA64:-}"),
 ]:
     if _v:
         env[_k] = _v

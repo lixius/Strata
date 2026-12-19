@@ -19,6 +19,9 @@
 #include "strata/kernels/hip_unsloth_wmma.hpp"
 #endif
 #include "s26_tsum.cuh"
+#if defined(STRATA_HIP_GFX906)
+#include "gfx906_moe_prefill_soa64.cuh"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -8024,6 +8027,19 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     i8_tiles_kernel<<<1, 256, 0, s>>>(grp_start, n_groups, bm, tile_off);
     I8Args a{grp_ptr, grp_start, n_groups, tile_off, ent_tok, ent_dst, (const block_q8_1*) x_q8_1, hq, out, L,
              cap_entries / bm + cap_groups, i8_env_int("STRATA_I8_BISECT", 0), i8_n8_takes(i8_switch_parse(std::getenv("STRATA_I8_N8")), tm), gg};   // 8-entry slices: tile 2 by default, 2-4 with STRATA_I8_N8=1, none with 0
+#if defined(STRATA_HIP_GFX906)
+    const bool pf906_ok = !tm_set && tm == 6 && bm == 64 && a.bisect == 0 && !L.gu_nib && L.had_block == 0 &&
+                          L.tail_off == 0 && smem_limit >= 32768u && gfx906_moe_pf::enabled();
+    const uint64_t pf906_lo = pf906_ok ? moe_soa64::g_host_lo.load(std::memory_order_relaxed) : 0ull;
+    const uint64_t pf906_hi = pf906_ok ? moe_soa64::g_host_hi.load(std::memory_order_relaxed) : 0ull;
+    const bool pf906_loan   = pf906_ok ? moe_soa64::g_host_has_loan.load(std::memory_order_relaxed) : false;
+    if (pf906_ok && gfx906_moe_pf::launch_gu_64x128(
+            L.gu_type, L.n_embd, L.n_ff, L.up_off, L.down_off,
+            grp_ptr, grp_start, n_groups, tile_off, ent_tok, x_q8_1, hq,
+            a.tiles_ub, pf906_lo, pf906_hi, pf906_loan, s)) {
+        i8_note_launch(true, 6, 0);
+    } else
+#endif
     switch (L.gu_type) {
         case 16: i8_launch<16, true>(tm, a, s); break;
         case 17: i8_launch<17, true>(tm, a, s); break;
@@ -8039,6 +8055,14 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
         default: i8_launch<22, true>(tm, a, s); break;
     }
     check("native_expert_i8/gu");
+#if defined(STRATA_HIP_GFX906)
+    if (pf906_ok && gfx906_moe_pf::launch_down_64x128(
+            L.d_type, L.n_embd, L.n_ff, L.up_off, L.down_off,
+            grp_ptr, grp_start, n_groups, tile_off, ent_dst, hq, out,
+            a.tiles_ub, pf906_lo, pf906_hi, pf906_loan, s)) {
+        i8_note_launch(false, 6, 0);
+    } else
+#endif
     if (L.d_type == 20) i8_launch<20, false>(tm, a, s);
     else if (L.d_type == 6) i8_launch<6, false>(tm, a, s);
     else if (L.d_type == 8) i8_launch<8, false>(tm, a, s);
