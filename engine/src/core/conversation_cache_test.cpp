@@ -1343,10 +1343,11 @@ int main() {
               "drop_superseded drops rewritten-tail snapshot");
 
         // #2255: two pinned entries -> older pin can be evicted while newest pin stays
-        auto make_pin = [&](std::vector<int32_t> ids) {
+        auto make_pin = [&](std::initializer_list<int32_t> ids) {
             auto s = image(ids);
             ConversationCheckpoint p;
-            p.ids = {ids[0], ids[1]};
+            auto it = ids.begin();
+            p.ids = {it[0], it[1]};
             p.pinned = true;
             p.gdn.resize(64, 1);
             s.checkpoints.push_back(std::move(p));
