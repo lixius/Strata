@@ -1,4 +1,5 @@
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/kernels/native_qsa_indexer.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include "conversation_trace.hpp"
@@ -465,6 +466,19 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
         if (!c.ids.empty()) {
             const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
             if (!copy(st.idx_pooled + row * g.idx_key_dim, dead_v.data() + j * z.dead, z.dead, error)) return false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+            if (st.idx_pooled_q8 != nullptr && st.idx_pooled_q8_meta != nullptr) {
+                cudaStream_t cs = nullptr;
+                const cudaError_t se = conversation_detail::private_stream(cs);
+                if (se != cudaSuccess) return fail(error, cudaGetErrorString(se));
+                try {
+                    strata::kernels::e12_decode_quantize_pooled_rows(st.idx_pooled, st.idx_pooled_q8,
+                                                                     st.idx_pooled_q8_meta, (int64_t) row, 1, cs);
+                } catch (const std::exception& ex) {
+                    return fail(error, ex.what());
+                }
+            }
+#endif
         }
     }
     const size_t tokens = c.ids.size();
@@ -496,6 +510,23 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
         if (!ids.empty()) {   // restore writes the saved `dead` row into the pooled row the next token fills
             const size_t row = ids.size() / strata::kernels::qsa_real_shapes().idx_block;
             if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+            if (b.idx_pooled_q8 != nullptr && b.idx_pooled_q8_meta != nullptr) {
+                cudaStream_t cs = nullptr;
+                const cudaError_t se = conversation_detail::private_stream(cs);
+                if (se != cudaSuccess) return fail(error, cudaGetErrorString(se));
+                try {
+                    strata::kernels::e12_decode_quantize_pooled_rows(b.idx_pooled, b.idx_pooled_q8,
+                                                                     b.idx_pooled_q8_meta, (int64_t) row, 1, cs);
+                } catch (const std::exception& ex) {
+                    return fail(error, ex.what());
+                }
+                if (!queued) {
+                    const cudaError_t sy = cudaStreamSynchronize(cs);
+                    if (sy != cudaSuccess) return fail(error, cudaGetErrorString(sy));
+                }
+            }
+#endif
         }
     }
     const size_t tokens = ids.size();

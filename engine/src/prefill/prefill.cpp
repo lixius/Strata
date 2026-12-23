@@ -70,6 +70,7 @@
 #include "strata/kernels/qsa_pattn.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/kernels/qsa_select.hpp"
+#include "strata/kernels/e12_decode_contract.hpp"
 #include "strata/kernels/qsa_two_pass.hpp"
 #include "strata/kernels/qsa_two_pass_status.hpp"
 #include "strata/prefill/gemm.hpp"
@@ -4393,6 +4394,40 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
     }
     // An early return must drain DMA before the caller refills the borrowed expert slots.
+    struct ScopedIdxStage {
+        float* ptr = nullptr;
+        int64_t rows = 0;
+        cudaStream_t cs = nullptr;
+        ~ScopedIdxStage() {
+            if (ptr != nullptr) {
+                if (cs != nullptr) (void) cudaStreamSynchronize(cs);
+                (void) cudaFree(ptr);
+            }
+        }
+    };
+    ScopedIdxStage e12_idx_stage{nullptr, 0, m.cs};
+#if !defined(STRATA_GPU_METAL)
+    if (strata::kernels::e12_decode::e12_decode_host_fp32_enabled() &&
+        g.n_qsa_layers() > 0 && ss.qsa_states != nullptr && ss.qsa_alloc > 0) {
+        int64_t max_host_rows = 0;
+        for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+            const core::QsaState& ql = ss.qsa_states[ss.qsa_ord0 + j];
+            if (ql.idx_pooled_host_cpu != nullptr && ql.idx_pooled_rows > max_host_rows) {
+                max_host_rows = ql.idx_pooled_rows;
+            }
+        }
+        const int64_t need_rows = std::min(max_host_rows, (pos0 + n) / s.idx_block + 2);
+        if (need_rows > 0) {
+            const size_t need = (size_t) need_rows * (size_t) g.idx_key_dim * sizeof(float);
+            if (cudaMalloc(&e12_idx_stage.ptr, need) == cudaSuccess) {
+                e12_idx_stage.rows = need_rows;
+            } else {
+                (void) cudaGetLastError();
+                e12_idx_stage.ptr = nullptr;
+            }
+        }
+    }
+#endif
     struct KvDrain {
         cudaStream_t stream;
         ~KvDrain() { if (stream) cudaStreamSynchronize(stream); }
@@ -5818,7 +5853,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         break;
                     }
                     pt.mark(kPfQsaSel, cs);
+                    const float* sel_pooled = st.idx_pooled;
 #if !defined(STRATA_GPU_METAL)
+                    if (st.idx_pooled_host_cpu != nullptr && e12_idx_stage.ptr != nullptr && T > 0) {
+                        const int64_t stage_nbid = (int64_t) m.steps_host[(size_t) ((T - 1) * strata::kernels::kStepCount +
+                                                                                    strata::kernels::kStepNBid)];
+                        const int64_t stage_rows = stage_nbid + 1;
+                        if (stage_rows > 0 && stage_rows <= e12_idx_stage.rows && stage_rows <= st.idx_pooled_rows) {
+                            if (cudaMemcpyAsync(e12_idx_stage.ptr, st.idx_pooled_host_cpu,
+                                                (size_t) stage_rows * (size_t) s.idx_dim * sizeof(float),
+                                                cudaMemcpyHostToDevice, m.cs) == cudaSuccess) {
+                                sel_pooled = e12_idx_stage.ptr;
+                            } else {
+                                (void) cudaGetLastError();
+                            }
+                        }
+                    }
                     // STRATA_SELECT_TWO_PASS=1 (qsa_two_pass.hpp): the tensor-core scorer's calls whose last query has
                     // STRATA_SELECT_TWO_PASS_MIN blocks or more score every block in single-pass TF32 and again in 3xTF32
                     // only where the error bound reaches the cut-off; qsa_block_topk below returns the same cells.  Its
@@ -5831,7 +5881,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const int64_t tp_nbid = T > 0 ? (int64_t) m.steps_host[(size_t) ((T - 1) * strata::kernels::kStepCount +
                                                                                     strata::kernels::kStepNBid)] : 0;
                     const bool tp_ok = tp_on && tp_nbid + 1 >= tp_min &&
-                                       strata::kernels::qsa_two_pass_keys(st.idx_pooled, tp_nbid, m.sel_batch, m.max_blocks,
+                                       strata::kernels::qsa_two_pass_keys(sel_pooled, tp_nbid, m.sel_batch, m.max_blocks,
                                                                           m.attn, tp_bytes, m.cs);
 #endif
                     for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
@@ -5846,14 +5896,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         bool tp_call = false;
 #if !defined(STRATA_GPU_METAL)
                         tp_call = tp_ok && !old_sel && active >= tp_min &&
-                                  strata::kernels::qsa_block_scores_two_pass(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
+                                  strata::kernels::qsa_block_scores_two_pass(sel_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
                                                                              steps0, nb, m.sel_batch, m.max_blocks, s,
                                                                              m.sel_scores, m.attn, tp_bytes, m.cs, active);
 #endif
-                        if (!tp_call && (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
+                        if (!tp_call && (old_sel || !strata::kernels::qsa_block_scores_tc(sel_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
                                                                              steps0, nb, m.max_blocks, s, m.sel_scores,
                                                                              m.cs, active)))
-                            strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
+                            strata::kernels::qsa_block_scores(sel_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
                                                               m.max_blocks, s, m.sel_scores, m.cs, active);
                         strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                                         m.sel_ids + t0 * m.cap, m.cs, active);
@@ -5892,7 +5942,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 ref_sc = m.tp_ref_sc;
                                 ref_ids = m.tp_ref_ids;
                             }
-                            if (!strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
+                            if (!strata::kernels::qsa_block_scores_tc(sel_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
                                                                       m.max_blocks, s, ref_sc, m.cs, active)) {
                                 err = "STRATA_SELECT_TWO_PASS_CHECK: the tensor-core scorer did not run";
                                 return false;
@@ -8995,6 +9045,44 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     std::vector<std::array<int32_t, 2>> prevs(segs.size());
     for (size_t i = 0; i < segs.size(); ++i) prevs[i] = {ss_of(i)->ple_prev[0], ss_of(i)->ple_prev[1]};
     PfTimer pt;
+    struct ScopedLmIdxStage {
+        float* ptr = nullptr;
+        int64_t rows = 0;
+        cudaStream_t cs = nullptr;
+        ~ScopedLmIdxStage() {
+            if (ptr != nullptr) {
+                if (cs != nullptr) (void) cudaStreamSynchronize(cs);
+                (void) cudaFree(ptr);
+            }
+        }
+    };
+    ScopedLmIdxStage lm_e12_idx_stage{nullptr, 0, cs};
+#if !defined(STRATA_GPU_METAL)
+    if (strata::kernels::e12_decode::e12_decode_host_fp32_enabled() && g.n_qsa_layers() > 0) {
+        int64_t max_rows = 0;
+        for (size_t si = 0; si < segs.size(); ++si) {
+            const core::SessionState* ssi = ss_of(si);
+            if (ssi == nullptr || ssi->qsa_states == nullptr || ssi->qsa_alloc <= 0) continue;
+            const int64_t seg_need = (segs[si].pos0 + segs[si].n) / s.idx_block + 2;
+            for (int64_t j = 0; j < ssi->qsa_alloc; ++j) {
+                const core::QsaState& ql = ssi->qsa_states[ssi->qsa_ord0 + j];
+                if (ql.idx_pooled_host_cpu != nullptr) {
+                    const int64_t r = std::min(ql.idx_pooled_rows, seg_need);
+                    if (r > max_rows) max_rows = r;
+                }
+            }
+        }
+        if (max_rows > 0) {
+            const size_t need = (size_t) max_rows * (size_t) g.idx_key_dim * sizeof(float);
+            if (cudaMalloc(&lm_e12_idx_stage.ptr, need) == cudaSuccess) {
+                lm_e12_idx_stage.rows = max_rows;
+            } else {
+                (void) cudaGetLastError();
+                lm_e12_idx_stage.ptr = nullptr;
+            }
+        }
+    }
+#endif
     // the MMQ row table lives in the borrowed cache slots when the prompt path borrows: written for every prompt
     // (none without an MMQ layer: the FP16 path has no such table)
     if (m.ids_identity) mmq::iota(m.ids_identity, (int64_t) mmq_ids_rows((size_t) m.T), m.cs);
@@ -10045,16 +10133,33 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             }
                         } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
                         pt.mark(kPfQsaSel, cs);
+                        const float* sel_pooled = st.idx_pooled;
+#if !defined(STRATA_GPU_METAL)
+                        if (st.idx_pooled_host_cpu != nullptr && lm_e12_idx_stage.ptr != nullptr && T > 0) {
+                            const int64_t stage_nbid = (int64_t) m.steps_host[(size_t) ((T - 1) * strata::kernels::kStepCount +
+                                                                                        strata::kernels::kStepNBid)];
+                            const int64_t stage_rows = stage_nbid + 1;
+                            if (stage_rows > 0 && stage_rows <= lm_e12_idx_stage.rows && stage_rows <= st.idx_pooled_rows) {
+                                if (cudaMemcpyAsync(lm_e12_idx_stage.ptr, st.idx_pooled_host_cpu,
+                                                    (size_t) stage_rows * (size_t) s.idx_dim * sizeof(float),
+                                                    cudaMemcpyHostToDevice, cs) == cudaSuccess) {
+                                    sel_pooled = lm_e12_idx_stage.ptr;
+                                } else {
+                                    (void) cudaGetLastError();
+                                }
+                            }
+                        }
+#endif
                         for (int64_t q0 = 0; q0 < T; q0 += m.sel_batch) {
                             const int64_t nb = std::min(m.sel_batch, T - q0);
                             const int32_t* steps0 = m.steps_dev + q0 * strata::kernels::kStepCount;
                             const int64_t active = (int64_t) m.steps_host[(size_t) ((q0 + nb - 1) * strata::kernels::kStepCount +
                                                                                     strata::kernels::kStepNBid)] + 1;
                             static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
-                            if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512,
+                            if (old_sel || !strata::kernels::qsa_block_scores_tc(sel_pooled, st.idx_dead, m.q_idx + q0 * 512,
                                                                                  steps0, nb, m.max_blocks, s, m.sel_scores,
                                                                                  cs, active))
-                                strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512, steps0, nb,
+                                strata::kernels::qsa_block_scores(sel_pooled, st.idx_dead, m.q_idx + q0 * 512, steps0, nb,
                                                                   m.max_blocks, s, m.sel_scores, cs, active);
                             strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                                             m.sel_ids + q0 * m.cap, cs, active);

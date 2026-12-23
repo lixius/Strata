@@ -229,6 +229,11 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(session_save_reclaim_test src/core/session_save_reclaim_test.cpp src/core/conversation_file.cpp)
   target_include_directories(session_save_reclaim_test PRIVATE include)
   add_test(NAME session_save_reclaim_test COMMAND session_save_reclaim_test)
+
+  add_executable(e12_decode_test src/core/e12_decode_test.cpp)
+  target_include_directories(e12_decode_test PRIVATE include)
+  target_compile_features(e12_decode_test PRIVATE cxx_std_17)
+  add_test(NAME e12_decode_test COMMAND e12_decode_test)
 endif()
 
 if(STRATA_HIP_GFX906)

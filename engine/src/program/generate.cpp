@@ -8182,6 +8182,10 @@ int main(int argc, char** argv) {
             }
         }
         uint64_t bytes0 = 0;
+        struct SlotE12Scope {
+            SlotE12Scope() { strata::core::qsa_set_e12_batch_slot_scope(true); }
+            ~SlotE12Scope() { strata::core::qsa_set_e12_batch_slot_scope(false); }
+        } slot_e12_scope;
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
             const int dev = k == 0 ? 0 : stages[k - 1]->dev;
             const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;

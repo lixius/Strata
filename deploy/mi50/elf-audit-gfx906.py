@@ -68,6 +68,8 @@ AUDIT_RULES: list[tuple[str, str, str, int]] = [
     ("iq_kernels.cu.o", "Q4-17 MoE Prefill Q5K/Q6K", r"gfx906_moe_pf_64x128_kernel", 0),
     ("kernels.cu.o", "Q4-17 HC Prefill sdot4", r"gfx906_hc_(write_norm_rs_inj_q8|down_silu_q8_64x64|upmix_q8_64x64|quant_16_to_q8_row)_kernel", 0),
     ("qsa_select.cu.o", "Q4-17 QSA Select 2-Pass", r"gfx906_qsa_tp_(keys_f16|prep_q_f16|score1_f16_128x128|band|rescore|full|check)_kernel", 0),
+    ("qsa_select.cu.o", "Q4-20 E12 Decode 3-Kernel", r"gfx906_e12_(pass1_score|band_find|rescore)_kernel", 0),
+    ("native_qsa_indexer.cu.o", "Q4-20 E12 Shadow Quant", r"gfx906_e12_(quantize_rows|zero_pooled)_kernel", 0),
 ]
 
 

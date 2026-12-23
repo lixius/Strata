@@ -73,6 +73,7 @@
 #include "strata/kernels/qsa_dec_fused.hpp"
 #endif
 #include "strata/kernels/qsa_select.hpp"
+#include "strata/kernels/e12_decode_contract.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
@@ -876,6 +877,13 @@ Verifier::~Verifier() {
     if (logit_bias_device_) cudaFree(logit_bias_device_);
     for (float* b : slot_bias_dev_) if (b) cudaFree(b);
     if (slot_hist_d_) cudaFree(slot_hist_d_);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    if (cs_ && cs_ != ext_stream_) strata::kernels::qsa_e12_decode_release_scratch(device_, cs_);
+    if (side_) strata::kernels::qsa_e12_decode_release_scratch(device_, side_);
+    if (kv_pf_stream_) strata::kernels::qsa_e12_decode_release_scratch(device_, kv_pf_stream_);
+    for (cudaStream_t s : df_side_)
+        if (s) strata::kernels::qsa_e12_decode_release_scratch(device_, s);
+#endif
     if (cs_ && cs_ != ext_stream_) cudaStreamDestroy(cs_);   // set_stream: the stage's stream, shared, not ours
     if (sh_cs_) cudaStreamDestroy(sh_cs_);
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
@@ -1601,6 +1609,16 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                      kv_pf_lead_, kv_pf_hc_, kv_pf_rows_, kv_pf_mean_, (long long) kv_pf_max_miss_);
     }
     // [/Q4-13 P1: Early KV Prefetch]
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    if (!strata::kernels::qsa_e12_decode_prepare_scratch(device_, cs_, (int64_t) T, max_blocks_) ||
+        (side_ != nullptr && !strata::kernels::qsa_e12_decode_prepare_scratch(device_, side_, (int64_t) T, max_blocks_)) ||
+        (kv_pf_stream_ != nullptr && !strata::kernels::qsa_e12_decode_prepare_scratch(device_, kv_pf_stream_, (int64_t) T, max_blocks_)) ||
+        (df_side_[0] != nullptr && !strata::kernels::qsa_e12_decode_prepare_scratch(device_, df_side_[0], (int64_t) T, max_blocks_)) ||
+        (df_side_[1] != nullptr && !strata::kernels::qsa_e12_decode_prepare_scratch(device_, df_side_[1], (int64_t) T, max_blocks_))) {
+        err = "verify: E12 decode scratch allocation failed";
+        return false;
+    }
+#endif
     // E-6: a layer whose routed experts are all resident is planned on the device (STRATA_VERIFY_DEVICE_PLAN=1 or
     // STRATA_VERIFY_DEVICE_HITS=1: bitwise exact, off by default unless arch defaults opt in).  STRATA_VERIFY_DEVICE_HITS=1
     // also plans every layer's resident hit groups on-device when --pcie-frac 0 (set_no_pcie_share), avoiding host flag spins.

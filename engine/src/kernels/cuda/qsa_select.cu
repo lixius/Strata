@@ -7,21 +7,40 @@
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/qsa_two_pass.hpp"
 #include "strata/kernels/qsa_two_pass_status.hpp"
+#include "strata/kernels/e12_decode_contract.hpp"
+#include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/amd_community.hpp"
+#include "strata/core/dispatch_stats.hpp"
 #if defined(STRATA_HIP_GFX906)
 #include "gfx906_qsa_select_pf.cuh"
+#define STRATA_GFX906_E12_SELECT_ONLY
+#include "gfx906_qsa_e12_decode.cuh"
 #endif
 
 #include <cuda_runtime.h>
 
 #include <atomic>
 #include <cfloat>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <vector>
 
 namespace strata::kernels {
+#if defined(STRATA_HIP_GFX906)
+bool qsa_block_scores_e12_slot_groups(const QsaScoreGroups& groups, const float* q_idx, const int32_t* steps,
+                                      int64_t max_blocks, const QsaShapes& s, float* scores, void* stream);
+bool qsa_block_scores_e12_slots(const float* const* pooled, const float* const* dead, const float* q_idx,
+                                const int32_t* steps, int64_t nq, int64_t max_blocks, const QsaShapes& s,
+                                float* scores, void* stream);
+bool qsa_block_scores_e12_rows(const QsaScoreRows& rows, const float* q_idx, const int32_t* steps, int64_t nq,
+                               int64_t max_blocks, const QsaShapes& s, float* scores, void* stream);
+bool qsa_block_scores_e12_single(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                                 int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores, void* stream);
+#endif
 namespace {
 
 constexpr int IDX_DIM = 128, IDX_HEADS = 4, R = 4;
@@ -2025,6 +2044,11 @@ bool qsa_block_scores_slots(const float* const* pooled, const float* const* dead
         std::exit(1);
     }
     if (nq > kScoreMaxGroups || !scores_multi_on()) return false;   // the single-query call would not run the multi kernel
+#if defined(STRATA_HIP_GFX906)
+    if (e12_decode::e12_decode_enabled() &&
+        qsa_block_scores_e12_slots(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream))
+        return true;
+#endif
     ScoreSlotKeys keys{};
     for (int64_t z = 0; z < nq; ++z) {
         keys.pooled[z] = pooled[z];
@@ -2051,6 +2075,11 @@ bool qsa_block_scores_slot_groups(const QsaScoreGroups& groups, const float* q_i
         std::exit(1);
     }
     if (groups.ng > kScoreMaxGroups || !scores_multi_on()) return false;
+#if defined(STRATA_HIP_GFX906)
+    if (e12_decode::e12_decode_enabled() &&
+        qsa_block_scores_e12_slot_groups(groups, q_idx, steps, max_blocks, s, scores, stream))
+        return true;
+#endif
     int max_ntok = 0;
     for (int g = 0; g < groups.ng; ++g) {
         if (groups.ntok[g] < 1 || groups.ntok[g] > MQ || !groups.pooled[g] || !groups.dead[g]) return false;
@@ -2234,6 +2263,11 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
     }
     // a block past a query's n_bid returns at once: the grid need only reach the batch's largest n_bid (C-1)
     if (scores_multi_on() && nq <= MQ && active_blocks <= 0) {   // no active count: decode (captured or not) and prefill's pooled16
+#if defined(STRATA_HIP_GFX906)
+        if (e12_decode::e12_decode_enabled() &&
+            qsa_block_scores_e12_single(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream))
+            return;
+#endif
         // QSAROWS: STRATA_QSA_ROWS=1 (exactly) takes block_scores_rows_kernel for calls of up to 4 queries - the same bits
         static const bool rows_env = [] { const char* v = std::getenv("STRATA_QSA_ROWS"); return v != nullptr && v[0] == '1' && v[1] == '\0'; }();
         if (rows_env && qsa_block_scores_rows(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream)) return;
@@ -2339,6 +2373,11 @@ void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const i
         std::fprintf(stderr, "qsa_block_scores_rows: unsupported geometry\n");
         std::exit(1);
     }
+#if defined(STRATA_HIP_GFX906)
+    if (e12_decode::e12_decode_enabled() &&
+        qsa_block_scores_e12_rows(rows, q_idx, steps, nq, max_blocks, s, scores, stream))
+        return;
+#endif
     static const bool early = [] { const char* v = std::getenv("STRATA_QSA_EARLY_EXIT"); return v == nullptr || std::atoi(v) != 0; }();
 #if defined(STRATA_HIP_GFX906)
     if (qsa_scores_gfx906_on()) {
@@ -4231,5 +4270,265 @@ void qsa_two_pass_check(const float*, const int32_t*, const float*, const int32_
                         int64_t, int64_t, void*, void*) {}
 bool qsa_two_pass_stats(unsigned long long*, bool, void*) { return false; }
 #endif
+
+// ==== Stage Q4-20 Pillar A: STRATA_E12_DECODE (gfx906 Wave64 0-ULP 3-kernel pipeline) ====
+#if defined(STRATA_HIP_GFX906)
+namespace {
+
+struct E12ScratchEntry {
+    void* stream = nullptr;
+    void* ptr = nullptr;
+    uint64_t bytes = 0;
+    std::vector<void*> retired;
+};
+
+struct E12ScratchPool {
+    std::mutex mu;
+    std::vector<E12ScratchEntry> dev[64];
+};
+
+E12ScratchPool& e12_scratch_pool() {
+    static E12ScratchPool* p = new E12ScratchPool;
+    return *p;
+}
+
+thread_local void* tls_e12_capture_key = nullptr;
+
+void* e12_get_scratch_for_launch(int64_t nq_total, int64_t max_blocks, cudaStream_t st) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    const uint64_t need = e12_decode::e12_decode_scratch_bytes(nq_total, max_blocks);
+    if (need == 0) return nullptr;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    const cudaError_t cap_err = cudaStreamIsCapturing(st, &cap);
+    const bool capturing = (cap_err == cudaSuccess && cap != cudaStreamCaptureStatusNone);
+    if (cap_err != cudaSuccess) (void) cudaGetLastError();
+    void* key = (capturing && tls_e12_capture_key != nullptr) ? tls_e12_capture_key : static_cast<void*>(st);
+    {
+        E12ScratchPool& pool = e12_scratch_pool();
+        std::lock_guard<std::mutex> lk(pool.mu);
+        for (const auto& entry : pool.dev[dev]) {
+            if (entry.stream == key && entry.ptr != nullptr && entry.bytes >= need) return entry.ptr;
+        }
+    }
+    if (cap_err != cudaSuccess || capturing) {
+        return nullptr;   // never cudaMalloc during graph capture
+    }
+    if (!qsa_e12_decode_prepare_scratch(dev, key, nq_total, max_blocks)) return nullptr;
+    E12ScratchPool& pool = e12_scratch_pool();
+    std::lock_guard<std::mutex> lk(pool.mu);
+    for (const auto& entry : pool.dev[dev]) {
+        if (entry.stream == key && entry.ptr != nullptr && entry.bytes >= need) return entry.ptr;
+    }
+    return nullptr;
+}
+
+bool launch_e12_decode_groups(const gfx906_e12::E12DecodeGroups& eg, int nq_total, const float* q_idx,
+                              const int32_t* steps, int64_t max_blocks, const QsaShapes& s, float* scores,
+                              void* stream) {
+    if (eg.ng <= 0 || nq_total <= 0 || max_blocks <= 0) return false;
+    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) return false;
+    const int e12_mode = e12_decode::e12_decode_mode();
+    if (e12_mode == e12_decode::kE12ModeOff) return false;
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    void* sc_ptr = e12_get_scratch_for_launch(nq_total, max_blocks, st);
+    if (sc_ptr == nullptr) return false;
+    strata::dispatch::note("qsa_select_e12_decode");
+    if (e12_mode == e12_decode::kE12ModeFp16) strata::dispatch::note("qsa_select_e12_decode_fp16");
+    const int64_t min_blocks = e12_decode::e12_decode_min_blocks();
+    const bool bit_exact = !qsa_scores_gfx906_on();
+    if (!gfx906_e12::launch_e12_decode_pipeline(eg, nq_total, q_idx, steps, max_blocks, min_blocks, scores, sc_ptr,
+                                                (int64_t) nq_total, max_blocks, e12_mode, bit_exact,
+                                                static_cast<hipStream_t>(st))) {
+        const cudaError_t e = cudaGetLastError();
+        std::fprintf(stderr, "qsa_block_scores_e12_decode: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    return true;
+}
+
+}  // namespace
+
+bool qsa_e12_decode_prepare_scratch(int device, void* stream, int64_t nq_cap, int64_t max_blocks) {
+    if (!e12_decode::e12_decode_enabled()) return true;
+    const uint64_t need = e12_decode::e12_decode_scratch_bytes(nq_cap, max_blocks);
+    if (need == 0) return true;
+    if (device < 0 || device >= 64) return false;
+    E12ScratchPool& pool = e12_scratch_pool();
+    std::lock_guard<std::mutex> lk(pool.mu);
+    auto& slots = pool.dev[device];
+    for (const auto& entry : slots) {
+        if (entry.stream == stream && entry.ptr != nullptr && entry.bytes >= need) return true;
+    }
+    int prev = 0;
+    const bool have_prev = cudaGetDevice(&prev) == cudaSuccess;
+    if (have_prev && prev != device && cudaSetDevice(device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    void* p = nullptr;
+    const cudaError_t ae = cudaMalloc(&p, static_cast<size_t>(need));
+    if (ae == cudaSuccess && p != nullptr) {
+        bool updated = false;
+        for (auto& entry : slots) {
+            if (entry.stream == stream) {
+                if (entry.ptr != nullptr) entry.retired.push_back(entry.ptr);
+                entry.ptr = p;
+                entry.bytes = need;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) slots.push_back({stream, p, need, {}});
+    } else {
+        (void) cudaGetLastError();
+    }
+    if (have_prev && prev != device) (void) cudaSetDevice(prev);
+    return ae == cudaSuccess;
+}
+
+void qsa_e12_decode_release_scratch(int device, void* stream) {
+    if (device < 0 || device >= 64) return;
+    std::vector<void*> to_free;
+    {
+        E12ScratchPool& pool = e12_scratch_pool();
+        std::lock_guard<std::mutex> lk(pool.mu);
+        auto& slots = pool.dev[device];
+        for (size_t i = 0; i < slots.size(); ++i) {
+            if (slots[i].stream == stream) {
+                if (slots[i].ptr != nullptr) to_free.push_back(slots[i].ptr);
+                for (void* rp : slots[i].retired) {
+                    if (rp != nullptr) to_free.push_back(rp);
+                }
+                slots[i] = std::move(slots.back());
+                slots.pop_back();
+                break;
+            }
+        }
+    }
+    if (to_free.empty()) return;
+    int prev = 0;
+    const bool have_prev = cudaGetDevice(&prev) == cudaSuccess;
+    if (!have_prev || prev == device || cudaSetDevice(device) == cudaSuccess) {
+        for (void* ptr : to_free) (void) cudaFree(ptr);
+        if (have_prev && prev != device) (void) cudaSetDevice(prev);
+    } else {
+        (void) cudaGetLastError();
+    }
+}
+
+void* qsa_e12_decode_set_capture_key(void* key) {
+    void* prev = tls_e12_capture_key;
+    tls_e12_capture_key = key;
+    return prev;
+}
+
+bool qsa_block_scores_e12_slot_groups(const QsaScoreGroups& groups, const float* q_idx, const int32_t* steps,
+                                      int64_t max_blocks, const QsaShapes& s, float* scores, void* stream) {
+    if (groups.ng <= 0 || groups.ng > kScoreMaxGroups) return false;
+    gfx906_e12::E12DecodeGroups eg{};
+    int expect = 0;
+    for (int g = 0; g < groups.ng; ++g) {
+        if (groups.first[g] != expect || groups.ntok[g] < 1 || !groups.pooled[g] || !groups.dead[g]) return false;
+        E12PooledShadow sh{};
+        if (!e12_decode_lookup_pooled(groups.pooled[g], sh)) return false;
+        const int32_t rows32 = sh.rows > INT32_MAX ? INT32_MAX : (int32_t) sh.rows;
+        for (int off = 0; off < groups.ntok[g]; off += gfx906_e12::kMaxGroupTok) {
+            if (eg.ng >= gfx906_e12::kMaxGroups) return false;
+            const int chunk = (groups.ntok[g] - off < gfx906_e12::kMaxGroupTok) ? (groups.ntok[g] - off)
+                                                                                : gfx906_e12::kMaxGroupTok;
+            const int idx = eg.ng++;
+            eg.pooled[idx] = groups.pooled[g];
+            eg.dead[idx] = groups.dead[g];
+            eg.pooled_q8[idx] = sh.q8;
+            eg.pooled_q8_meta[idx] = sh.meta;
+            eg.sh_rows[idx] = rows32;
+            eg.first[idx] = groups.first[g] + off;
+            eg.ntok[idx] = chunk;
+            eg.is_host[idx] = sh.host_fp32 ? 1u : 0u;
+        }
+        expect += groups.ntok[g];
+    }
+    return launch_e12_decode_groups(eg, expect, q_idx, steps, max_blocks, s, scores, stream);
+}
+
+bool qsa_block_scores_e12_slots(const float* const* pooled, const float* const* dead, const float* q_idx,
+                                const int32_t* steps, int64_t nq, int64_t max_blocks, const QsaShapes& s,
+                                float* scores, void* stream) {
+    if (nq <= 0 || nq > gfx906_e12::kMaxGroups) return false;
+    gfx906_e12::E12DecodeGroups eg{};
+    for (int64_t i = 0; i < nq; ++i) {
+        if (!pooled[i] || !dead[i]) return false;
+        E12PooledShadow sh{};
+        if (!e12_decode_lookup_pooled(pooled[i], sh)) return false;
+        eg.pooled[i] = pooled[i];
+        eg.dead[i] = dead[i];
+        eg.pooled_q8[i] = sh.q8;
+        eg.pooled_q8_meta[i] = sh.meta;
+        eg.sh_rows[i] = sh.rows > INT32_MAX ? INT32_MAX : (int32_t) sh.rows;
+        eg.first[i] = (int) i;
+        eg.ntok[i] = 1;
+        eg.is_host[i] = sh.host_fp32 ? 1u : 0u;
+    }
+    eg.ng = (int) nq;
+    return launch_e12_decode_groups(eg, (int) nq, q_idx, steps, max_blocks, s, scores, stream);
+}
+
+bool qsa_block_scores_e12_rows(const QsaScoreRows& rows, const float* q_idx, const int32_t* steps, int64_t nq,
+                               int64_t max_blocks, const QsaShapes& s, float* scores, void* stream) {
+    if (nq <= 0 || nq > gfx906_e12::kMaxGroups || rows.n != nq) return false;
+    gfx906_e12::E12DecodeGroups eg{};
+    for (int i = 0; i < (int) nq;) {
+        if (!rows.pooled[i] || !rows.dead[i]) return false;
+        E12PooledShadow sh{};
+        if (!e12_decode_lookup_pooled(rows.pooled[i], sh)) return false;
+        int j = i + 1;
+        while (j < (int) nq && rows.pooled[j] == rows.pooled[i] && rows.dead[j] == rows.dead[i] &&
+               (j - i) < gfx906_e12::kMaxGroupTok) {
+            ++j;
+        }
+        if (eg.ng >= gfx906_e12::kMaxGroups) return false;
+        const int g = eg.ng++;
+        eg.pooled[g] = rows.pooled[i];
+        eg.dead[g] = rows.dead[i];
+        eg.pooled_q8[g] = sh.q8;
+        eg.pooled_q8_meta[g] = sh.meta;
+        eg.sh_rows[g] = sh.rows > INT32_MAX ? INT32_MAX : (int32_t) sh.rows;
+        eg.first[g] = i;
+        eg.ntok[g] = j - i;
+        eg.is_host[g] = sh.host_fp32 ? 1u : 0u;
+        i = j;
+    }
+    return launch_e12_decode_groups(eg, (int) nq, q_idx, steps, max_blocks, s, scores, stream);
+}
+
+bool qsa_block_scores_e12_single(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                                 int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores, void* stream) {
+    if (nq <= 0 || nq > kScoreMaxGroups || !pooled || !dead) return false;
+    E12PooledShadow sh{};
+    if (!e12_decode_lookup_pooled(pooled, sh)) return false;
+    gfx906_e12::E12DecodeGroups eg{};
+    for (int first = 0; first < (int) nq; first += gfx906_e12::kMaxGroupTok) {
+        if (eg.ng >= gfx906_e12::kMaxGroups) return false;
+        const int g = eg.ng++;
+        eg.pooled[g] = pooled;
+        eg.dead[g] = dead;
+        eg.pooled_q8[g] = sh.q8;
+        eg.pooled_q8_meta[g] = sh.meta;
+        eg.sh_rows[g] = sh.rows > INT32_MAX ? INT32_MAX : (int32_t) sh.rows;
+        eg.first[g] = first;
+        eg.ntok[g] = ((int) nq - first < gfx906_e12::kMaxGroupTok) ? ((int) nq - first) : gfx906_e12::kMaxGroupTok;
+        eg.is_host[g] = sh.host_fp32 ? 1u : 0u;
+    }
+    return launch_e12_decode_groups(eg, (int) nq, q_idx, steps, max_blocks, s, scores, stream);
+}
+#else
+bool qsa_e12_decode_prepare_scratch(int, void*, int64_t, int64_t) { return true; }
+void qsa_e12_decode_release_scratch(int, void*) {}
+void* qsa_e12_decode_set_capture_key(void*) { return nullptr; }
+#endif  // STRATA_HIP_GFX906
 
 }  // namespace strata::kernels
