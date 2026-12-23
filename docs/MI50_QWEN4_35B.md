@@ -857,6 +857,12 @@ API_KEY="your-secret" ./deploy/mi50/strata-qwen4-35b.sh -H 0.0.0.0 -p 8082 -d
     - **⚠️ ROCm 7.14 冷进程首次 `hipStreamCreateWithFlags` 的 `146 MiB` HSA 队列初始化开销**：单测 `conversation_copy_streams_test` 在冷进程下误报 `151,552 KiB` 超出 CUDA `16 MiB` 上限；实测 `hipMemGetInfo` 逐调用拆解证实 `hipHostMalloc(2 MiB)` 占 **`0 KiB` 显存**，而进程首次创建 HIP 流会一次性初始化 `146 MiB` CLR/HSA 队列池（真实引擎加载阶段早已预热）；在 HIP 测试中先暖机并释放一条流后，实测边际拷贝流+事件显存回落至 **`4,096 KiB`** 并 `220/220 PASS`。
     - **归档目录**：[`docs/bench-results/2026-12-23-mi50-stage-q4-18/`](bench-results/2026-12-23-mi50-stage-q4-18/SUMMARY.md)。
 
+16. **Stage Q4-19 上游稳定性与 Serve 精选移植（`v0.2.37..v0.2.40`，不引入 NemoChonk / Muse-Glimmer / DeepSeek-V4.1）**：
+    - **引擎 / HIP / 缓存加固**：移植 `#10938` Linux HIP 弹性 KV 保留映射（`hip_kv_trim_keep_mapped`，默认开启防 KFD 死锁、`STRATA_Q4_ELASTIC_KEEP=0` 可关闭）及逐 granule `hipMemSetAccess`、`#10733/#10603` Linux AMDGPU TTM KV 锁页上限与早期设备检查（`STRATA_HIP_TTM_GUARD=0` 可关闭）、`#10738` `kv_stream.cu` 边界保护、`#10735` DFlash2 流优先级创建回退与 `discard_live()`、`#10775` GPU 致命错误退出、`#10560/#10712` PLE `prefetch_raw_rows()` 与 AVX 守卫、`#10724/#10780` `lm_stage_plan.hpp`、`STRATA_CKPT_COW=1`（opt-in 零拷贝共享检查点，`ckpt_cow.hpp`）、`conversation_rewritten_tail_held` + `#2255` 多 pin 逐出（保留 200 GiB 跨模型 SSD 共享池与 `df2_ring`），以及 `#9971` `STRATA_HIP_LTO_PARTITIONS`。
+    - **`terminal/serve/` 修复**：移植 `#8535` Anthropic `/v1/messages` 非空 `THINKING_SIGNATURE = "strata"` 与 `signature_delta`（加 O(N) `anthropic_collect`）、`#10201` 断连取消原因/时间戳/排队打点与 `narrate_start` 低显存告警、`#7491` 并行槽触顶 `BDONE` 解码耗时统计、`closing_tag_stub`（过滤尾部残缺 `</`、`</tool`），并补齐 4 个单元测试模块。
+    - **验证与配对基准**：`q4_lite` + `flash_next` 双几何构建零错误、**44/44 组 ELF 0 B spill**、`conversation_cache_test`（14,428/18,012 checks）+ `conversation_spill_test`（189 checks）+ Python `serve`（**82/82 PASS**）+ `mmvq_multi_parity` / `native_grouped_parity`（0 fail）；隔离 `:8089`（`q6-512k` BF16，`CONV_SPILL_MIB=0`）配对 A/B `short24` **`201.69 → 208.23 tok/s (+3.24%, +0.46% ms/rnd)`**、`suite7` **`262.34 → 263.74 tok/s (+0.53%, pp=2,550 tok/s, keys=True/True/True)`**，空闲显存 `1,549 → 1,553 MiB`；实机 `q5-prod` (`P=2`, `STRATA_CKPT_COW=1`) 验证 `1,011 MiB` 空闲、Anthropic 流式/非流式签名与 `STRATA_CKPT_COW=1 active` 全部通过。
+    - **归档目录**：[`docs/bench-results/2026-12-23-mi50-stage-q4-19/`](bench-results/2026-12-23-mi50-stage-q4-19/SUMMARY.md)。
+
 ### 8.2 后续优化空间与外部参考评估（`jwyjohn/qwen4-35b-a3b-mi50` 拆解）
 
 - **Stage Q4-11 落地后的物理天花板评估（保持 `UD-Q5_K_XL` + 零损 FP16 KV + 100% 无损 DFlash2）**：

@@ -708,19 +708,25 @@ private:
             spill_detail::unlock(h);
         }
     }
-    /// `e` is a prefix (equal or shorter) of `image`'s live tokens, same steering and pictures: `image` serves every resume `e` could
+    /// `e` is a prefix (equal or shorter) of `image`'s live tokens, or has a rewritten tail whose deepest kept checkpoint
+    /// is held by `image`, same steering and pictures: `image` serves every resume `e` could.
     static bool superseded_by(const Entry& e, const SavedConversation& image) {
         const size_t n = e.live.ids.size();
-        if (n == 0 || e.cvec != image.cvec || n > image.live.ids.size() ||
-            !std::equal(e.live.ids.begin(), e.live.ids.end(), image.live.ids.begin())) return false;
-        for (const auto& k : e.live.imgs) {   // its pictures are the first ones of the image's
-            bool found = false;
-            for (const auto& m : image.live.imgs) if (m == k) { found = true; break; }
-            if (!found) return false;
+        if (n == 0 || e.cvec != image.cvec) return false;
+        if (n <= image.live.ids.size() && std::equal(e.live.ids.begin(), e.live.ids.end(), image.live.ids.begin())) {
+            bool imgs_ok = true;
+            for (const auto& k : e.live.imgs) {   // its pictures are the first ones of the image's
+                bool found = false;
+                for (const auto& m : image.live.imgs) if (m == k) { found = true; break; }
+                if (!found) { imgs_ok = false; break; }
+            }
+            if (imgs_ok) {
+                size_t within = 0;
+                for (const auto& m : image.live.imgs) if (m.start < (int64_t) n) ++within;
+                if (within == e.live.imgs.size()) return true;
+            }
         }
-        size_t within = 0;
-        for (const auto& m : image.live.imgs) if (m.start < (int64_t) n) ++within;
-        return within == e.live.imgs.size();
+        return conversation_rewritten_tail_held(e, image.live.ids, image.live.imgs, image.checkpoints);
     }
     // The index file beside a persistent entry (`conv-N.meta`): what matching needs, so a restart adopts the entry without reading
     // its session file.  Written after the session file is complete, by a temporary name and a rename.

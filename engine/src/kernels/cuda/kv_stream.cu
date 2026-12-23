@@ -133,6 +133,7 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
         const int32_t* qi = ids + (long long) q * cap;
         for (int i = threadIdx.x; i < width; i += RT) {
             const int b = qi[i] / page_size;
+            if (b < 0 || b >= (int) m.n_blocks) continue;
             if (i > 0 && qi[i - 1] / page_size == b) continue;   // ids are ascending: one lookup per block
             if constexpr (is_prefetch) {
                 if (b < 0 || b >= tail_block) continue;          // never prefetch current/incomplete tail block
