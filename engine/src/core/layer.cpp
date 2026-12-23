@@ -872,6 +872,20 @@ int64_t qsa_kv_resident_min() {
 }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
+uint64_t qsa_state_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t ring_cells) {
+    const QsaShapes s = qsa_shapes(g);
+    const KvPlan p = kv_plan(s, max_cells, ring_cells);
+    if (p.mode == 0) return 0;
+    const bool hybrid = g_kv_hybrid && ring_cells <= 0;
+    const bool turbo4 = g_kv_turbo4 && ring_cells <= 0;
+    const int fmt = hybrid ? (turbo4 ? strata::kernels::kKvHybridTurbo : strata::kernels::kKvHybrid)
+                  : turbo4 ? strata::kernels::kKvTurbo4
+                  : g_kv_q4 ? strata::kernels::kKvQ4
+                  : g_kv_int8 ? strata::kernels::kKvInt8
+                              : strata::kernels::kKvF16;
+    return (uint64_t) p.pages * strata::kernels::kv_block_bytes(s, fmt) + 4 * 256;
+}
+
 static thread_local bool g_e12_batch_slot_scope = false;
 
 void qsa_set_e12_batch_slot_scope(bool enabled) {

@@ -30,6 +30,7 @@
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/program/batch_direct_slot.hpp"
 
 #include <cuda_runtime.h>
 
@@ -265,6 +266,9 @@ public:
     bool commit_slot_prefixes_wait(std::string& err);
     /// --batch-mtp: slot rotation makes many row layouts, so bound the captured batch graph pairs (LRU). 0 = unbounded.
     void set_batch_graph_limit(size_t n) { batch_graph_limit_ = n; }
+    /// STRATA_BATCH_DIRECT_SLOT=1: reuse O(1) single-slot batch graphs keyed by (S, hbase, ar_off)
+    /// via cudaGraphExecUpdate across slots instead of retaining O(B) per-slot executables.
+    void set_single_slot_graph_reuse(bool on) { single_slot_reuse_ = on; }
     /// How many graphs every verifier of the process has instantiated so far (a window, a commit, a batch layout: each on
     /// its first use, and again after an eviction).  A round timed across a change of this number held a capture, tens
     /// of milliseconds that are not the round's cost: the pipelined slot groups' draft policy leaves such times out.
@@ -479,6 +483,20 @@ private:
     bool last_batch_ = false;              ///< the last run was a batch window (set_plan_slot: one group)
     std::map<std::vector<int>, cudaGraphExec_t> exec_bm_, commit_bm_;   ///< full row layout avoids slot-ID collisions
     std::map<std::vector<int>, uint64_t> bm_used_;   ///< last use of each captured layout (LRU)
+    struct SingleSlotGraphEntry {
+        int slot = -1;
+        cudaGraphExec_t exec = nullptr;
+    };
+    bool single_slot_reuse_ = false;
+    bool last_batch_single_slot_ = false;
+    strata::program::batch_direct_slot::SingleSlotGraphKey last_batch_skey_{};
+    std::map<strata::program::batch_direct_slot::SingleSlotGraphKey, SingleSlotGraphEntry> single_slot_bm_;
+    std::map<strata::program::batch_direct_slot::SingleSlotGraphKey, SingleSlotGraphEntry> single_slot_commit_bm_;
+    std::map<strata::program::batch_direct_slot::SingleSlotGraphKey, uint64_t> single_slot_used_;
+    bool use_single_slot_cache(const int* rows, int S) const {
+        return strata::program::batch_direct_slot::use_single_slot_graph_cache(
+            single_slot_reuse_, staging_deferred_, rows, S);
+    }
     uint64_t bm_tick_ = 0;
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph (0.1.39); N: LRU-evict beyond N layouts
     int last_rows_[strata::kernels::kWindowMaxT] = {};                ///< the slots of the last batch window's rows
@@ -523,7 +541,11 @@ private:
     float* tail_snap_b_ = nullptr;         ///< per (slot, QSA layer) indexer tail snapshot
     void* arena_b_ = nullptr;
     int64_t last_pos_b_[strata::kernels::kWindowMaxT] = {};
+    bool record_batch_window_graph(const int* rows, int S, int hbase, cudaGraph_t& graph, std::string& err);
+    bool record_commit_batch_graph(const int* rows, int S, int hbase, cudaGraph_t& graph, std::string& err);
     bool capture_batch(const int* rows, int S, int hbase, std::string& err);
+    bool capture_batch_single_slot(const int* rows, int S, int hbase, std::string& err);
+    bool capture_commit_batch_single_slot(const int* rows, int S, int hbase, std::string& err);
     // STRATA_PIPED_MTP (init_deferred_commit): the saved rows, laid out as the window scratch (global layer index) with
     // dc_rows_ rows per layer instead of max_t_; the slots' accepted prefixes (mapped and device, 2 + max_t_ per slot)
     int dc_rows_ = 0;
@@ -535,13 +557,15 @@ private:
     std::map<std::vector<int>, cudaGraphExec_t> save_bm_, dcommit_bm_;
     bool capture_deferred(const int* rows, int S, int hbase, std::string& err);
     /// Free the graph pair of the least recently used batch layout other than `keep` (`evicted`: there was one).
-    bool evict_batch_graph(const std::vector<int>& keep, bool& evicted, std::string& err);
+    bool evict_batch_graph(const std::vector<int>& keep, bool& evicted, std::string& err,
+                           const strata::program::batch_direct_slot::SingleSlotGraphKey* keep_single = nullptr);
     /// cudaGraphInstantiate; out of VRAM, batch layouts other than `key` are evicted (LRU) until it fits, and then (a
     /// single-request window, `keep_t` > 0) the graphs of the other window sizes, largest first (#3702): a window size
     /// whose graph does not fit used to end the engine ("verify: instantiate: out of memory"); a freed size is captured
     /// again when it is next used.
     bool instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, const std::vector<int>& key, const char* what,
-                              std::string& err, int keep_t = -1, unsigned long long flags = 0);
+                              std::string& err, int keep_t = -1, unsigned long long flags = 0,
+                              const strata::program::batch_direct_slot::SingleSlotGraphKey* keep_single = nullptr);
     static std::atomic<uint64_t>& graphs_made_counter() {   // graphs_made(): one count for the process
         static std::atomic<uint64_t> n{0};
         return n;

@@ -239,6 +239,11 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   target_include_directories(pf_alias_test PRIVATE include)
   target_compile_features(pf_alias_test PRIVATE cxx_std_17)
   add_test(NAME pf_alias_test COMMAND pf_alias_test)
+
+  add_executable(batch_direct_slot_test tests/core/batch_direct_slot_test.cpp)
+  target_include_directories(batch_direct_slot_test PRIVATE include)
+  target_compile_features(batch_direct_slot_test PRIVATE cxx_std_17)
+  add_test(NAME batch_direct_slot_test COMMAND batch_direct_slot_test)
 endif()
 
 if(STRATA_HIP_GFX906)

@@ -861,6 +861,10 @@ Verifier::~Verifier() {
         if (kv.second) cudaGraphExecDestroy(kv.second);
     for (auto& kv : commit_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
+    for (auto& kv : single_slot_bm_)
+        if (kv.second.exec) cudaGraphExecDestroy(kv.second.exec);
+    for (auto& kv : single_slot_commit_bm_)
+        if (kv.second.exec) cudaGraphExecDestroy(kv.second.exec);
     if (arena_b_) cudaFree(arena_b_);
     if (h_commitb_) cudaFreeHost(h_commitb_);
     for (auto* m : {&save_bm_, &dcommit_bm_})
@@ -1871,6 +1875,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // a batch window: row t is slot t, whose state lives in its own session
     auto slot_ss = [&](int t) -> SessionState& { return batch_rec_ ? *slots_[(size_t) brow_[t]] : ss; };
     const int hrow0 = batch_rec_ ? row_base_ : 0;   // a slot group's own hand-off rows
+    const SessionState& scratch_ss =
+        ss.meta_only && !slots_.empty() && slots_[0] != nullptr ? *slots_[0] : ss;
     // STRATA_BATCH_SELF_COMMIT: the window keeps its rows (no commit graph, nothing to snapshot for one)
     const bool keep_rows = batch_rec_ && batch_self_commits(brow_, T);
 
@@ -3623,14 +3629,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // (route_window_parity).  gfx906: ~3 ms of a ~55 ms verify window on 2x MI50; gfx1201 (R9700, Coder
             // IQ1_M, --spec 4): the routing 3.34 -> 1.39 ms a window, decode +9%.  STRATA_ROUTE_PER_TOKEN=1 or
             // STRATA_ROUTE_WIN=0: the per-token calls.
-            if (!moe_route_window(wt, g, l, K, ss.moe, mixed_ + tb * N, logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
+            if (scratch_ss.meta_only) { err = "verify: moe_route_window cannot run on a metadata-only session"; return false; }
+            if (!moe_route_window(wt, g, l, K, scratch_ss.moe, mixed_ + tb * N, logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
                                   cs, err))
                 return false;
-        } else
+        } else {
+        if (scratch_ss.meta_only) { err = "verify: moe_route cannot run on a metadata-only session"; return false; }
         for (int t = tb; t < te; ++t) {
-            MoEBuffers mb = ss.moe;
+            MoEBuffers mb = scratch_ss.moe;
             mb.logits = logits_ + t * NE; mb.ids = ids_ + t * K; mb.weights = w_ + t * K;
             if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
+        }
         }
         stamp(l, 33, grp);   // the routing (projection + top-k) done; what follows in 17 is the plan / doorbell
         strata::dispatch::notef("router layer: batched native router=%ld, shared-expert gate in the router launch=%ld, route_prior=%ld", (long) (dec_batch && n >= 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10), (long) sg_ready, (long) (g_route_prior() > 0.0f));
@@ -3997,11 +4006,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             try {
                 native_moe_combine_multi(parts_ + (size_t) tb * K * N, w_ + tb * K, shared_ + tb * N, bo_ + tb * N, N, K, n, cs);
             } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
-        } else
+        } else {
+        if (scratch_ss.meta_only) { err = "verify: moe_combine_parts cannot run on a metadata-only session"; return false; }
         for (int t = tb; t < te; ++t) {
-            MoEBuffers mb = ss.moe;
+            MoEBuffers mb = scratch_ss.moe;
             mb.weights = w_ + t * K; mb.shared = shared_ + t * N;
             if (!moe_combine_parts(g, l, K, mb, parts_ + (size_t) t * K * N, bo_ + t * N, cs, err)) return false;
+        }
         }
         if (remote_opt_) remote_opt_->combine(bo_ + tb * N, y_dummy_ + tb * N, tb, n,
                               device_plan_ ? skip_ + grp : nullptr, ring, cs);
@@ -4825,6 +4836,10 @@ static inline void metal_fold_nf(uint32_t nf_mask, uint32_t scan, int T, const i
 
 bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
                    std::string& err) {
+    if (ss_ == nullptr || ss_->meta_only) {
+        err = "verify: solo run() cannot execute on a metadata-only session (use run_slot_rows)";
+        return false;
+    }
     const bool measure = spec_measure_;
     // Clear this borrow and propagated stage borrows on every exit.
     struct ProposalBorrow {
@@ -5578,6 +5593,10 @@ bool Verifier::commit(int n_keep, std::string& err) {
 #if defined(STRATA_GPU_METAL)
     return strata::metal_engine::window_commit(metal_, n_keep, err);
 #endif
+    if (ss_ == nullptr || ss_->meta_only) {
+        err = "verify: solo commit() cannot execute on a metadata-only session (use commit_slot_prefixes)";
+        return false;
+    }
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
     const Clock::time_point t0 = Clock::now();
@@ -5637,9 +5656,10 @@ bool Verifier::commit_deferred() const {
 #if defined(STRATA_GPU_METAL)
     return false;   // the Metal window keeps its own bookkeeping: never dropped
 #else
-    if (last_t_ < 1) return false;
-    const bool self = last_t_ == 1 && !always_publish_ && one_token_self_commit();   // as commit() above
-    return !self && (next_ == nullptr || next_->commit_deferred());
+    const bool solo_self = last_t_ == 1 && !always_publish_ && one_token_self_commit();
+    const bool batch_self = last_batch_ && last_t_ >= 1 && batch_self_commits(last_rows_, last_t_);
+    return strata::program::batch_direct_slot::commit_is_deferred(
+        last_t_, last_batch_, batch_self, solo_self, next_ == nullptr || next_->commit_deferred());
 #endif
 }
 
@@ -5668,7 +5688,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         return false;
     }
     for (SessionState* x : slots) {
-        if (x == nullptr || x->layer_lo != ss_->layer_lo || x->layer_hi != ss_->layer_hi ||
+        if (x == nullptr || x->meta_only || x == ss_ || x->layer_lo != ss_->layer_lo || x->layer_hi != ss_->layer_hi ||
             x->max_cells != ss_->max_cells || x->gdn_ord0 != ss_->gdn_ord0 || x->qsa_ord0 != ss_->qsa_ord0) {
             err = "verify: a slot's session is not carved like the stage's own (layer range, context)";
             return false;
@@ -5723,9 +5743,36 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     return true;
 }
 
-bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err) {
-    cudaGraphExec_t& ex = exec_bm_[bkey(rows, S, hbase)];
-    if (ex != nullptr) return true;
+static bool try_graph_exec_update(cudaGraphExec_t exec, cudaGraph_t graph) {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL)
+    (void) exec;
+    (void) graph;
+    return false;
+#elif defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+    hipGraphNode_t err_node = nullptr;
+    hipGraphExecUpdateResult res = hipGraphExecUpdateSuccess;
+    const cudaError_t ue = hipGraphExecUpdate(exec, graph, &err_node, &res);
+    if (ue == cudaSuccess && res == hipGraphExecUpdateSuccess) return true;
+    (void) cudaGetLastError();
+    return false;
+#elif defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+    cudaGraphExecUpdateResultInfo info{};
+    const cudaError_t ue = cudaGraphExecUpdate(exec, graph, &info);
+    if (ue == cudaSuccess && info.result == cudaGraphExecUpdateSuccess) return true;
+    (void) cudaGetLastError();
+    return false;
+#else
+    cudaGraphNode_t err_node = nullptr;
+    cudaGraphExecUpdateResult res = cudaGraphExecUpdateSuccess;
+    const cudaError_t ue = cudaGraphExecUpdate(exec, graph, &err_node, &res);
+    if (ue == cudaSuccess && res == cudaGraphExecUpdateSuccess) return true;
+    (void) cudaGetLastError();
+    return false;
+#endif
+}
+
+bool Verifier::record_batch_window_graph(const int* rows, int S, int hbase, cudaGraph_t& graph, std::string& err) {
+    graph = nullptr;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin batch capture failed";
         return false;
@@ -5738,13 +5785,20 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
     const bool ok = record_window(S, cs_, rerr);
     batch_rec_ = false;
     row_base_ = 0;
-    cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok || ce != cudaSuccess) {
-        if (graph) cudaGraphDestroy(graph);
+        if (graph) { cudaGraphDestroy(graph); graph = nullptr; }
         err = !ok ? rerr : std::string("verify: end batch capture: ") + cudaGetErrorString(ce);
         return false;
     }
+    return true;
+}
+
+bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err) {
+    cudaGraphExec_t& ex = exec_bm_[bkey(rows, S, hbase)];
+    if (ex != nullptr) return true;
+    cudaGraph_t graph = nullptr;
+    if (!record_batch_window_graph(rows, S, hbase, graph, err)) return false;
     const bool made = instantiate_evicting(ex, graph, bkey(rows, S, hbase), "verify: batch instantiate: ", err);
     cudaGraphDestroy(graph);
     if (!made) return false;
@@ -5756,10 +5810,44 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
     return true;
 }
 
-bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::string& err) {
-    if (batch_self_commits(rows, S)) return true;   // the window keeps its rows: no commit graph
-    cudaGraphExec_t& cex = commit_bm_[bkey(rows, S, hbase)];
-    if (cex != nullptr) return true;
+bool Verifier::capture_batch_single_slot(const int* rows, int S, int hbase, std::string& err) {
+    const auto skey = strata::program::batch_direct_slot::make_single_slot_graph_key(S, hbase, ar_off_);
+    SingleSlotGraphEntry& entry = single_slot_bm_[skey];
+    const int slot = rows[0];
+    const std::vector<int> empty_keep;
+    const auto res = strata::program::batch_direct_slot::execute_single_slot_graph_transition<cudaGraphExec_t, cudaGraph_t>(
+        entry.exec, entry.slot, slot,
+        [&]() -> bool {
+            if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+                err = "verify: synchronizing before single-slot graph update failed";
+                return false;
+            }
+            return true;
+        },
+        [&](cudaGraph_t& graph) -> bool { return record_batch_window_graph(rows, S, hbase, graph, err); },
+        [&](cudaGraph_t graph) { (void) cudaGraphDestroy(graph); },
+        [&](cudaGraphExec_t exec, cudaGraph_t graph) -> bool { return try_graph_exec_update(exec, graph); },
+        [&](cudaGraphExec_t exec) { (void) cudaGraphExecDestroy(exec); },
+        [&](cudaGraphExec_t& exec, cudaGraph_t graph) -> bool {
+            return instantiate_evicting(exec, graph, empty_keep, "verify: single-slot batch instantiate: ",
+                                        err, -1, 0, &skey);
+        },
+        [&]() { graphs_made_counter().fetch_add(1, std::memory_order_relaxed); },
+        [&](cudaGraphExec_t exec) {
+            if (cudaGraphUpload(exec, cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess)
+                (void) cudaGetLastError();
+        });
+    if (!res.ok) return false;
+    if (res.instantiated_new) {
+        std::fprintf(stderr, "strata verify: captured reusable single-slot batch window (S=%d, slot %d%s)\n",
+                     S, slot, res.destroyed_prior ? ", replaced after update mismatch" : "");
+    }
+    return true;
+}
+
+bool Verifier::record_commit_batch_graph(const int* rows, int S, int hbase, cudaGraph_t& graph, std::string& err) {
+    (void) hbase;
+    graph = nullptr;
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     const QsaShapes s = shapes_of(g);
@@ -5904,20 +5992,56 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
         err = std::string("verify batch commit: ") + e.what();
         ok = false;
     }
-    cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) {
-        if (graph) cudaGraphDestroy(graph);
+        if (graph) { cudaGraphDestroy(graph); graph = nullptr; }
         return false;
     }
     if (ce != cudaSuccess) {
-        if (graph) cudaGraphDestroy(graph);
+        if (graph) { cudaGraphDestroy(graph); graph = nullptr; }
         err = std::string("verify: batch commit capture: ") + cudaGetErrorString(ce);
         return false;
     }
+    return true;
+}
+
+bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::string& err) {
+    if (batch_self_commits(rows, S)) return true;   // the window keeps its rows: no commit graph
+    cudaGraphExec_t& cex = commit_bm_[bkey(rows, S, hbase)];
+    if (cex != nullptr) return true;
+    cudaGraph_t graph = nullptr;
+    if (!record_commit_batch_graph(rows, S, hbase, graph, err)) return false;
     const bool made = instantiate_evicting(cex, graph, bkey(rows, S, hbase), "verify: batch commit instantiate: ", err);
     cudaGraphDestroy(graph);
     return made;
+}
+
+bool Verifier::capture_commit_batch_single_slot(const int* rows, int S, int hbase, std::string& err) {
+    if (batch_self_commits(rows, S)) return true;   // the window keeps its rows: no commit graph
+    const auto skey = strata::program::batch_direct_slot::make_single_slot_graph_key(S, hbase, ar_off_);
+    SingleSlotGraphEntry& entry = single_slot_commit_bm_[skey];
+    const int slot = rows[0];
+    const std::vector<int> empty_keep;
+    const auto res = strata::program::batch_direct_slot::execute_single_slot_graph_transition<cudaGraphExec_t, cudaGraph_t>(
+        entry.exec, entry.slot, slot,
+        [&]() -> bool {
+            if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+                err = "verify: synchronizing before single-slot commit graph update failed";
+                return false;
+            }
+            return true;
+        },
+        [&](cudaGraph_t& graph) -> bool { return record_commit_batch_graph(rows, S, hbase, graph, err); },
+        [&](cudaGraph_t graph) { (void) cudaGraphDestroy(graph); },
+        [&](cudaGraphExec_t exec, cudaGraph_t graph) -> bool { return try_graph_exec_update(exec, graph); },
+        [&](cudaGraphExec_t exec) { (void) cudaGraphExecDestroy(exec); },
+        [&](cudaGraphExec_t& exec, cudaGraph_t graph) -> bool {
+            return instantiate_evicting(exec, graph, empty_keep, "verify: single-slot batch commit instantiate: ",
+                                        err, -1, 0, &skey);
+        },
+        [&]() { graphs_made_counter().fetch_add(1, std::memory_order_relaxed); },
+        [&](cudaGraphExec_t) {});
+    return res.ok;
 }
 
 // ---- STRATA_PIPED_MTP: commits after the verdict (see the header)
@@ -6148,7 +6272,8 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
     return true;
 }
 
-bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, std::string& err) {
+bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, std::string& err,
+                                 const strata::program::batch_direct_slot::SingleSlotGraphKey* keep_single) {
     evicted = false;
     auto old = exec_bm_.end();
     uint64_t oldest = UINT64_MAX;
@@ -6158,7 +6283,42 @@ bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, st
         const uint64_t t = u == bm_used_.end() ? 0 : u->second;
         if (t < oldest) { oldest = t; old = it; }
     }
-    if (old == exec_bm_.end()) return true;
+    if (old == exec_bm_.end()) {
+        bool have_victim = false;
+        strata::program::batch_direct_slot::SingleSlotGraphKey old_skey{};
+        uint64_t soldest = UINT64_MAX;
+        auto consider = [&](const strata::program::batch_direct_slot::SingleSlotGraphKey& k, cudaGraphExec_t ex) {
+            if (ex == nullptr) return;
+            if (keep_single != nullptr && k == *keep_single) return;
+            const auto u = single_slot_used_.find(k);
+            const uint64_t t = u == single_slot_used_.end() ? 0 : u->second;
+            if (!have_victim || t < soldest) {
+                soldest = t;
+                old_skey = k;
+                have_victim = true;
+            }
+        };
+        for (const auto& kv : single_slot_bm_) consider(kv.first, kv.second.exec);
+        for (const auto& kv : single_slot_commit_bm_) consider(kv.first, kv.second.exec);
+        if (!have_victim) return true;
+        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+            err = "verify: synchronizing before single-slot graph eviction failed";
+            return false;
+        }
+        auto sb = single_slot_bm_.find(old_skey);
+        if (sb != single_slot_bm_.end()) {
+            if (sb->second.exec) cudaGraphExecDestroy(sb->second.exec);
+            single_slot_bm_.erase(sb);
+        }
+        auto sc = single_slot_commit_bm_.find(old_skey);
+        if (sc != single_slot_commit_bm_.end()) {
+            if (sc->second.exec) cudaGraphExecDestroy(sc->second.exec);
+            single_slot_commit_bm_.erase(sc);
+        }
+        single_slot_used_.erase(old_skey);
+        evicted = true;
+        return true;
+    }
     if (cudaStreamSynchronize(cs_) != cudaSuccess) {
         err = "verify: synchronizing before batch graph eviction failed";
         return false;
@@ -6196,6 +6356,21 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
                 }
             launched_[s][t] = launched_nr_[s][t] = false;   // the next graph of that size is a cold first launch again
         }
+    for (auto& kv : single_slot_bm_) {
+        if (kv.second.exec != nullptr) {
+            (void) cudaGraphExecDestroy(kv.second.exec);
+            ++dropped;
+        }
+    }
+    single_slot_bm_.clear();
+    for (auto& kv : single_slot_commit_bm_) {
+        if (kv.second.exec != nullptr) {
+            (void) cudaGraphExecDestroy(kv.second.exec);
+            ++dropped;
+        }
+    }
+    single_slot_commit_bm_.clear();
+    single_slot_used_.clear();
     return true;
 }
 
@@ -6316,7 +6491,8 @@ void Verifier::apply_node_priorities(cudaGraph_t graph, int T) {
 }
 
 bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, const std::vector<int>& key,
-                                   const char* what, std::string& err, int keep_t, unsigned long long flags) {
+                                   const char* what, std::string& err, int keep_t, unsigned long long flags,
+                                   const strata::program::batch_direct_slot::SingleSlotGraphKey* keep_single) {
     // #997: every layout of active slots keeps its own graph pair (20-30 MiB each on an L40S), and with an expert cache
     // sized to the reserve the next window graph - a batch layout or a one-request window captured on first use - can
     // find no VRAM left: free the least recently used layouts until it fits (they are captured again when needed)
@@ -6329,7 +6505,7 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
     int freed = 0;
     for (bool evicted = true; ie == cudaErrorMemoryAllocation && evicted;) {
         (void) cudaGetLastError();
-        if (!evict_batch_graph(key, evicted, err)) return false;
+        if (!evict_batch_graph(key, evicted, err, keep_single)) return false;
         if (evicted) {
             ++freed;
             ie = cudaGraphInstantiate(&got, graph, flags);
@@ -6337,7 +6513,8 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
     }
     if (freed > 0)
         std::fprintf(stderr, "strata verify: no VRAM for a new window graph: freed the graphs of %d older batch slot "
-                             "layouts, %zu kept (a larger --vram-reserve-mib keeps more)\n", freed, exec_bm_.size());
+                             "layouts, %zu kept (a larger --vram-reserve-mib keeps more)\n", freed,
+                     exec_bm_.size() + single_slot_bm_.size());
     // #3702: a single-request window with nothing of a batch left to free: free the graphs of other window sizes
     int freed_sizes = 0;
     for (bool evicted = true; ie == cudaErrorMemoryAllocation && evicted && keep_t > 0;) {
@@ -6401,17 +6578,30 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             return false;
         }
     refresh_ar();
-    // --batch-mtp only (limit 0 = 0.1.39: no eviction): slot rotation creates new layouts; bound the captured graph
-    // pairs, evicting the least recently used layout.  Without a limit the same eviction frees VRAM for a capture.
-    const auto key = bkey(rows, S, hbase);
-    bool evicted = false;
-    if (batch_graph_limit_ > 0 && exec_bm_.find(key) == exec_bm_.end() && exec_bm_.size() >= batch_graph_limit_ &&
-        !evict_batch_graph(key, evicted, err))
-        return false;
-    bm_used_[key] = ++bm_tick_;
-    // (a pipelined window that commits after the verdict has its own commit graph: capture_deferred)
-    if (!capture_batch(rows, S, hbase, err) || (!staging_deferred_ && !capture_commit_batch(rows, S, hbase, err)))
-        return false;
+    // STRATA_BATCH_DIRECT_SLOT=1: O(1) single-slot reusable graph cache via cudaGraphExecUpdate.
+    const bool use_ss = use_single_slot_cache(rows, S);
+    if (use_ss) {
+        const auto skey = strata::program::batch_direct_slot::make_single_slot_graph_key(S, hbase, ar_off_);
+        single_slot_used_[skey] = ++bm_tick_;
+        if (!capture_batch_single_slot(rows, S, hbase, err) ||
+            (!staging_deferred_ && !capture_commit_batch_single_slot(rows, S, hbase, err)))
+            return false;
+        last_batch_single_slot_ = true;
+        last_batch_skey_ = skey;
+    } else {
+        // --batch-mtp only (limit 0 = 0.1.39: no eviction): slot rotation creates new layouts; bound the captured graph
+        // pairs, evicting the least recently used layout.  Without a limit the same eviction frees VRAM for a capture.
+        const auto key = bkey(rows, S, hbase);
+        bool evicted = false;
+        if (batch_graph_limit_ > 0 && exec_bm_.find(key) == exec_bm_.end() && exec_bm_.size() >= batch_graph_limit_ &&
+            !evict_batch_graph(key, evicted, err))
+            return false;
+        bm_used_[key] = ++bm_tick_;
+        // (a pipelined window that commits after the verdict has its own commit graph: capture_deferred)
+        if (!capture_batch(rows, S, hbase, err) || (!staging_deferred_ && !capture_commit_batch(rows, S, hbase, err)))
+            return false;
+        last_batch_single_slot_ = false;
+    }
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
     for (int t = 0; t < S; ++t) {
@@ -6510,7 +6700,10 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     const ModelGeometry& g = *g_;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;
-    const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, 0)], cs_);
+    cudaGraphExec_t batch_exec = last_batch_single_slot_
+        ? single_slot_bm_[last_batch_skey_].exec
+        : exec_bm_[bkey(rows, S, 0)];
+    const cudaError_t le = cudaGraphLaunch(batch_exec, cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
     volatile uint32_t* const seq = h_seq_;
@@ -6642,7 +6835,10 @@ bool Verifier::commit_slot_prefixes_async(const int* keep, std::string& err) {
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!batch_self_commits(last_rows_, S)) {
-        const cudaError_t le = cudaGraphLaunch(commit_bm_[bkey(last_rows_, S, row_base_)], cs_);
+        cudaGraphExec_t commit_exec = last_batch_single_slot_
+            ? single_slot_commit_bm_[last_batch_skey_].exec
+            : commit_bm_[bkey(last_rows_, S, row_base_)];
+        const cudaError_t le = cudaGraphLaunch(commit_exec, cs_);
         if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
         (void) cudaStreamQuery(cs_);
     }
@@ -6665,6 +6861,7 @@ bool Verifier::commit_slot_prefixes_wait(std::string& err) {
     (void) err;
     return true;
 #endif
+    if (!last_batch_ || last_t_ < 1) return next_ == nullptr || next_->commit_slot_prefixes_wait(err);
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
     if (!batch_self_commits(last_rows_, last_t_)) {
@@ -6747,6 +6944,104 @@ bool Verifier::sample_rows(int S, std::string& err) {
     err = "verify batch: sample_rows is the CUDA / HIP path";
     return false;
 #else
+    const bool measure = spec_measure_;
+    const int32_t* const sq = spec_q_;
+    const int snq = spec_nq_;
+    struct ClearSpecQ {
+        const int32_t*& q;
+        int& nq;
+        bool& meas;
+        ~ClearSpecQ() { q = nullptr; nq = 0; meas = false; }
+    } clear_spec{spec_q_, spec_nq_, spec_measure_};
+    // Single-slot contiguous window with probabilistic spec_q_ (STRATA_DF2_PROB=1 / STRATA_SPEC_PROB=1):
+    // mirror Verifier::run()'s exact rejection-sampling path (sample_tokens_spec / sample_tokens_proposal).
+    bool single_seq = S >= 1 && S <= strata::kernels::kVerifyMaxT &&
+                      strata::program::batch_direct_slot::is_single_slot_layout(last_rows_, S);
+    for (int t = 1; single_seq && t < S; ++t)
+        if (last_pos_b_[t] != last_pos_b_[0] + t) single_seq = false;
+    if (single_seq && (measure || (sq != nullptr && snq > 0 && S > 1))) {
+        strata::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[0]];
+        const bool sampled = !sp.greedy && sp.temperature > 0.0f;
+        if (sampled) {
+            ensure_full_logits(S, false);
+            ensure_head_logits(S);
+            sp.counter = (uint64_t) last_pos_b_[0];
+            const bool pen = sp.penalty_last_n > 0 &&
+                             (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+            const int32_t* hist = nullptr;
+            int hlen = 0;
+            if (!pen) {
+                sp.penalty_last_n = 0;
+            } else {
+                constexpr int kSlotHistMax = 4096;
+                std::vector<const int32_t*> tails(slots_.size(), nullptr);
+                std::vector<int64_t> n_tails(slots_.size(), 0);
+                for (size_t b = 0; b < slots_.size() && b < slot_tail_.size(); ++b) {
+                    tails[b] = slot_tail_[b].data();
+                    n_tails[b] = (int64_t) slot_tail_[b].size();
+                }
+                hlen = std::min(sp.penalty_last_n, kSlotHistMax);
+                const size_t need = (size_t) S * (size_t) hlen;
+                std::vector<int32_t> hrows(need, -1);
+                strata::kernels::slot_penalty_rows(last_rows_, last_tokens_, S, tails.data(), n_tails.data(), hlen, hrows.data());
+                const OnDevice on_hist(device_);
+                if (slot_hist_cap_ < need) {
+                    if (slot_hist_d_ != nullptr) cudaFree(slot_hist_d_);
+                    slot_hist_d_ = nullptr;
+                    if (cudaMalloc((void**) &slot_hist_d_, need * sizeof(int32_t)) != cudaSuccess) {
+                        err = "verify batch: the penalty-history allocation failed";
+                        return false;
+                    }
+                    slot_hist_cap_ = need;
+                }
+                if (cudaMemcpyAsync(slot_hist_d_, hrows.data(), need * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+                    err = "verify batch: the penalty-history copy failed";
+                    return false;
+                }
+                hist = slot_hist_d_;
+            }
+            bool judged = false;
+            if (d_spec_ == nullptr &&
+                cudaMalloc((void**) &d_spec_, (size_t) strata::kernels::kVerifyMaxT * (1 + strata::core::kSpecQStride) * sizeof(int32_t)) !=
+                    cudaSuccess) {
+                (void) cudaGetLastError();
+                d_spec_ = nullptr;
+            }
+            if (d_spec_ != nullptr) {
+                const int nq = measure ? snq : std::min(snq, S - 1);
+                int32_t* d_q = d_spec_ + strata::kernels::kVerifyMaxT;
+                if ((S == 1 || cudaMemcpyAsync(d_spec_, last_tokens_ + 1, (size_t) (S - 1) * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) ==
+                        cudaSuccess) &&
+                    (nq == 0 || cudaMemcpyAsync(d_q, sq, (size_t) nq * strata::core::kSpecQStride * sizeof(int32_t),
+                                                cudaMemcpyHostToDevice, cs_) == cudaSuccess))
+                    judged = measure
+                        ? strata::kernels::sample_tokens_proposal(head_logits_, S, (int) n_vocab_, hist, hlen, sp,
+                                                                  d_spec_, d_q, nq, m_out_, cs_)
+                        : strata::kernels::sample_tokens_spec(head_logits_, S, (int) n_vocab_, hist, hlen, sp,
+                                                              d_spec_, d_q, nq, m_out_, cs_);
+            }
+            if (measure && !judged) {
+                (void) cudaStreamSynchronize(cs_);
+                err = "verify batch: proposal sampler unavailable or allocation/copy/launch failed";
+                return false;
+            }
+            if (judged) {
+                ++spec_windows;
+                if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+                    err = "verify batch: the spec row sampling failed";
+                    return false;
+                }
+                if (measure) {
+                    for (int t = 0; t < S; ++t)
+                        if (((volatile int32_t*) h_out_)[t] == strata::core::proposal::kProposalSamplerErrorToken) {
+                            err = "verify batch: invalid proposal candidate or zero NULL residual";
+                            return false;
+                        }
+                }
+                return true;
+            }
+        }
+    }
     bool any = false;
     std::vector<int32_t> hrows;
     for (int t = 0; t < S; ++t) {
@@ -6757,6 +7052,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
         if (r < 0) return false;
         if (r == 0) continue;
         ensure_full_logits(S, false);
+        ensure_head_logits(S);
         strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, hist, hlen, sp, m_out_ + t, cs_);
         any = true;
     }
@@ -6773,9 +7069,16 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     for (int t = 0; t < S && t < strata::kernels::kVerifyMaxT; ++t) rows[t] = base + t;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, base, tokens, pos, err)) return false;
-    cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, base)], cs_);
-    if (le == cudaSuccess && !batch_self_commits(rows, S))   // (else the window has kept its rows itself)
-        le = cudaGraphLaunch(commit_bm_[bkey(rows, S, base)], cs_);   // right behind it: every row is kept
+    cudaGraphExec_t batch_exec = last_batch_single_slot_
+        ? single_slot_bm_[last_batch_skey_].exec
+        : exec_bm_[bkey(rows, S, base)];
+    cudaError_t le = cudaGraphLaunch(batch_exec, cs_);
+    if (le == cudaSuccess && !batch_self_commits(rows, S)) {   // (else the window has kept its rows itself)
+        cudaGraphExec_t commit_exec = last_batch_single_slot_
+            ? single_slot_commit_bm_[last_batch_skey_].exec
+            : commit_bm_[bkey(rows, S, base)];
+        le = cudaGraphLaunch(commit_exec, cs_);   // right behind it: every row is kept
+    }
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
     if (ple_stage())   // the host's side of the commit (the hash's last two tokens)

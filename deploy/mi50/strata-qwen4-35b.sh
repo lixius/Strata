@@ -12,6 +12,7 @@
 #    ./strata-qwen4-35b.sh --preset q5-prod -d                   # 线上生产固定档 (默认 MODEL=sc117: SC117/Qwen4-35B-A3B-abliterated UD-Q5_K_XL + q5-p2-512k + 0.0.0.0:8082 + 36G/8G/1024 会话缓存)
 #    ./strata-qwen4-35b.sh --preset q5-prod-i8 -d                # 生产 INT8 KV 评估档 (P=2×512K INT8 KV + 96K 驻显存窗, ~10.3 GiB 锁页内存, 独立 -kv-int8 SSD 分桶)
 #    ./strata-qwen4-35b.sh --preset q6-512k -d                   # UD-Q6_K_XL 单路最高精度档 (P=1×512K FP16 + 96K 零缺页驻显存窗, 40层全Q6_K专家100%驻显存, 余1,557 MiB, 复用现有Engram)
+#    ./strata-qwen4-35b.sh --preset q6-p2-512k -d                # UD-Q6_K_XL 双路并发最高精度档 (Stage Q4-20 解锁: P=2×512K FP16 + 48K/路零缺页驻显存窗, 40层全Q6_K专家100%驻显存, 余1,271 MiB, 仅20 GiB锁页内存)
 #    ./strata-qwen4-35b.sh --preset q6-512k-i8 -d                # UD-Q6_K_XL 单路超长上下文档 (P=1×512K INT8 KV + 192K 零缺页驻显存窗, 余1,491 MiB, 仅5.16 GiB锁页内存, 200K 99.64%命中)
 #    ./strata-qwen4-35b.sh --preset q5-prod --model huihui -d    # 线上切回 Huihui abliterated UD-Q5_K_XL (沿用独立 SSD 会话缓存)
 #    ./strata-qwen4-35b.sh --preset q5-prod --model official -d  # 线上切回原版 unsloth/Qwen4-35B-A3B-GGUF UD-Q5_K_XL (自动沿用原模型独立 SSD 会话缓存)
@@ -32,7 +33,7 @@
 #    ./strata-qwen4-35b.sh stop | restart | status | logs [engine] | build
 #
 #  常用环境变量覆盖:
-#    PRESET=q5-prod|q5-prod-i8|q6-512k|q6-512k-i8|q5-mtp|q5-256k|q5-512k|q5-1m|q4-mtp|q5-solo|q4-solo|q5-p2|q5-p2-512k|q4-p4|q5-p4|q4-p8
+#    PRESET=q5-prod|q5-prod-i8|q6-512k|q6-p2-512k|q6-512k-i8|q5-mtp|q5-256k|q5-512k|q5-1m|q4-mtp|q5-solo|q4-solo|q5-p2|q5-p2-512k|q4-p4|q5-p4|q4-p8
 #    MODEL=sc117|huihui|official (也可传 --model sc117|abliterated|huihui|official; 所有 q5-*/q6-* 预设默认 sc117, q4-* 默认 official;
 #                                 sc117/huihui 均复用现有逐字节一致的 BF16/Q8_0 Engram/分片2/MTP/DFlash2/Vision, 仅切换分片1与独立 pack/SSD缓存目录)
 #    CTX=65536|262144|524288|1048576  KV_TYPE=fp16|int8|k8t4  KV_RESIDENT=0|49152 (0=全显存, >0=流式KV驻显存窗; Stage Q4-13 Dense Slab 省 572 MiB 后 P=2 默认升级至 49152/48K)
@@ -283,6 +284,27 @@ case "$PRESET" in
     [[ "$CONV_CACHE_MIN_FREE_MIB_SET" == "0" ]] && CONV_CACHE_MIN_FREE_MIB=8192
     [[ "$CONV_CACHE_MIN_TOKENS_SET" == "0" ]] && CONV_CACHE_MIN_TOKENS=1024
     ;;
+  q6-p2-512k|q6-p2)
+    [[ "$MODEL_SET" == "0" ]] && MODEL="sc117"
+    [[ "$QUANT_SET" == "0" ]] && QUANT="q6_k_xl"
+    [[ "$PARALLEL_SET" == "0" ]] && PARALLEL=2
+    [[ "$KV_TYPE_SET" == "0" ]] && KV_TYPE="fp16"
+    [[ "$KV_RESIDENT_SET" == "0" ]] && KV_RESIDENT=49152
+    [[ "$CTX_SET" == "0" ]] && CTX=524288
+    [[ "$USE_MTP_SET" == "0" ]] && USE_MTP=1
+    [[ "$SPEC_SET" == "0" ]] && SPEC=8
+    [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
+    DF2_DEFAULT_SPEC=8
+    [[ "$HOST_SET" == "0" ]] && HOST="0.0.0.0"
+    [[ "$PORT_SET" == "0" ]] && PORT="8082"
+    [[ "$CONV_CACHE_MIN_FREE_MIB_SET" == "0" ]] && CONV_CACHE_MIN_FREE_MIB=8192
+    [[ "$CONV_CACHE_MIN_TOKENS_SET" == "0" ]] && CONV_CACHE_MIN_TOKENS=1024
+    : "${STRATA_BATCH_DIRECT_SLOT:=1}"
+    : "${STRATA_E12_DECODE:=2}"
+    : "${STRATA_E12_DECODE_HOST_FP32:=1}"
+    : "${STRATA_PF_ALIAS:=1}"
+    : "${STRATA_TILECERT_QSA:=1}"
+    ;;
   q6-512k-i8|q6-i8)
     [[ "$MODEL_SET" == "0" ]] && MODEL="sc117"
     [[ "$QUANT_SET" == "0" ]] && QUANT="q6_k_xl"
@@ -332,7 +354,7 @@ case "$PRESET" in
     [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
     ;;
   *)
-    echo "Unknown PRESET: $PRESET (valid: q5-prod, q5-prod-i8, q6-512k, q6-512k-i8, q5-mtp, q5-256k, q5-512k, q5-1m, q4-mtp, q5-solo, q4-solo, q5-p2, q5-p2-512k, q4-p4, q5-p4, q4-p8)" >&2
+    echo "Unknown PRESET: $PRESET (valid: q5-prod, q5-prod-i8, q6-512k, q6-p2-512k, q6-512k-i8, q5-mtp, q5-256k, q5-512k, q5-1m, q4-mtp, q5-solo, q4-solo, q5-p2, q5-p2-512k, q4-p4, q5-p4, q4-p8)" >&2
     exit 1 ;;
 esac
 
@@ -1062,6 +1084,7 @@ for _k, _v in [
     ("STRATA_E12_DECODE_MIN_BLOCKS", "${STRATA_E12_DECODE_MIN_BLOCKS:-}"),
     ("STRATA_PF_ALIAS", "${STRATA_PF_ALIAS:-}"),
     ("STRATA_TILECERT_QSA", "${STRATA_TILECERT_QSA:-}"),
+    ("STRATA_BATCH_DIRECT_SLOT", "${STRATA_BATCH_DIRECT_SLOT:-}"),
 ]:
     if _v:
         env[_k] = _v

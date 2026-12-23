@@ -111,6 +111,15 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     return align_up(n, SESSION_STATE_ALIGN) + 4096;
 }
 
+uint64_t session_kv_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo, int64_t layer_hi) {
+    if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
+    if (layer_lo < 0) layer_lo = 0;
+    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+    const int64_t q_n_range = layer_hi / I - layer_lo / I;
+    const int64_t q_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0);
+    return q_alloc > 0 ? (uint64_t) q_alloc * qsa_state_host_bytes(g, max_cells) : 0;
+}
+
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
                       int64_t layer_lo, int64_t layer_hi) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
@@ -164,7 +173,74 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // `session_zero`; it survives every token, which is the whole point of a conv history.
     s.ple_hist = (float*) take(ple_hist_bytes());
     s.R = s.block.R;
+    s.meta_only = false;
     return used;
+}
+
+bool session_init_meta(const ModelGeometry& g, int64_t max_cells, int64_t k, SessionState& s,
+                       const SessionState& prototype, int64_t layer_lo, int64_t layer_hi) {
+    if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
+    if (layer_lo < 0) layer_lo = 0;
+    if (prototype.meta_only || prototype.layer_lo != layer_lo || prototype.layer_hi != layer_hi ||
+        prototype.max_cells != max_cells || prototype.k != k) {
+        return false;
+    }
+    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+    const int64_t q_n_range = layer_hi / I - layer_lo / I;
+    const int64_t q_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0);
+    const int64_t g_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
+    const int64_t q_ord0 = layer_lo / I;
+    const int64_t g_ord0 = layer_lo - layer_lo / I;
+    if (prototype.qsa_ord0 != q_ord0 || prototype.qsa_alloc != q_alloc ||
+        prototype.gdn_ord0 != g_ord0 || prototype.gdn_alloc != g_alloc) {
+        return false;
+    }
+    if (q_alloc > 0 && prototype.qsa_states == nullptr) return false;
+
+    s.max_cells = max_cells;
+    s.k = k;
+    s.layer_lo = layer_lo;
+    s.layer_hi = layer_hi;
+    s.qsa_ord0 = q_ord0;
+    s.qsa_alloc = q_alloc;
+    s.gdn_ord0 = g_ord0;
+    s.gdn_alloc = g_alloc;
+
+    s.gdn = GdnBuffers{};
+    s.gdn_state = nullptr;
+    s.qsa_state_arena = nullptr;
+    s.qsa_buf_arena = nullptr;
+    s.qsa_bufs = QsaBuffers{};
+    s.moe_arena = nullptr;
+    s.moe = MoEBuffers{};
+    s.block_arena = nullptr;
+    s.block = BlockBuffers{};
+    s.ple_hist = nullptr;
+    s.R = nullptr;
+
+    delete[] s.qsa_states;
+    const int64_t qsa_arr_n = std::max<int64_t>(g.n_qsa_layers(), s.qsa_ord0 + s.qsa_alloc);
+    s.qsa_states = qsa_arr_n > 0 ? new QsaState[(size_t) qsa_arr_n]() : nullptr;
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        const QsaState& src = prototype.qsa_states[s.qsa_ord0 + j];
+        QsaState& dst = s.qsa_states[s.qsa_ord0 + j];
+        dst.max_cells = src.max_cells;
+        dst.n_pages = src.n_pages;
+        dst.n_slots = src.n_slots;
+        dst.kv_mode = src.kv_mode;
+        dst.kv_int8 = src.kv_int8;
+        dst.kv_q4 = src.kv_q4;
+        dst.kv_hybrid = src.kv_hybrid;
+        dst.kv_turbo4 = src.kv_turbo4;
+        dst.kv_rot = src.kv_rot;
+        dst.idx_pooled_rows = src.idx_pooled_rows;
+        dst.cos_tab = src.cos_tab;
+        dst.sin_tab = src.sin_tab;
+        dst.owns_rope = false;
+        dst.kv_elastic = -1;
+    }
+    s.meta_only = true;
+    return true;
 }
 
 void session_release(SessionState& s) {
@@ -175,6 +251,11 @@ void session_release(SessionState& s) {
             qst.owns_rope = false;
         }
         qsa_kv_host_release(qst);
+    }
+    if (s.meta_only) {
+        delete[] s.qsa_states;
+        s.qsa_states = nullptr;
+        s.meta_only = false;
     }
 }
 
@@ -187,6 +268,10 @@ namespace strata::core {
 #endif
 
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {
+    if (s.meta_only) {
+        std::fprintf(stderr, "session_zero: cannot zero a metadata-only SessionState\n");
+        std::abort();
+    }
 #if defined(STRATA_GPU_METAL)
     // the running state lives in the Metal decode window; the session's own device buffers are not read there
     (void) g; (void) R_init; (void) stream;
