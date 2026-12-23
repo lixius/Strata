@@ -74,6 +74,8 @@
 #endif
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/e12_decode_contract.hpp"
+#include "strata/kernels/tilecert_qsa_contract.hpp"
+#include "strata/core/pf_alias.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
@@ -1105,7 +1107,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 
     const strata::kernels::QsaShapes s = shapes_of(g);
     cap_ = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
-    max_blocks_ = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
+    static const bool tc3_on = [] {
+        const char* v = std::getenv("STRATA_TILECERT_QSA");
+        return v != nullptr && strata::kernels::tilecert_qsa::parse_mode(v) == 1;
+    }();
+    max_blocks_ = strata::kernels::tilecert_qsa::align_max_blocks(
+        ss.qsa_states[ss.qsa_primary()].max_cells, s.idx_block, tc3_on);
     attn_scratch_floats_ = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(cap_, s);
 
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
@@ -1339,7 +1346,32 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 #endif
     // [/Q4-13 P1: Early KV Prefetch]
     // ---- the device arena: the same sequence counted, then carved
+    const bool pf_alias_v = strata::core::pf_alias_enabled();
+    const bool head_union = strata::core::pf_alias_verify_head_union(pf_alias_v);
     auto carve = [&](Bump& b) {
+        auto carve_layer_scratch = [&](Bump& ls) {
+            y_ = ls.take<float>(T * ZV);
+            qfull_ = ls.take<float>(T * NH * 2 * HD); qcur_ = ls.take<float>(T * NH * HD);
+            kcur_ = ls.take<float>(T * NKV * HD); vcur_ = ls.take<float>(T * NKV * HD);
+            qidx_ = ls.take<float>(T * IQ * ID);
+            scores_ = ls.take<float>(T * (uint64_t) max_blocks_); sel_ = ls.take<int32_t>(T * (uint64_t) cap_);
+            if (select_long_on() && strata::kernels::qsa_topk_multi_scratch_ints(T) > 0)   // STRATA_SELECT_LONG only
+                topk_scratch_ = ls.take<int32_t>((uint64_t) strata::kernels::qsa_topk_multi_scratch_ints(T));
+            attn_ = ls.take<float>(T * NH * HD); attn32_ = ls.take<float>(T * NH * HD);
+            attn_scratch_ = ls.take<float>(T * (uint64_t) attn_scratch_floats_);
+            logits_ = ls.take<float>(T * (uint64_t) g.n_expert); w_ = ls.take<float>(T * K); ids_ = ls.take<int32_t>(T * K);
+            shared_ = ls.take<float>(T * N); parts_ = ls.take<float>(T * K * N); hit_out_ = ls.take<float>(T * K * N);
+            hit_slot_ = ls.take<int32_t>(T * K); hit_dst_ = ls.take<int32_t>(T * K); hit_count_ = ls.take<int32_t>(4);
+            hit_xq_ = ls.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = ls.take<float>(T * (N / 32));
+            nat_xq_ = ls.take<uint8_t>(T * (N / 32) * 36);
+            nat_xr_ = had_gu_any ? ls.take<float>(T * N) : nullptr;
+            hit_scratch_ = ls.take<uint8_t>(std::max<uint64_t>(
+                strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff),
+                strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff)));
+            sh_bf16_ = ls.take<uint16_t>(T * N); sh_gate_ = ls.take<float>(T * (uint64_t) g.n_ff);
+            sh_up_ = ls.take<float>(T * (uint64_t) g.n_ff); sh_g_ = ls.take<float>(T + 4);
+            ple_key_ = ls.take<float>(T * (uint64_t) strata::kernels::NG_HC_DIM); ple_val_ = ls.take<float>(T * N);
+        };
         tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(T * strata::kernels::kStepCount);
         pos_ = b.take<int32_t>(T * (NH + NKV + IQ)); commit_ = b.take<int32_t>(2 + T);
         ple_ = b.take<float>(T * N); emb_ = b.take<float>(T * N); R_ = b.take<float>(T * HC * N);
@@ -1353,13 +1385,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         xil_ = b.take<uint8_t>(strata::kernels::native_q8_1_il_bytes(max_in, std::max(4, qcols)));   // 147-verify: 5-8 columns too
         qkv_L_ = b.take<float>(nG * T * C); h_L_ = b.take<float>(nG * T * C);
         gate_L_ = b.take<float>(nG * T * HV); beta_L_ = b.take<float>(nG * T * HV);
-        z_ = b.take<float>(T * ZV); y_ = b.take<float>(T * ZV); y_dummy_ = b.take<float>(T * ZV);
-        qfull_ = b.take<float>(T * NH * 2 * HD); qcur_ = b.take<float>(T * NH * HD);
-        kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
-        idx_raw_L_ = b.take<float>(nQ * T * ID); qidx_ = b.take<float>(T * IQ * ID);
-        scores_ = b.take<float>(T * (uint64_t) max_blocks_); sel_ = b.take<int32_t>(T * (uint64_t) cap_);
-        if (select_long_on() && strata::kernels::qsa_topk_multi_scratch_ints(T) > 0)   // STRATA_SELECT_LONG only
-            topk_scratch_ = b.take<int32_t>((uint64_t) strata::kernels::qsa_topk_multi_scratch_ints(T));
+        z_ = b.take<float>(T * ZV); y_dummy_ = b.take<float>(T * ZV);
+        idx_raw_L_ = b.take<float>(nQ * T * ID);
         // [Q4-13 P1: Early KV Prefetch] pre-allocated in arena_ (ZERO allocs during HIP/CUDA graph capture)
         if (kv_pf_on_) {
             const uint64_t pf_in_cap = (kv_pf_rows_ > 0) ? std::min<uint64_t>(T, (uint64_t) kv_pf_rows_) : T;
@@ -1377,34 +1404,39 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             pf_sel_    = b.take<int32_t>(pf_sc_cap * (uint64_t) cap_);
         }
         // [/Q4-13 P1: Early KV Prefetch]
-        attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
-        attn_scratch_ = b.take<float>(T * (uint64_t) attn_scratch_floats_);
         tail_snap_ = b.take<float>(nQ * TS);
-        logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
-        shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
-        hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
-        staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * strata::kernels::cpu::expert_layout().max_blob);
-        hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
-        nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
-        nat_xr_ = had_gu_any ? b.take<float>(T * N) : nullptr;
-        hit_scratch_ = b.take<uint8_t>(std::max<uint64_t>(
-            strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff),
-            strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff)));
+        staging_ = b.take<uint8_t>(strata::core::pf_alias_verify_staging_bytes((uint64_t) kStagingBlobs, strata::kernels::cpu::expert_layout().max_blob));
         head_mixed_ = b.take<float>(T * N); head_inj_ = b.take<float>(HC);
-        sh_bf16_ = b.take<uint16_t>(T * N); sh_gate_ = b.take<float>(T * (uint64_t) g.n_ff);
-        sh_up_ = b.take<float>(T * (uint64_t) g.n_ff); sh_g_ = b.take<float>(T + 4);
-        head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
         arg_scratch_ = b.take<uint8_t>(strata::kernels::argmax_rows_scratch_bytes((int) T));
         one_ = b.take<int32_t>(4);
         hist_snap_ = b.take<float>(T * HS);
-        ple_key_ = b.take<float>(T * (uint64_t) strata::kernels::NG_HC_DIM); ple_val_ = b.take<float>(T * N);
+        if (head_union) {
+            // STRATA_PF_ALIAS=1: union non-commit per-layer scratch against head_logits_.
+            // All commit-live buffers (qkv_L_, h_L_, gate_L_, beta_L_, idx_raw_L_, tail_snap_, hist_snap_,
+            // y_dummy_, z_, commit_) and all final-head inputs stay strictly outside this region.
+            Bump cnt_a;
+            carve_layer_scratch(cnt_a);
+            const uint64_t hl_bytes = T * (uint64_t) n_vocab_ * sizeof(float);
+            const uint64_t u_bytes = strata::core::pf_alias_verify_union_bytes(cnt_a.used, hl_bytes);
+            uint8_t* u_base = b.take<uint8_t>(u_bytes);
+            Bump ba{u_base, 0};
+            carve_layer_scratch(ba);
+            head_logits_ = reinterpret_cast<float*>(u_base);
+        } else {
+            carve_layer_scratch(b);
+            head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
+        }
     };
     Bump count;
     carve(count);
     if (cudaMalloc(&arena_, count.used) != cudaSuccess) {
         err = "verify: the device arena (" + std::to_string(count.used >> 20) + " MiB) does not fit";
         return false;
+    }
+    if (pf_alias_v) {
+        std::fprintf(stderr, "strata verify: STRATA_PF_ALIAS=1 on (head_union=%d, arena=%.1f MiB)\n",
+                     (int) head_union, (double) count.used / 1048576.0);
     }
     cudaMemset(arena_, 0, count.used);
     if (hflag_out_d_ != nullptr && hcount_d_ == nullptr) {   // the overlapped split's hand-off counter

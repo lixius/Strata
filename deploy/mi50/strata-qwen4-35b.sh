@@ -1060,6 +1060,8 @@ for _k, _v in [
     ("STRATA_E12_DECODE", "${STRATA_E12_DECODE:-}"),
     ("STRATA_E12_DECODE_HOST_FP32", "${STRATA_E12_DECODE_HOST_FP32:-}"),
     ("STRATA_E12_DECODE_MIN_BLOCKS", "${STRATA_E12_DECODE_MIN_BLOCKS:-}"),
+    ("STRATA_PF_ALIAS", "${STRATA_PF_ALIAS:-}"),
+    ("STRATA_TILECERT_QSA", "${STRATA_TILECERT_QSA:-}"),
 ]:
     if _v:
         env[_k] = _v
