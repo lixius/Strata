@@ -86,6 +86,9 @@ struct SessionState {
     /// `session_capture`/`session_loop`/`session_token` need no new parameter to reach it.  A `PleRun` whose
     /// `ready()` is false is skipped, which is what every caller had before LEDGER L123.
     PleRun ple;
+    /// True when initialized by `session_init_meta` (STRATA_BATCH_DIRECT_SLOT=1): carries geometry/KV metadata
+    /// and non-owning RoPE pointers copied from a real batch slot, with zero owned device KV/GDN/scratch buffers.
+    bool meta_only = false;
 };
 
 /// Bytes for a whole session at `max_cells` of context.  Every layer's state is sized at once, because P2.T10
@@ -97,9 +100,15 @@ struct SessionState {
 /// a candidate range before anything is allocated, which is how the layer-split search prices a placement.
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
                        int64_t layer_hi = -1);
+/// Analytic pinned host KV bytes `session_init` will allocate for layers `[layer_lo, layer_hi)` (0 when resident in VRAM).
+uint64_t session_kv_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo = 0, int64_t layer_hi = -1);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
                       int64_t layer_lo = 0, int64_t layer_hi = -1);
+/// Initializes a metadata-only SessionState template from an existing batch-slot `prototype` with ZERO device
+/// KV/GDN/scratch allocations and ZERO RoPE/E12 ownership (`owns_rope = false`), for STRATA_BATCH_DIRECT_SLOT=1.
+bool session_init_meta(const ModelGeometry& g, int64_t max_cells, int64_t k, SessionState& s,
+                       const SessionState& prototype, int64_t layer_lo = 0, int64_t layer_hi = -1);
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the
 /// rope kernels' registered angle table, #280), so a later session never rotates by freed memory.
 void session_release(SessionState& s);
@@ -223,6 +232,8 @@ struct SessionGraphs {
     ///
     /// Cumulative, like `ms_to_ring`; divide by `calls_total * n_layers`.
     double ms_host = 0;
+    int e12_scratch_dev = -1;
+    void* e12_scratch_tag = nullptr;
 };
 
 /// Captures all 48 layer graphs.  Idempotent: a second call is a no-op.
@@ -406,6 +417,8 @@ struct TokenGraph {
     double ms_wait = 0;              ///< host waiting for rings (the GPU is running)
     double ms_pool = 0;              ///< host inside the pool
     int64_t flushes = 0;             ///< cudaStreamQuery calls made because a ring was slow to appear
+    int e12_scratch_dev = -1;
+    void* e12_scratch_tag = nullptr;
 };
 
 /// Plan v0.3 P4: the VRAM expert tier inside the token graph.  Residency is STATIC during a token (a

@@ -34,6 +34,7 @@
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/qsa_select.hpp"
+#include "strata/kernels/e12_decode_contract.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
@@ -871,6 +872,51 @@ int64_t qsa_kv_resident_min() {
 }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
+uint64_t qsa_state_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t ring_cells) {
+    const QsaShapes s = qsa_shapes(g);
+    const KvPlan p = kv_plan(s, max_cells, ring_cells);
+    if (p.mode == 0) return 0;
+    const bool hybrid = g_kv_hybrid && ring_cells <= 0;
+    const bool turbo4 = g_kv_turbo4 && ring_cells <= 0;
+    const int fmt = hybrid ? (turbo4 ? strata::kernels::kKvHybridTurbo : strata::kernels::kKvHybrid)
+                  : turbo4 ? strata::kernels::kKvTurbo4
+                  : g_kv_q4 ? strata::kernels::kKvQ4
+                  : g_kv_int8 ? strata::kernels::kKvInt8
+                              : strata::kernels::kKvF16;
+    return (uint64_t) p.pages * strata::kernels::kv_block_bytes(s, fmt) + 4 * 256;
+}
+
+static thread_local bool g_e12_batch_slot_scope = false;
+
+void qsa_set_e12_batch_slot_scope(bool enabled) {
+    g_e12_batch_slot_scope = enabled;
+}
+
+static bool e12_decode_state_enabled(int64_t pooled_rows, int64_t idx_dim, int64_t ring_cells) {
+    return strata::kernels::e12_decode::e12_decode_enabled() &&
+           strata::kernels::native_qsa_indexer_enabled() &&
+           ring_cells == 0 &&
+           pooled_rows > 2 &&
+           idx_dim == strata::kernels::e12_decode::kIdxDim;
+}
+
+void qsa_kv_host_release(QsaState& st) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    if (st.idx_pooled_q8 != nullptr || st.idx_pooled_host_cpu != nullptr) {
+        strata::kernels::e12_decode_unregister_pooled(st.idx_pooled);
+    }
+    if (st.idx_pooled_host_cpu != nullptr) {
+        strata::core::host_free_guarded(st.idx_pooled_host_cpu);
+        st.idx_pooled_host_cpu = nullptr;
+        st.idx_pooled = nullptr;
+        st.idx_pooled_allocation = nullptr;
+        st.idx_pooled_allocation_bytes = 0;
+    }
+#endif
+    st.idx_pooled_q8 = nullptr;
+    st.idx_pooled_q8_meta = nullptr;
+}
+
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
@@ -882,7 +928,15 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     if (p.mode == 1) n += strata::kernels::kv_stream_map_bytes(p.slots) + 6 * 16;   // the residency map
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
     n += (uint64_t) s.idx_dim * 4;                                             // dead
-    n += (uint64_t) p.pooled_rows * s.idx_dim * 4;                             // pooled
+    const bool e12_on = e12_decode_state_enabled(p.pooled_rows, s.idx_dim, ring_cells);
+    const int e12_mode = strata::kernels::e12_decode::e12_decode_mode();
+    const bool e12_host = e12_on && strata::kernels::e12_decode::e12_decode_host_fp32_for_session(g_e12_batch_slot_scope);
+    if (!e12_host) n += (uint64_t) p.pooled_rows * s.idx_dim * 4;              // pooled
+    if (e12_on) {
+        const uint64_t row_b = (uint64_t) strata::kernels::e12_decode::e12_decode_shadow_row_bytes(e12_mode);
+        n += (uint64_t) p.pooled_rows * row_b + 128;                           // idx_pooled_q8 (128B aligned)
+        n += (uint64_t) p.pooled_rows * sizeof(uint32_t) + 16;                 // idx_pooled_q8_meta
+    }
     n += 16;                                                                   // block_pos
     if (with_rope) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;          // cos + sin tables
     n += strata::kernels::qsa_step_bytes() + 16;                               // counts and aligned attention status
@@ -984,10 +1038,38 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
     st.idx_pooled_rows = p.pooled_rows;
-    const uint64_t idx_pooled_begin = c.used;
-    st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
-    st.idx_pooled_allocation = st.idx_pooled;
-    st.idx_pooled_allocation_bytes = (size_t) (c.used - idx_pooled_begin);
+    st.idx_pooled_q8 = nullptr;
+    st.idx_pooled_q8_meta = nullptr;
+    st.idx_pooled_host_cpu = nullptr;
+    const bool e12_on = e12_decode_state_enabled(p.pooled_rows, s.idx_dim, ring_cells);
+    const int e12_mode = strata::kernels::e12_decode::e12_decode_mode();
+    const bool e12_host = e12_on && strata::kernels::e12_decode::e12_decode_host_fp32_for_session(g_e12_batch_slot_scope);
+    if (e12_host) {
+        const size_t pooled_bytes = (size_t) ((uint64_t) p.pooled_rows * (uint64_t) s.idx_dim * sizeof(float));
+        void* h_pooled = nullptr;
+        void* d_pooled = nullptr;
+        if (strata::core::host_alloc_guarded(&h_pooled, pooled_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostGetDevicePointer(&d_pooled, h_pooled, 0) != cudaSuccess) {
+            if (h_pooled != nullptr) strata::core::host_free_guarded(h_pooled);
+            return 0;
+        }
+        st.idx_pooled_host_cpu = static_cast<float*>(h_pooled);
+        st.idx_pooled = static_cast<float*>(d_pooled);
+        st.idx_pooled_allocation = st.idx_pooled;
+        st.idx_pooled_allocation_bytes = pooled_bytes;
+    } else {
+        const uint64_t idx_pooled_begin = c.used;
+        st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
+        st.idx_pooled_allocation = st.idx_pooled;
+        st.idx_pooled_allocation_bytes = (size_t) (c.used - idx_pooled_begin);
+    }
+    if (e12_on) {
+        const uintptr_t cur_addr = reinterpret_cast<uintptr_t>(c.p + c.used);
+        c.used += static_cast<uint64_t>((128u - (cur_addr & 127u)) & 127u);
+        const uint64_t row_b = (uint64_t) strata::kernels::e12_decode::e12_decode_shadow_row_bytes(e12_mode);
+        st.idx_pooled_q8 = c.take<int8_t>((uint64_t) p.pooled_rows * row_b);
+        st.idx_pooled_q8_meta = c.take<uint32_t>((uint64_t) p.pooled_rows);
+    }
     st.idx_block_pos = c.take<int32_t>(1);
     if (share_rope != nullptr) {
         st.cos_tab = share_rope->cos_tab;
@@ -1000,10 +1082,22 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.attention_status = c.take<int32_t>(1);
     st.pos_dev = c.take<int32_t>((uint64_t) s.n_head);
     // the pinned staging the uploads copy FROM - see the note on `host_step` in the header
+    auto cleanup_e12_on_fail = [&]() {
+        if (st.idx_pooled_host_cpu != nullptr) {
+            strata::core::host_free_guarded(st.idx_pooled_host_cpu);
+            st.idx_pooled_host_cpu = nullptr;
+            st.idx_pooled = nullptr;
+            st.idx_pooled_allocation = nullptr;
+            st.idx_pooled_allocation_bytes = 0;
+        }
+        st.idx_pooled_q8 = nullptr;
+        st.idx_pooled_q8_meta = nullptr;
+    };
     if (strata::core::host_alloc_guarded((void**) &st.host_step, strata::kernels::qsa_step_bytes() + sizeof(int32_t),
                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
         strata::core::host_alloc_guarded((void**) &st.host_pos, (size_t) s.n_head * 4, cudaHostAllocMapped | cudaHostAllocPortable) !=
             cudaSuccess) {
+        cleanup_e12_on_fail();
         return 0;   // the caller sees a zero byte count; a half-built state is worse than none
     }
     st.host_step[strata::kernels::kStepCount] = 0;
@@ -1024,6 +1118,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                                  "(%.2f GiB pinned so far): RAM or the driver refused to pin it - lower the context, "
                                  "or run without --kv-resident\n", (double) bytes / 1073741824.0,
                                  (double) g_kv_host_bytes / 1073741824.0);
+            cleanup_e12_on_fail();
             return 0;
         }
         g_kv_host_bytes += bytes;
@@ -1074,6 +1169,21 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     } else {
         strata::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    if (e12_on) {
+        strata::kernels::e12_decode_register_pooled(st.idx_pooled, st.idx_pooled_q8, st.idx_pooled_q8_meta,
+                                                    p.pooled_rows, e12_host);
+        static std::atomic<bool> e12_logged{false};
+        if (!e12_logged.exchange(true, std::memory_order_relaxed)) {
+            const bool is_fp16 = (e12_mode == strata::kernels::e12_decode::kE12ModeFp16);
+            std::fprintf(stderr, "strata: STRATA_E12_DECODE=%d: split-plane %s decode QSA shadow enabled "
+                                 "(HOST_FP32=%d, min_blocks=%lld)\n",
+                         e12_mode, is_fp16 ? "260 B/blk FP16" : "132 B/blk INT8",
+                         strata::kernels::e12_decode::e12_decode_host_fp32_mode(),
+                         (long long) strata::kernels::e12_decode::e12_decode_min_blocks());
+        }
+    }
+#endif
     cudaDeviceSynchronize();
     return c.used;
 }
@@ -1113,7 +1223,20 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     }
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
-    cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
+    if (st.idx_pooled_host_cpu != nullptr) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+        strata::kernels::e12_decode_zero_pooled(st.idx_pooled, st.idx_pooled_q8, st.idx_pooled_q8_meta,
+                                                st.idx_pooled_rows, stream);
+#endif
+    } else {
+        cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
+        if (st.idx_pooled_q8 != nullptr && st.idx_pooled_q8_meta != nullptr) {
+            const size_t e12_row_b = strata::kernels::e12_decode::e12_decode_shadow_row_bytes(
+                strata::kernels::e12_decode::e12_decode_mode());
+            cudaMemsetAsync(st.idx_pooled_q8, 0, (size_t) st.idx_pooled_rows * e12_row_b, cs);
+            cudaMemsetAsync(st.idx_pooled_q8_meta, 0, (size_t) st.idx_pooled_rows * sizeof(uint32_t), cs);
+        }
+    }
 }
 
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {

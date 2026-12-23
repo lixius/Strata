@@ -1,0 +1,574 @@
+{
+  "q5_p2_base": {
+    "arm": "q5_p2_base",
+    "startup": {
+      "vram_free_mib": 1011,
+      "borrowed_slots": 4340,
+      "borrowed_gib": 9.84,
+      "experts_resident": "10240 of 10240",
+      "slot_gib_each": 1.77,
+      "bds_line": "",
+      "e12_line": "",
+      "pf_alias_verify": "",
+      "kv_stream_last": "",
+      "kv_stream_after": "strata serve: KV streaming: 100.00% of 34760 block reads hit VRAM, 0 misses (0.0 MiB read from RAM)"
+    },
+    "suites": {
+      "short24": {
+        "label": "q5_p2_base_short24",
+        "reqs": 24,
+        "tok": 6144,
+        "ms": 30435,
+        "acc": 3645,
+        "att": 6379,
+        "rnd": 2499,
+        "tok_s": 201.87,
+        "ms_rnd": 12.179,
+        "acc_pct": 57.14,
+        "pp_tok_s": 0.0
+      },
+      "long8": {
+        "label": "q5_p2_base_long8",
+        "reqs": 8,
+        "tok": 2048,
+        "ms": 10262,
+        "acc": 1272,
+        "att": 2126,
+        "rnd": 776,
+        "tok_s": 199.57,
+        "ms_rnd": 13.224,
+        "acc_pct": 59.83,
+        "pp_tok_s": 2546.3
+      },
+      "suite7": {
+        "label": "q5_p2_base_suite7",
+        "reqs": 7,
+        "tok": 3306,
+        "ms": 12463,
+        "acc": 2429,
+        "att": 3567,
+        "rnd": 877,
+        "tok_s": 265.27,
+        "ms_rnd": 14.211,
+        "acc_pct": 68.1,
+        "pp_tok_s": 2571.7
+      },
+      "conc_p2": {
+        "label": "q5_p2_base_conc_p2",
+        "reqs": 2,
+        "tok": 65,
+        "ms": 424,
+        "acc": 28,
+        "att": 67,
+        "rnd": 37,
+        "tok_s": 153.3,
+        "ms_rnd": 11.459,
+        "acc_pct": 41.79,
+        "pp_tok_s": 0.0,
+        "conc": {
+          "tag": "q5_p2_base_conc_p2",
+          "pairs": 4,
+          "total_tokens": 2048,
+          "total_wall_s": 10.1182,
+          "agg_tok_s": 202.41,
+          "per_stream_tok_s": 101.2,
+          "runs": [
+            {
+              "pair": 0,
+              "wall": 2.5005,
+              "agg_tok_s": 204.76,
+              "a": {
+                "tok": 256,
+                "ptok": 39,
+                "dt": 2.4301
+              },
+              "b": {
+                "tok": 256,
+                "ptok": 39,
+                "dt": 2.4998
+              }
+            },
+            {
+              "pair": 1,
+              "wall": 2.1534,
+              "agg_tok_s": 237.77,
+              "a": {
+                "tok": 256,
+                "ptok": 42,
+                "dt": 1.8728
+              },
+              "b": {
+                "tok": 256,
+                "ptok": 43,
+                "dt": 2.1526
+              }
+            },
+            {
+              "pair": 2,
+              "wall": 2.6075,
+              "agg_tok_s": 196.36,
+              "a": {
+                "tok": 256,
+                "ptok": 40,
+                "dt": 2.607
+              },
+              "b": {
+                "tok": 256,
+                "ptok": 35,
+                "dt": 2.6068
+              }
+            },
+            {
+              "pair": 3,
+              "wall": 2.8568,
+              "agg_tok_s": 179.22,
+              "a": {
+                "tok": 256,
+                "ptok": 43,
+                "dt": 2.6052
+              },
+              "b": {
+                "tok": 256,
+                "ptok": 44,
+                "dt": 2.8561
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
+  "q5_p2_new_off": {
+    "arm": "q5_p2_new_off",
+    "startup": {
+      "vram_free_mib": 1011,
+      "borrowed_slots": 4340,
+      "borrowed_gib": 9.84,
+      "experts_resident": "10240 of 10240",
+      "slot_gib_each": 1.77,
+      "bds_line": "",
+      "e12_line": "",
+      "pf_alias_verify": "",
+      "kv_stream_last": "",
+      "kv_stream_after": "strata serve: KV streaming: 100.00% of 3365280 block reads hit VRAM, 0 misses (0.0 MiB read from RAM)"
+    },
+    "suites": {
+      "short24": {
+        "label": "q5_p2_new_off_short24",
+        "reqs": 24,
+        "tok": 6144,
+        "ms": 30326,
+        "acc": 3679,
+        "att": 6440,
+        "rnd": 2465,
+        "tok_s": 202.6,
+        "ms_rnd": 12.303,
+        "acc_pct": 57.13,
+        "pp_tok_s": 0.0
+      },
+      "suite7": {
+        "label": "q5_p2_new_off_suite7",
+        "reqs": 7,
+        "tok": 3306,
+        "ms": 12190,
+        "acc": 2465,
+        "att": 3621,
+        "rnd": 841,
+        "tok_s": 271.21,
+        "ms_rnd": 14.495,
+        "acc_pct": 68.08,
+        "pp_tok_s": 2571.3
+      }
+    }
+  },
+  "q5_p2_q420": {
+    "arm": "q5_p2_q420",
+    "startup": {
+      "vram_free_mib": 3447,
+      "borrowed_slots": 3372,
+      "borrowed_gib": 7.76,
+      "experts_resident": "10240 of 10240",
+      "slot_gib_each": 1.46,
+      "bds_line": "STRATA_BATCH_DIRECT_SLOT=1: freed 1492.5 MiB before expert cache (main session 1492.5 MiB, DFlash2+DF2_PROB enabled)",
+      "e12_line": "STRATA_E12_DECODE=2: split-plane 260 B/blk FP16 decode QSA shadow enabled (HOST_FP32=1, min_blocks=0)",
+      "pf_alias_verify": "strata verify: STRATA_PF_ALIAS=1 on (head_union=1, arena=68.9 MiB)",
+      "kv_stream_last": "",
+      "kv_stream_after": "strata serve: KV streaming: 100.00% of 425750 block reads hit VRAM, 0 misses (0.0 MiB read from RAM)"
+    },
+    "suites": {
+      "short24": {
+        "label": "q5_p2_q420_short24",
+        "reqs": 24,
+        "tok": 6144,
+        "ms": 31837,
+        "acc": 3687,
+        "att": 6301,
+        "rnd": 2457,
+        "tok_s": 192.98,
+        "ms_rnd": 12.958,
+        "acc_pct": 58.51,
+        "pp_tok_s": 0.0
+      },
+      "long8": {
+        "label": "q5_p2_q420_long8",
+        "reqs": 8,
+        "tok": 2048,
+        "ms": 10860,
+        "acc": 1308,
+        "att": 2181,
+        "rnd": 740,
+        "tok_s": 188.58,
+        "ms_rnd": 14.676,
+        "acc_pct": 59.97,
+        "pp_tok_s": 2566.3
+      },
+      "suite7": {
+        "label": "q5_p2_q420_suite7",
+        "reqs": 7,
+        "tok": 3306,
+        "ms": 13984,
+        "acc": 2372,
+        "att": 3548,
+        "rnd": 934,
+        "tok_s": 236.41,
+        "ms_rnd": 14.972,
+        "acc_pct": 66.85,
+        "pp_tok_s": 2600.2
+      },
+      "conc_p2": {
+        "label": "q5_p2_q420_conc_p2",
+        "reqs": 2,
+        "tok": 102,
+        "ms": 733,
+        "acc": 43,
+        "att": 94,
+        "rnd": 59,
+        "tok_s": 139.15,
+        "ms_rnd": 12.424,
+        "acc_pct": 45.74,
+        "pp_tok_s": 0.0,
+        "conc": {
+          "tag": "q5_p2_q420_conc_p2",
+          "pairs": 4,
+          "total_tokens": 2048,
+          "total_wall_s": 10.7079,
+          "agg_tok_s": 191.26,
+          "per_stream_tok_s": 95.63,
+          "runs": [
+            {
+              "pair": 0,
+              "wall": 2.8016,
+              "agg_tok_s": 182.75,
+              "a": {
+                "tok": 256,
+                "ptok": 39,
+                "dt": 2.5819
+              },
+              "b": {
+                "tok": 256,
+                "ptok": 39,
+                "dt": 2.8009
+              }
+            },
+            {
+              "pair": 1,
+              "wall": 2.3157,
+              "agg_tok_s": 221.1,
+              "a": {
+                "tok": 256,
+                "ptok": 42,
+                "dt": 2.1674
+              },
+              "b": {
+                "tok": 256,
+                "ptok": 43,
+                "dt": 2.315
+              }
+            },
+            {
+              "pair": 2,
+              "wall": 2.6884,
+              "agg_tok_s": 190.45,
+              "a": {
+                "tok": 256,
+                "ptok": 40,
+                "dt": 2.688
+              },
+              "b": {
+                "tok": 256,
+                "ptok": 35,
+                "dt": 2.3291
+              }
+            },
+            {
+              "pair": 3,
+              "wall": 2.9021,
+              "agg_tok_s": 176.42,
+              "a": {
+                "tok": 256,
+                "ptok": 43,
+                "dt": 2.4863
+              },
+              "b": {
+                "tok": 256,
+                "ptok": 44,
+                "dt": 2.9014
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
+  "q6_p1_base": {
+    "arm": "q6_p1_base",
+    "startup": {
+      "vram_free_mib": 1553,
+      "borrowed_slots": 4093,
+      "borrowed_gib": 9.84,
+      "experts_resident": "10240 of 10240",
+      "slot_gib_each": 0.0,
+      "bds_line": "",
+      "e12_line": "",
+      "pf_alias_verify": "",
+      "kv_stream_last": "",
+      "kv_stream_after": "strata serve: KV streaming: 100.00% of 3575610 block reads hit VRAM, 0 misses (0.0 MiB read from RAM)"
+    },
+    "suites": {
+      "short24": {
+        "label": "q6_p1_base_short24",
+        "reqs": 24,
+        "tok": 6144,
+        "ms": 30518,
+        "acc": 3676,
+        "att": 6484,
+        "rnd": 2468,
+        "tok_s": 201.32,
+        "ms_rnd": 12.365,
+        "acc_pct": 56.69,
+        "pp_tok_s": 0.0
+      },
+      "long8": {
+        "label": "q6_p1_base_long8",
+        "reqs": 8,
+        "tok": 2048,
+        "ms": 10157,
+        "acc": 1295,
+        "att": 2146,
+        "rnd": 753,
+        "tok_s": 201.63,
+        "ms_rnd": 13.489,
+        "acc_pct": 60.34,
+        "pp_tok_s": 2499.0
+      },
+      "suite7": {
+        "label": "q6_p1_base_suite7",
+        "reqs": 7,
+        "tok": 3306,
+        "ms": 12062,
+        "acc": 2495,
+        "att": 3635,
+        "rnd": 811,
+        "tok_s": 274.08,
+        "ms_rnd": 14.873,
+        "acc_pct": 68.64,
+        "pp_tok_s": 2520.6
+      }
+    }
+  },
+  "q6_p1_q420": {
+    "arm": "q6_p1_q420",
+    "startup": {
+      "vram_free_mib": 1867,
+      "borrowed_slots": 3229,
+      "borrowed_gib": 7.76,
+      "experts_resident": "10240 of 10240",
+      "slot_gib_each": 0.0,
+      "bds_line": "",
+      "e12_line": "STRATA_E12_DECODE=2: split-plane 260 B/blk FP16 decode QSA shadow enabled (HOST_FP32=1, min_blocks=0)",
+      "pf_alias_verify": "strata verify: STRATA_PF_ALIAS=1 on (head_union=1, arena=68.9 MiB)",
+      "kv_stream_last": "",
+      "kv_stream_after": "strata serve: KV streaming: 100.00% of 3539700 block reads hit VRAM, 0 misses (0.0 MiB read from RAM)"
+    },
+    "suites": {
+      "short24": {
+        "label": "q6_p1_q420_short24",
+        "reqs": 24,
+        "tok": 6144,
+        "ms": 30605,
+        "acc": 3719,
+        "att": 6575,
+        "rnd": 2425,
+        "tok_s": 200.75,
+        "ms_rnd": 12.621,
+        "acc_pct": 56.56,
+        "pp_tok_s": 0.0
+      },
+      "long8": {
+        "label": "q6_p1_q420_long8",
+        "reqs": 8,
+        "tok": 2048,
+        "ms": 10432,
+        "acc": 1322,
+        "att": 2198,
+        "rnd": 726,
+        "tok_s": 196.32,
+        "ms_rnd": 14.369,
+        "acc_pct": 60.15,
+        "pp_tok_s": 2522.8
+      },
+      "suite7": {
+        "label": "q6_p1_q420_suite7",
+        "reqs": 7,
+        "tok": 3306,
+        "ms": 12564,
+        "acc": 2473,
+        "att": 3542,
+        "rnd": 833,
+        "tok_s": 263.13,
+        "ms_rnd": 15.083,
+        "acc_pct": 69.82,
+        "pp_tok_s": 2556.6
+      }
+    }
+  },
+  "q6_p2_q420": {
+    "arm": "q6_p2_q420",
+    "startup": {
+      "vram_free_mib": 1271,
+      "borrowed_slots": 3229,
+      "borrowed_gib": 7.76,
+      "experts_resident": "10240 of 10240",
+      "slot_gib_each": 1.46,
+      "bds_line": "STRATA_BATCH_DIRECT_SLOT=1: freed 1492.5 MiB before expert cache (main session 1492.5 MiB, DFlash2+DF2_PROB enabled)",
+      "e12_line": "STRATA_E12_DECODE=2: split-plane 260 B/blk FP16 decode QSA shadow enabled (HOST_FP32=1, min_blocks=0)",
+      "pf_alias_verify": "strata verify: STRATA_PF_ALIAS=1 on (head_union=1, arena=68.9 MiB)",
+      "kv_stream_last": "",
+      "kv_stream_after": "strata serve: KV streaming: 100.00% of 648450 block reads hit VRAM, 0 misses (0.0 MiB read from RAM)"
+    },
+    "suites": {
+      "short24": {
+        "label": "q6_p2_q420_short24",
+        "reqs": 24,
+        "tok": 6144,
+        "ms": 31549,
+        "acc": 3782,
+        "att": 6594,
+        "rnd": 2362,
+        "tok_s": 194.74,
+        "ms_rnd": 13.357,
+        "acc_pct": 57.36,
+        "pp_tok_s": 0.0
+      },
+      "long8": {
+        "label": "q6_p2_q420_long8",
+        "reqs": 8,
+        "tok": 2048,
+        "ms": 11249,
+        "acc": 1285,
+        "att": 2210,
+        "rnd": 763,
+        "tok_s": 182.06,
+        "ms_rnd": 14.743,
+        "acc_pct": 58.14,
+        "pp_tok_s": 2522.5
+      },
+      "suite7": {
+        "label": "q6_p2_q420_suite7",
+        "reqs": 7,
+        "tok": 3306,
+        "ms": 13141,
+        "acc": 2479,
+        "att": 3625,
+        "rnd": 827,
+        "tok_s": 251.58,
+        "ms_rnd": 15.89,
+        "acc_pct": 68.39,
+        "pp_tok_s": 2557.4
+      },
+      "conc_p2": {
+        "label": "q6_p2_q420_conc_p2",
+        "reqs": 2,
+        "tok": 70,
+        "ms": 528,
+        "acc": 29,
+        "att": 59,
+        "rnd": 41,
+        "tok_s": 132.58,
+        "ms_rnd": 12.878,
+        "acc_pct": 49.15,
+        "pp_tok_s": 0.0,
+        "conc": {
+          "tag": "q6_p2_q420_conc_p2",
+          "pairs": 4,
+          "total_tokens": 2048,
+          "total_wall_s": 11.3987,
+          "agg_tok_s": 179.67,
+          "per_stream_tok_s": 89.83,
+          "runs": [
+            {
+              "pair": 0,
+              "wall": 2.8188,
+              "agg_tok_s": 181.64,
+              "a": {
+                "tok": 256,
+                "ptok": 39,
+                "dt": 2.8183
+              },
+              "b": {
+                "tok": 256,
+                "ptok": 39,
+                "dt": 2.8068
+              }
+            },
+            {
+              "pair": 1,
+              "wall": 2.6394,
+              "agg_tok_s": 193.98,
+              "a": {
+                "tok": 256,
+                "ptok": 42,
+                "dt": 2.3477
+              },
+              "b": {
+                "tok": 256,
+                "ptok": 43,
+                "dt": 2.6387
+              }
+            },
+            {
+              "pair": 2,
+              "wall": 2.9198,
+              "agg_tok_s": 175.36,
+              "a": {
+                "tok": 256,
+                "ptok": 40,
+                "dt": 2.9193
+              },
+              "b": {
+                "tok": 256,
+                "ptok": 35,
+                "dt": 2.635
+              }
+            },
+            {
+              "pair": 3,
+              "wall": 3.0208,
+              "agg_tok_s": 169.49,
+              "a": {
+                "tok": 256,
+                "ptok": 43,
+                "dt": 2.7319
+              },
+              "b": {
+                "tok": 256,
+                "ptok": 44,
+                "dt": 3.0201
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

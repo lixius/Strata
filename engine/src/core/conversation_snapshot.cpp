@@ -1,5 +1,7 @@
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/kernels/e12_decode_contract.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/native_qsa_indexer.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include "conversation_trace.hpp"
@@ -27,6 +29,57 @@ struct Layout {
     int64_t cells, pooled_rows, page_size;
     size_t data, scales, pooled, value_data, value_scales;
 };
+
+bool sync_e12_shadow_quantize(const QsaState& st, int64_t rows, bool queued, std::string& error) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    if (st.idx_pooled_q8 == nullptr || st.idx_pooled_q8_meta == nullptr || rows <= 0) return true;
+    cudaStream_t cs = nullptr;
+    const cudaError_t se = conversation_detail::private_stream(cs);
+    if (se != cudaSuccess) {
+        error = std::string("conversation snapshot e12 shadow stream: ") + cudaGetErrorString(se);
+        return false;
+    }
+    try {
+        strata::kernels::e12_decode_quantize_pooled_rows(st.idx_pooled, st.idx_pooled_q8,
+                                                         st.idx_pooled_q8_meta, 0, rows, cs);
+    } catch (const std::exception& ex) {
+        error = std::string("conversation snapshot e12 shadow quantize: ") + ex.what();
+        return false;
+    }
+    if (!queued) {
+        const cudaError_t sy = cudaStreamSynchronize(cs);
+        if (sy != cudaSuccess) {
+            error = std::string("conversation snapshot e12 shadow sync: ") + cudaGetErrorString(sy);
+            return false;
+        }
+    }
+    return true;
+#else
+    (void) st; (void) rows; (void) queued; (void) error;
+    return true;
+#endif
+}
+
+bool sync_e12_shadow_copy(const QsaState& from, const QsaState& to, int64_t rows, int64_t idx_dim,
+                          bool queued, std::string& error) {
+    if (to.idx_pooled_q8 == nullptr || to.idx_pooled_q8_meta == nullptr || rows <= 0) return true;
+    if (from.idx_pooled_q8 != nullptr && from.idx_pooled_q8_meta != nullptr) {
+        const size_t row_bytes = idx_dim == strata::kernels::e12_decode::kIdxDim
+            ? strata::kernels::e12_decode::e12_decode_shadow_row_bytes(strata::kernels::e12_decode::e12_decode_mode())
+            : static_cast<size_t>(idx_dim);
+        const size_t q8_bytes = (size_t) rows * row_bytes;
+        const size_t meta_bytes = (size_t) rows * sizeof(uint32_t);
+        cudaError_t ce = conversation_detail::copy_nonblocking(to.idx_pooled_q8, from.idx_pooled_q8, q8_bytes, queued);
+        if (ce == cudaSuccess)
+            ce = conversation_detail::copy_nonblocking(to.idx_pooled_q8_meta, from.idx_pooled_q8_meta, meta_bytes, queued);
+        if (ce != cudaSuccess) {
+            error = std::string("conversation snapshot e12 shadow copy: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        return true;
+    }
+    return sync_e12_shadow_quantize(to, rows, queued, error);
+}
 
 bool valid_extent(const QsaState& st, int64_t upto, std::string& error) {
     const int64_t page = strata::kernels::qsa_real_shapes().page_size;
@@ -681,6 +734,7 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
         const cudaError_t e = conversation_detail::copy_nonblocking(dst[i], src[i], sizes[i], queued);
         if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
     }
+    if (lf.pooled > 0 && !sync_e12_shadow_copy(from, to, lf.pooled_rows, g.idx_key_dim, queued, error)) return false;
     if (queued && to.kv_mode != 0) {
         const cudaError_t e = conversation_detail::order_after_queued();
         if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
@@ -711,6 +765,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     if (slot != nullptr) {
         for (size_t i = 0; i < src.size(); ++i)
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
+        if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, image.pooled_rows, false, error)) return false;
         return refresh_residency(st, g, upto, error);
     }
     if (park_host_memcpy_on() && st.kv_mode != 0) {
@@ -726,12 +781,14 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
         if (!src[4]->visit(0, src[4]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
             })) return false;
+        if (src[4]->size() > 0 && !sync_e12_shadow_quantize(st, image.pooled_rows, false, error)) return false;
         return refresh_residency(st, g, upto, error);
     }
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
+    if (src[4]->size() > 0 && !sync_e12_shadow_quantize(st, image.pooled_rows, false, error)) return false;
     return refresh_residency(st, g, upto, error);
 }
 
@@ -757,6 +814,7 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     if (slot != nullptr) {
         for (size_t i = 0; i < src.size(); ++i)
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
+        if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, l.pooled_rows, false, error)) return false;
         return refresh_residency(st, g, upto, error);
     }
     if (park_host_memcpy_on() && st.kv_mode != 0) {
@@ -772,12 +830,14 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
         if (!src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
             })) return false;
+        if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, l.pooled_rows, false, error)) return false;
         return refresh_residency(st, g, upto, error);
     }
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
+    if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, l.pooled_rows, false, error)) return false;
     return refresh_residency(st, g, upto, error);
 }
 
@@ -900,6 +960,10 @@ bool conversation_kv_swap_prepare(ConversationSwapPlan& plan, SavedConversation&
         layer.image = &image;
         layer.active_bytes = {a.data, a.value_data, a.scales, a.value_scales, a.pooled};
         layer.incoming_bytes = {b.data, b.value_data, b.scales, b.value_scales, b.pooled};
+        if (index && st.idx_pooled_host_cpu != nullptr) {
+            error = "conversation swap: host-mapped idx_pooled (STRATA_E12_DECODE_HOST_FP32) does not support swap";
+            return false;
+        }
         if (index && (st.idx_pooled != st.idx_pooled_allocation ||
                       std::max(a.pooled, b.pooled) > st.idx_pooled_allocation_bytes ||
                       !swap_range(st.idx_pooled_allocation, st.idx_pooled_allocation_bytes))) {
@@ -1009,9 +1073,13 @@ bool conversation_kv_swap_exchange(ConversationSwapPlan& plan, const ModelGeomet
     // transfer path, then invalidate streaming slots or refill the draft ring.
     for (auto& layer : plan.layers) {
         void* target = pools(*layer.state)[4];
+        const int64_t incoming_rows = g.idx_key_dim > 0
+            ? (int64_t) (layer.incoming_bytes[4] / ((size_t) g.idx_key_dim * sizeof(float)))
+            : 0;
         if (!layer.image->pooled.visit(0, layer.incoming_bytes[4], [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(target ? static_cast<uint8_t*>(target) + at : nullptr, p, n, error);
-            }) || !refresh_residency(*layer.state, g, incoming_tokens, error)) return false;
+            }) || (incoming_rows > 0 && !sync_e12_shadow_quantize(*layer.state, incoming_rows, false, error))
+            || !refresh_residency(*layer.state, g, incoming_tokens, error)) return false;
     }
     return true;
 }

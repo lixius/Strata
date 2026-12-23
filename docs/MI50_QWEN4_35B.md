@@ -572,6 +572,42 @@
 - **`#10402` + `#10018` 联合实机闭环（`func_live_new`）**：Conv A（`6,486` prompt + `120` 生成，含思考+正文）被 Conv B 逐出 GPU —— **`parked 6605 tokens (281.2 MiB) in 39.8 ms`（~7.06 GB/s）**；随后客户端**剥离 `reasoning_content`** 发起 Conv A 第 2 轮 —— **`restored 6605 tokens in 36.6 ms`（~7.68 GB/s）** + DFlash2 2,025 行环日志 `8.2 ms` 重建 -> 命中 **`6605 / 6627 (99.67%)` KV 前缀复用**（仅读 `22` 新 token，耗时 `152 ms`），100% 召回隐藏口令 `MI50-BOUNCE-918273`，`0` HIP/SDMA 错误。
 - **归档目录**：[`docs/bench-results/2026-12-23-mi50-stage-q4-18/`](bench-results/2026-12-23-mi50-stage-q4-18/SUMMARY.md)。
 
+### 3.14 Stage Q4-19：上游稳定性、HIP/TTM/VMM/Cache 加固与 Serve 精选移植（`mi50-stage-q4-19`，`44/44` 组 `0 B` spill，`+0 B` 默认显存）
+
+从上游 Strata `v0.2.37..v0.2.40` 精选移植 10 项引擎/HIP/缓存修复与 4 项 `terminal/serve/` 修复（严格剔除 NemoChonk / Muse-Glimmer / DeepSeek-V4.1）：
+- **引擎 / HIP / 缓存**：`#10938` Linux HIP 弹性 KV 保留映射与逐 granule `hipMemSetAccess`（`STRATA_Q4_ELASTIC_KEEP`）、`#10733/#10603` AMDGPU TTM 锁页上限守卫（`STRATA_HIP_TTM_GUARD`）与早期设备检查、`#10738` `kv_stream.cu` 边界保护、`#10735` DFlash2 流创建回退与 `discard_live()`、`#10775` GPU 致命错误安全退场、`#10560/#10712` PLE `prefetch_raw_rows()` 与 AVX 守卫、`#10724/#10780` `lm_stage_plan.hpp`、`STRATA_CKPT_COW=1`（opt-in 零拷贝共享检查点，`ckpt_cow.hpp`）、`conversation_rewritten_tail_held` + `#2255` 多 pin 逐出（保留 200 GiB 跨模型 SSD 共享池与 `df2_ring`），以及 `#9971` `STRATA_HIP_LTO_PARTITIONS`。
+- **`terminal/serve/`**：`#8535` Anthropic `/v1/messages` 非空思考签名 `signature="strata"` + `signature_delta` 与 O(N) `anthropic_collect`、`#10201` 断连取消原因/时间戳/排队打点与低显存告警、`#7491` 并行槽触顶 `BDONE` 解码耗时统计、`closing_tag_stub` 尾部残缺标签清理（Python 单测 **82/82 PASS**）。
+- **门禁与配对基准（`:8089` `q6-512k` BF16，`CONV_SPILL_MIB=0`）**：`q4_lite` + `flash_next` 双几何 **44/44 组 `0 B` spill**、`conversation_cache_test` (14,428/18,012) + `conversation_spill_test` (189/189) + GPU Parity **0 fail**；`short24` **`201.69 → 208.23 tok/s (+3.24%, +0.46% ms/rnd)`**、`suite7` **`262.34 → 263.74 tok/s (+0.53%, pp=2,550 tok/s)`**，空闲显存 `1,549 → 1,553 MiB`。
+- **归档目录**：[`docs/bench-results/2026-12-23-mi50-stage-q4-19/`](bench-results/2026-12-23-mi50-stage-q4-19/SUMMARY.md)。
+
+### 3.15 Stage Q4-20：三大高杠杆显存/架构借镜突破——`gfx906` 0-ULP `E12` QSA Decode + `TileCert TC-3`/`PF_ALIAS` + DFlash2 `BATCH_DIRECT_SLOT`（`mi50-stage-q4-20`，`46/46` 组 `0 B` spill，释放 `+2,436 MiB` VRAM，解锁单卡 `UD-Q6_K_XL` `P=2×512K` 全常驻）
+
+本轮将上游三项最具显存杠杆的架构创新完整适配至 MI50 `gfx906` Wave64 与 DFlash2 生产体系（全部支持独立 opt-in 开关，默认 OFF 保持零回归）：
+
+#### 3.15.1 三大支柱与质量门禁
+
+| 支柱 | 核心改动与开关 | 改动/新增文件 | 门禁与实测成效 |
+| :--- | :--- | :--- | :--- |
+| **Pillar A: `STRATA_E12_DECODE`** | 独立 `gfx906` Wave64 0-ULP 3-Kernel QSA 解码选块器（`bound_hist → threshold → refine`），支持 FP16 `260 B/blk`（`=2`）、INT8 `132 B/blk`（`=1`）及 `STRATA_E12_DECODE_HOST_FP32=1` 冷态 FP32 下沉主存 | `gfx906_qsa_e12_decode.cuh`, `e12_decode_contract.hpp`, `e12_decode_test.cpp`, `layer.cpp`, `session.cpp`, `verify.cpp`, `qsa_select.cu` | 新增 2 组 19 核（`17–63` / `12–35 VGPR`, **`0 B` spill**）；`e12_decode_test` **229/229 PASS**；单会话省 **`+306–308 MiB`** VRAM（`P=2` 省 `+615 MiB`） |
+| **Pillar B.1: `TC-3` + `STRATA_PF_ALIAS=1`** | 非 GDN 预填充 QSA/PLE 缓冲与几何 GEMM 暂存零 ULP 原位复用（异步 `m.ple_copy` 加护防竞争）、`Verifier` `head_union=1`（arena `68.9 MiB`）及 `TileCert TC-3`（`STRATA_TILECERT_QSA=1`） | `pf_alias.hpp`, `qsa_select_tilecert.hpp`, `pf_alias_test.cpp`, `prefill.cpp`, `verify.cpp` | `pf_alias_test` **789/789 PASS**；Prefill 专家借槽直降 **`-2.08 GiB`**（`4,340→3,372` / `4,093→3,229` 槽），18K/30K Prefill 提速 **`+0.79% ~ +1.43%`** |
+| **Pillar B.2: `STRATA_BATCH_DIRECT_SLOT=1` + DFlash2 + `DF2_PROB=1`** | `P>=2` 取消独立主会话（`meta_only=true`），单对话直接在批处理槽执行零拷贝复用/回退，以 `hipGraphExecUpdate` 跨槽复用 O(1) 单槽 HIP Graph；**扩展 `Verifier::sample_rows()` 支持单槽连续窗口 `spec_q_`（`sample_tokens_spec`/`block_verify=1`）与 `tap_batch_` + 对称 `slot_df2` 同步**，打通 DFlash2 + `DF2_PROB=1`；修复直槽模式 `KV streaming` 多槽计数统计；新增 `--preset q6-p2-512k` | `batch_direct_slot.hpp`, `slot_drafter_fit.hpp`, `batch_direct_slot_test.cpp`, `verify.cpp`, `generate.cpp`, `session.cpp`, `prefill.cpp`, `strata-qwen4-35b.sh` | `batch_direct_slot_test` **830/830 PASS**；`q5-prod` 总计释放 **`+2,436 MiB` (`+2.38 GiB`) VRAM**（`1,011→3,447 MiB`）与 **`-10 GiB` 锁页 RAM**（`30→20 GiB`）；**解锁 `q5-prod` `96K/路` FP16 KV（余 `1,523 MiB`）与 `UD-Q6_K_XL` `P=2×512K` 全常驻（余 `1,271 MiB`）** |
+| **双几何构建 & Parity** | `build-q4lite-mi50` + `build-flash-next-mi50` 全量验证 | `CMakeLists.txt`, `elf-audit-gfx906.py` | 两套构建均 **46/46 组 `0 B` spill PASS**；`conversation_cache_test` (`14,428`)、`mmvq_multi_parity`、`native_grouped_parity` **0 fail** |
+
+#### 3.15.2 隔离 `:8089` 6 臂配对 A/B 实测（`CONV_SPILL_MIB=0 CONV_SPILL_PERSIST=0`，`BF16` Engram + `QuantMind selq4`）
+
+| 测试臂 | 配置 / 开关 | 空闲 VRAM | 锁页 RAM | Prefill 借槽 | `short24` (`T=1.0`) | `long8` (`8×18K, T=1.0`) | `suite7` (`含 30K Agent`) | 预热 `P=2` 并发 (`4×2×256`) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`q5_p2_base`** | `last_good` (Q4-19), `q5-prod`, 默认关 | `1,011 MiB` | `30.0 GiB` | `4,340` (`9.84 GiB`) | `201.87 tok/s` (`12.179 ms/r`, `57.14%`) | `199.57 tok/s` (`13.224 ms/r`, `59.83%`, `pp 2,546.3`) | `265.27 tok/s` (`14.211 ms/r`, `68.10%`, `pp 2,571.7`) | **`202.41 tok/s`** (`101.20/路`) |
+| **`q5_p2_new_off`** | `exp/q4-20`, `q5-prod`, 默认关 | `1,011 MiB` | `30.0 GiB` | `4,340` (`9.84 GiB`) | **`202.60 tok/s`** (`+0.36%`, `57.13%`) | — | **`271.21 tok/s`** (`+2.24%`, `68.08%`, `pp 2,571.3`) | — |
+| **`q5_p2_q420`** | `exp/q4-20`, `q5-prod`, **Q4-20 全开** | **`3,447 MiB` (`+2,436`)** | **`20.0 GiB` (`-10 GiB`)** | **`3,372` (`7.76 GiB`)** | `192.98 tok/s` (`12.958 ms/r`, `58.51%`) | `188.58 tok/s` (`14.676 ms/r`, `59.97%`, **`pp 2,566.3`**) | `236.41 tok/s` (`14.972 ms/r`, `66.85%`, **`pp 2,600.2`**) | `191.26 tok/s` (`95.63/路`) |
+| **`q5_p2_96k`** | `q5-prod` + `KV_RESIDENT=98304`, **Q4-20 全开** | **`1,523 MiB`** *(原不可能)* | **`20.0 GiB`** | **`3,372` (`7.76 GiB`)** | — | — | — | `96K/路` FP16 双路全常驻 PASS |
+| **`q6_p2_q420`** | **`--preset q6-p2-512k`** (`UD-Q6_K_XL` `P=2×512K`, **新解锁**) | **`1,271 MiB`** *(原不可能)* | **`20.0 GiB`** | **`3,229` (`7.76 GiB`)** | **`194.74 tok/s`** (`13.357 ms/r`, `57.36%`) | **`182.06 tok/s`** (`14.743 ms/r`, `58.14%`, `pp 2,522.5`) | **`251.58 tok/s`** (`15.890 ms/r`, `68.39%`, `pp 2,557.4`, `keys=T/T/T`) | **`179.67 tok/s`** (`89.83/路`) |
+| **`q6_p1_base`** | `last_good` (Q4-19), `q6-512k` (`P=1, 96K`) | `1,553 MiB` | `10.0 GiB` | `4,093` (`9.84 GiB`) | `201.32 tok/s` (`12.365 ms/r`, `56.69%`) | `201.63 tok/s` (`13.489 ms/r`, `60.34%`, `pp 2,499.0`) | `274.08 tok/s` (`14.873 ms/r`, `68.64%`, `pp 2,520.6`) | — |
+| **`q6_p1_q420`** | `exp/q4-20`, `q6-512k`, `E12+PF_ALIAS+TC3` | **`1,867 MiB` (`+314`)** | `10.0 GiB` | **`3,229` (`7.76 GiB`)** | `200.75 tok/s` (`12.621 ms/r`, `56.56%`) | `196.32 tok/s` (`14.369 ms/r`, `60.15%`, **`pp 2,522.8`**) | `263.13 tok/s` (`15.083 ms/r`, `69.82%`, **`pp 2,556.6`**) | — |
+
+- **工程取舍与建议**：默认关路径零回归（`short24 +0.36%`, `suite7 +2.24%`, `+0 B` VRAM）。开启全部三项显存优化后，Prefill 稳定提速 **`+0.79% ~ +1.43%`** 且借槽少 `-2.08 GiB`，但 `E12` 在 18K (`281` 块) 增加约 `+0.88 ms/rnd`、`BATCH_DIRECT_SLOT` 因单对话走 `run_slot_rows`（跳过单路融合 `qsa_dec_fused_kv_post`/`fuse_convab` 与异步 commit 重叠）增加约 `+0.78 ms/rnd`（合计约 `-4.4% ~ -5.5%` 解码吞吐）。因此既有 `q5-prod` / `q6-512k` 保持默认关闭以保极限单路速度，而 **`--preset q6-p2-512k`** 默认启用三件套，以极小单步代价换取单卡 MI50 此前无法企及的 **`UD-Q6_K_XL` `P=2×512K` 全专家常驻**能力。
+- **归档目录**：[`docs/bench-results/2026-12-23-mi50-stage-q4-20/`](bench-results/2026-12-23-mi50-stage-q4-20/SUMMARY.md)。
+
 ---
 
 ## 4. 端到端 HTTP Server 终极性能总表（`bench_qwen4.py` 实测）
@@ -862,6 +898,13 @@ API_KEY="your-secret" ./deploy/mi50/strata-qwen4-35b.sh -H 0.0.0.0 -p 8082 -d
     - **`terminal/serve/` 修复**：移植 `#8535` Anthropic `/v1/messages` 非空 `THINKING_SIGNATURE = "strata"` 与 `signature_delta`（加 O(N) `anthropic_collect`）、`#10201` 断连取消原因/时间戳/排队打点与 `narrate_start` 低显存告警、`#7491` 并行槽触顶 `BDONE` 解码耗时统计、`closing_tag_stub`（过滤尾部残缺 `</`、`</tool`），并补齐 4 个单元测试模块。
     - **验证与配对基准**：`q4_lite` + `flash_next` 双几何构建零错误、**44/44 组 ELF 0 B spill**、`conversation_cache_test`（14,428/18,012 checks）+ `conversation_spill_test`（189 checks）+ Python `serve`（**82/82 PASS**）+ `mmvq_multi_parity` / `native_grouped_parity`（0 fail）；隔离 `:8089`（`q6-512k` BF16，`CONV_SPILL_MIB=0`）配对 A/B `short24` **`201.69 → 208.23 tok/s (+3.24%, +0.46% ms/rnd)`**、`suite7` **`262.34 → 263.74 tok/s (+0.53%, pp=2,550 tok/s, keys=True/True/True)`**，空闲显存 `1,549 → 1,553 MiB`；实机 `q5-prod` (`P=2`, `STRATA_CKPT_COW=1`) 验证 `1,011 MiB` 空闲、Anthropic 流式/非流式签名与 `STRATA_CKPT_COW=1 active` 全部通过。
     - **归档目录**：[`docs/bench-results/2026-12-23-mi50-stage-q4-19/`](bench-results/2026-12-23-mi50-stage-q4-19/SUMMARY.md)。
+
+17. **Stage Q4-20 实测踩坑与显存架构借镜教训（`E12` / `PF_ALIAS` / `BATCH_DIRECT_SLOT`）**：
+    - **⚠️ `Prefill::carve()` 不可放 `meta_only` 提前返回守卫**：`Prefill::init()` 在 `STRATA_BATCH_DIRECT_SLOT=1` 启动阶段会先用 `meta_only` 主会话 `ss` 调用 `carve()` 规划缓冲，实际执行前再经 `Prefill::set_session(&active_ss)` 绑定真实槽会话；`meta_only` 守卫只能放在 `run_impl()` 与 `run_multi()` 入口，切勿拦截 `carve()`。
+    - **⚠️ `STRATA_PF_ALIAS=1` 下 `m.ple_emb` 复用 `m.bo` 必须保护异步 `m.ple_copy` 流**：原 Stage Q4-13 异步 PLE 预上传假定 `m.ple_emb` 与 `m.bo` 物理隔离；当 `PF_ALIAS=1` 在非 compact 模式下将两者重叠时，必须在 `prefill.cpp` 以 `(compact_fmt != 0 || m.ple_emb != m.bo)` 守卫异步预上传，避免 `m.bo` 与下层 PLE 拷贝发生流间写覆盖。
+    - **⚠️ `STRATA_BATCH_DIRECT_SLOT=1` 与 DFlash2 + `DF2_PROB=1` 协同三要点**：(1) 必须对 `batch_df2 || (batch_direct_slot && use_df2)` 均启用 `ver.set_batch_taps(true)`，否则单对话走 `run_slot_rows` 时不会写入 `tap_dev_`；(2) 上游 `Verifier::sample_rows()` 不消费 `spec_q_`，必须补充单槽连续窗口分支调用 `sample_tokens_spec`/`sample_tokens_proposal`（含 `block_verify=1`）方可保留 `STRATA_DF2_PROB=1` 无损拒绝采样；(3) `KV streaming` 日志统计在直槽模式下需聚合 `bslot_ss[0]` 全部槽位计数，否则读取 `meta_only` `ss` 会恒报 `0 block reads`。
+    - **⚠️ `E12` 与 `BATCH_DIRECT_SLOT` 的单步延迟开销透明化**：`E12=2 + HOST_FP32=1` 在 `<32K` 上下文比原生 FP32 Wave64 选块器多 `+0.26–0.88 ms/rnd`（主要优势在省 `306 MiB/槽` VRAM 及 `>=64K–512K` 内存墙）；`BATCH_DIRECT_SLOT=1` 使单对话走 `batch_rec_=true` 路径并跳过单路 `qsa_dec_fused_kv_post`/`fuse_convab`/异步 commit 重叠，增加约 `+0.78 ms/rnd`。因此两项均保持 opt-in，默认仅在需极致 VRAM 余量的 `--preset q6-p2-512k` 启用。
+    - **归档目录**：[`docs/bench-results/2026-12-23-mi50-stage-q4-20/`](bench-results/2026-12-23-mi50-stage-q4-20/SUMMARY.md)。
 
 ### 8.2 后续优化空间与外部参考评估（`jwyjohn/qwen4-35b-a3b-mi50` 拆解）
 

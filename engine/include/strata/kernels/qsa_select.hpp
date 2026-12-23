@@ -139,4 +139,12 @@ void qsa_two_pass_check(const float* scores, const int32_t* ids, const float* re
 /// The counters (two_pass::kStatCount of them, this device), read on `stream` (synchronized); reset: zeroed after.
 bool qsa_two_pass_stats(unsigned long long* out, bool reset, void* stream);
 
+/// STRATA_E12_DECODE=1|2 (opt-in, default off): preallocate/release per-(device, stream)
+/// graph-capturable scratch before CUDA/HIP graph capture (0 B when disabled).
+bool qsa_e12_decode_prepare_scratch(int device, void* stream, int64_t nq_cap, int64_t max_blocks);
+void qsa_e12_decode_release_scratch(int device, void* stream);
+/// Thread-local capture-key override for graphs captured on short-lived temporary streams
+/// (`session_capture`, `session_capture_token`), released when the owning graph set is freed.
+void* qsa_e12_decode_set_capture_key(void* key);
+
 }  // namespace strata::kernels

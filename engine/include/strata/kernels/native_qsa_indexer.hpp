@@ -101,4 +101,18 @@ void native_qsa_indexer_commit_groups(const float* raw, int32_t pos_base, const 
                                       const QsaIndexerCommitGroups& groups, const QsaShapes& shapes,
                                       const RopeScaling& scaling, void* stream);
 
+// STRATA_E12_DECODE=1|2 (opt-in, default off): split-plane INT8/FP16 shadow registry and sync helpers.
+struct E12PooledShadow {
+    int8_t* q8 = nullptr;
+    uint32_t* meta = nullptr;
+    int64_t rows = 0;
+    bool host_fp32 = false;
+};
+void e12_decode_register_pooled(const float* pooled, int8_t* q8, uint32_t* meta, int64_t rows, bool host_fp32);
+void e12_decode_unregister_pooled(const float* pooled);
+bool e12_decode_lookup_pooled(const float* pooled, E12PooledShadow& out);
+void e12_decode_quantize_pooled_rows(const float* pooled, int8_t* q8, uint32_t* meta,
+                                     int64_t row_begin, int64_t row_count, void* stream);
+void e12_decode_zero_pooled(float* pooled, int8_t* q8, uint32_t* meta, int64_t rows, void* stream);
+
 } // namespace strata::kernels

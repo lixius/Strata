@@ -256,6 +256,9 @@ struct QsaState {
     float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim)
     float* idx_pooled_allocation = nullptr;
     size_t idx_pooled_allocation_bytes = 0;
+    int8_t* idx_pooled_q8 = nullptr;         ///< STRATA_E12_DECODE=1|2: split-plane INT8/FP16 shadow [idx_pooled_rows, idx_dim]
+    uint32_t* idx_pooled_q8_meta = nullptr;  ///< STRATA_E12_DECODE=1|2: packed {scale/knorm, bf16_ru r_eff} [idx_pooled_rows]
+    float* idx_pooled_host_cpu = nullptr;    ///< STRATA_E12_DECODE_HOST_FP32=1|2: pinned UVA host backing for idx_pooled
     int32_t* idx_block_pos = nullptr;
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
@@ -307,6 +310,11 @@ int64_t qsa_kv_elastic_need(int64_t cells);
 bool qsa_kv_elastic_grow(int64_t cells, const std::function<VmmChunk()>& take);
 /// Unmaps the chunks past `cells` cells, each handed to `give`.  Returns how many.
 int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>& give);
+/// Scoped around --batch slot creation so STRATA_E12_DECODE_HOST_FP32=2 moves only batch slots'
+/// FP32 idx_pooled to pinned host RAM while keeping the main prefill session's idx_pooled in VRAM.
+void qsa_set_e12_batch_slot_scope(bool enabled);
+/// Release E12 shadow registry & pinned host FP32 idx_pooled backing (if any) when a QsaState is torn down.
+void qsa_kv_host_release(QsaState& st);
 /// Physical bytes the elastic pools hold, and what all of them would at the full context.
 uint64_t qsa_kv_elastic_mapped_bytes();
 uint64_t qsa_kv_elastic_full_bytes();
@@ -316,6 +324,8 @@ int64_t qsa_kv_resident();
 int64_t qsa_kv_resident_min();
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
+/// Analytic pinned host KV bytes for one QSA layer at `max_cells` (0 when resident in VRAM).
+uint64_t qsa_state_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t ring_cells = 0);
 /// Plan v0.3 P7: store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and
 /// initializing the session; default off until gate G-C accepts it.
 void qsa_set_kv_int8(bool enabled);
