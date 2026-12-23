@@ -461,6 +461,53 @@ void unit_tests() {
                   "JSON continuation prompt ending with '\"content\": \"' triggers JsonShadow immediately on first \\n");
         }
     }
+    // 12. #10043: Sparse (<12.5% load) vs dense (>=12.5% load) O(n) reset parity + zero stale slots
+    {
+        const bool saved_v2 = SuffixDrafter::v2_default();
+        auto check_parity = [](SuffixDrafter& reused, const std::vector<int32_t>& seq, size_t cap, const char* label) {
+            SuffixDrafter fresh(3, 32, cap);
+            reused.append(seq.data(), seq.size());
+            fresh.append(seq.data(), seq.size());
+            int32_t out_r[32] = {}, out_f[32] = {};
+            const int kr = reused.propose(16, out_r);
+            const int kf = fresh.propose(16, out_f);
+            bool same = (kr == kf && reused.last_match() == fresh.last_match() && reused.last_source() == fresh.last_source());
+            for (int i = 0; same && i < kr; ++i)
+                if (out_r[i] != out_f[i]) same = false;
+            check(same, label);
+        };
+        for (bool v2_mode : {true, false}) {
+            SuffixDrafter::set_v2_default(v2_mode);
+            SuffixDrafter sparse(3, 32, 4096);
+            for (int r = 0; r < 4; ++r) {
+                std::vector<int32_t> seq;
+                const int32_t base = 1000 + r * 500;
+                for (int i = 0; i < 200; ++i) seq.push_back(base + i);
+                for (int i = 20; i < 28; ++i) seq.push_back(base + i);
+                check_parity(sparse, seq, 4096, v2_mode ? "sparse reset parity (v2=true)" : "sparse reset parity (v2=false)");
+                sparse.reset();
+                check(sparse.occupied_slots() == 0,
+                      v2_mode ? "sparse reset leaves 0 occupied slots (v2=true)" : "sparse reset leaves 0 occupied slots (v2=false)");
+                // Previous round's suffix must not leak across reset
+                std::vector<int32_t> probe(seq.begin() + 20, seq.begin() + 28);
+                sparse.append(probe.data(), probe.size());
+                int32_t out_p[8] = {};
+                check(sparse.propose(8, out_p) == 0, "no stale hit after sparse reset");
+                sparse.reset();
+                check(sparse.occupied_slots() == 0, "0 occupied slots after probe reset");
+            }
+            // Dense fallback (>=12.5% load on small 128-token table)
+            SuffixDrafter dense(3, 32, 128);
+            std::vector<int32_t> big;
+            for (int i = 0; i < 90; ++i) big.push_back(5000 + i);
+            for (int i = 10; i < 18; ++i) big.push_back(5000 + i);
+            check_parity(dense, big, 128, v2_mode ? "dense reset parity (v2=true)" : "dense reset parity (v2=false)");
+            dense.reset();
+            check(dense.occupied_slots() == 0, "dense reset leaves 0 occupied slots");
+            check_parity(dense, big, 128, "post-dense-reset parity");
+        }
+        SuffixDrafter::set_v2_default(saved_v2);
+    }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }
 }  // namespace

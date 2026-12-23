@@ -75,8 +75,13 @@ int main(int argc, char** argv) {
     std::vector<char> h(bytes, 7);
 
     // 0. #2409: what the first copy stream and event of a card cost, on a context that is warm (the buffer above is
-    //    allocated, and a first copy has loaded the copy path's code on a thread that is then discarded)
+    //    allocated, and on ROCm/HIP the first stream initializes the CLR/HSA queue pool once per process).
     {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__)
+        cudaStream_t warm_s = nullptr;
+        check(cudaStreamCreateWithFlags(&warm_s, cudaStreamNonBlocking) == cudaSuccess, "HIP warm-up stream");
+        check(cudaStreamDestroy(warm_s) == cudaSuccess, "HIP warm-up stream destroy");
+#endif
         bool fresh_ready = true;
         std::thread probe([&] { fresh_ready = copy_stream_ready(0); });
         probe.join();
@@ -125,6 +130,22 @@ int main(int argc, char** argv) {
     }
     check(fails.load() == 0, "concurrent threads' copies succeed");
     check(copy_streams_created() - s1 <= 6, "ten rounds of 6 concurrent threads create at most 6 more streams");
+
+    // 2b. #10402: multi-MiB pageable host <-> GPU round-trip crossing multiple 2 MiB device boundaries (both aligned & unaligned)
+    {
+        constexpr size_t big_bytes = (5u << 20) + 12345u;
+        constexpr size_t dev_pad = 4096u + 333u;
+        void* d_big = nullptr;
+        check(cudaMalloc(&d_big, big_bytes + dev_pad) == cudaSuccess, "#10402 multi-MiB device buffer");
+        std::vector<uint8_t> h_src(big_bytes), h_dst(big_bytes, 0);
+        for (size_t i = 0; i < big_bytes; ++i)
+            h_src[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xffu);
+        uint8_t* d_ptr = static_cast<uint8_t*>(d_big) + dev_pad;
+        check(copy_nonblocking(d_ptr, h_src.data(), big_bytes, false) == cudaSuccess, "#10402 H2D multi-MiB bounced copy");
+        check(copy_nonblocking(h_dst.data(), d_ptr, big_bytes, false) == cudaSuccess, "#10402 D2H multi-MiB bounced copy");
+        check(std::memcmp(h_src.data(), h_dst.data(), big_bytes) == 0, "#10402 multi-MiB round-trip bit-exact");
+        cudaFree(d_big);
+    }
 
     // 3. a second device has its own
     if (n_dev > 1) {
