@@ -2,6 +2,7 @@
 // Token equality, image identity, and steering mode are all required for reuse.
 #pragma once
 
+#include "strata/core/ckpt_cow.hpp"
 #include "strata/core/conversation_buffer.hpp"
 
 #include <algorithm>
@@ -68,10 +69,13 @@ struct ConversationCheckpoint {
     // Ordinary layer-split checkpoints retain each device's running state.
     // Whole-session parking is currently single-GPU and rejects these parts.
     std::vector<ConversationCheckpoint> stage_parts;
+    // STRATA_CKPT_COW=1 (opt-in, default off): immutable shared payload backing for zero-copy multi-slot checkpoints.
+    std::shared_ptr<const CheckpointSharedPayload> shared_payload;
 
     size_t bytes() const {
         size_t n = ids.capacity() * sizeof(int32_t) + imgs.capacity() * sizeof(ConversationImageKey) +
                gdn.capacity() + ple.capacity() + tails.capacity() + dead.capacity() + block_pos.capacity() +
+               (shared_payload ? shared_payload->bytes() : 0) +
                stage_parts.capacity() * sizeof(ConversationCheckpoint);
         for (const auto& part : stage_parts) n += part.bytes();
         return n;
@@ -160,6 +164,7 @@ inline ConversationCheckpointSplit conversation_checkpoints_split(std::vector<Co
             dst.gdn = std::move(src.gdn); dst.dev_tag = src.dev_tag; dst.ple = std::move(src.ple);
             dst.tails = std::move(src.tails); dst.dead = std::move(src.dead);
             dst.block_pos = std::move(src.block_pos);
+            dst.shared_payload = std::move(src.shared_payload);
         }
         c.stage_parts.clear();
         out.stage0.push_back(std::move(c));
@@ -291,6 +296,45 @@ inline bool parse_conversation_cache_swap_block_mib(std::string_view text, int& 
 // The parser bounds this value; zero leaves the original switch/retain path alone.
 inline constexpr size_t conversation_cache_swap_block_bytes(int mib) {
     return (size_t) mib << 20;
+}
+
+/// The conversation `e` snapshots was continued by the request whose tokens are `ids` (checkpoint chain `checks`), but not by
+/// appending: a client (an agent harness) re-renders the reply the engine generated, so `e`'s live tokens agree with `ids` up to
+/// a point L and differ after it, and `e`'s checkpoints deeper than L (taken in that rewritten tail) can never be a prefix of a
+/// request that follows `ids`.  Then `e` adds nothing the outgoing chain does not hold when
+///  - the rewritten tail is a minority of `e` (at most a quarter of its live tokens), and
+///  - the deepest checkpoint of `e` that `ids` extends exists and the chain holds it (or `ids` is it).
+/// Same pictures below that checkpoint; a pinned shared prefix is kept.
+template<class E>
+bool conversation_rewritten_tail_held(const E& e, const std::vector<int32_t>& ids,
+                                      const std::vector<ConversationImageKey>& images,
+                                      const std::vector<ConversationCheckpoint>& checks) {
+    const size_t n = e.live.ids.size();
+    if (n == 0) return false;
+    for (const auto& c : e.checkpoints) if (c.pinned) return false;
+    const size_t lim = std::min(n, ids.size());
+    size_t l = 0;
+    while (l < lim && e.live.ids[l] == ids[l]) ++l;
+    if (n - l > n / 4) return false;
+    const ConversationCheckpoint* p = nullptr;
+    for (const auto& c : e.checkpoints) {
+        if (c.ids.empty() || c.ids.size() > l || (p && c.ids.size() <= p->ids.size())) continue;
+        if (!std::equal(c.ids.begin(), c.ids.end(), ids.begin())) continue;
+        size_t within = 0;
+        for (const auto& m : images) if (m.start < (int64_t) c.ids.size()) ++within;
+        if (within != c.imgs.size()) continue;
+        bool ok = true;
+        for (const auto& k : c.imgs) {
+            bool found = false;
+            for (const auto& m : images) if (m == k) { found = true; break; }
+            if (!found) { ok = false; break; }
+        }
+        if (ok) p = &c;
+    }
+    if (!p) return false;
+    if (p->ids.size() == ids.size() && p->imgs == images) return true;
+    for (const auto& k : checks) if (k.ids == p->ids && k.imgs == p->imgs) return true;
+    return false;
 }
 
 class ConversationCache {
@@ -456,10 +500,10 @@ public:
     // with take() but still alive during the exchange; count it against RAM too.
     bool make_room(size_t incoming, size_t held = 0) {
         if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
-        auto stays = [&](size_t i) { return entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_); };
+        auto stays = [&](size_t i) { return sticky(i); };
         if (guarded_ != 0 && index_of(guarded_) != SIZE_MAX) {
-            // with everything else gone, would it fit beside the entries that stay (the guarded donor and any pinned
-            // shared prefix)?  If not, evict nothing
+            // with everything else gone, would it fit beside the entries that stay (the guarded donor and the newest
+            // pinned shared prefix)?  If not, evict nothing
             size_t kept = 0, kept_bytes = 0;
             for (size_t i = 0; i < entries_.size(); ++i)
                 if (stays(i)) { ++kept; kept_bytes += entries_[i].bytes(); }
@@ -467,8 +511,7 @@ public:
         }
         {
             // #5697: decide before anything goes.  With every entry that may go gone, would the image fit beside the
-            // ones that stay (a pinned shared prefix)?  If not, the park is refused with the cache as it was: before,
-            // the loop below evicted every other conversation (and the retained K/V) and then refused anyway.
+            // ones that stay?  If not, the park is refused with the cache as it was.
             size_t kept = 0, kept_bytes = 0;
             for (size_t i = 0; i < entries_.size(); ++i)
                 if (stays(i)) { ++kept; kept_bytes += entries_[i].bytes(); }
@@ -479,8 +522,8 @@ public:
         trim_pool(held + incoming);
         if (bytes() > budget_ - held - incoming) reuse_ = {};
         while (!entries_.empty() && (entries_.size() >= slots_ || bytes_ > budget_ - held - incoming)) {
-            // the oldest entry that does not hold a pinned shared prefix leaves; with only pinned ones left the new
-            // image does not fit (the caller skips parking it - the pinned prefix is what the queries come back to)
+            // the oldest entry that does not hold a pinned shared prefix leaves, then the oldest pinned one but the
+            // newest (#2255); with only the newest pinned one and the guarded donor left the new image does not fit
             if (!drop_oldest()) return false;
         }
         trim_pool(held + incoming);   // (an evicted image that lived in the pool left its bytes idle)
@@ -489,12 +532,7 @@ public:
 
     // The parked conversation that has gone unused the longest, for the callers that free RAM one entry at a time
     // and read MemAvailable after each (the physical-RAM admission gate in generate.cpp, session_save_reclaim).
-    // #5697: a ConversationBuffer's segments are plain allocations of up to 16 MiB; once glibc's dynamic mmap
-    // threshold has risen (the first freed segment raises it), they come from the heap, and free() hands back only
-    // the heap's top - an entry below a newer one stayed resident and the gate read no change.  So the freed memory
-    // is handed back here (release_free_heap).  make_room() drops entries without it: its room is for the image
-    // that is allocated right after, which reuses that memory.
-    // False when none can go (empty, or only entries that hold a pinned shared prefix are left).
+    // False when none can go (empty, or only the newest pinned shared prefix and the guarded donor are left).
     bool evict_oldest() {
         if (!drop_oldest()) return false;
         release_free_heap();
@@ -502,17 +540,16 @@ public:
     }
     /// The bytes the next evict_oldest() frees (0: nothing can go) - for the RAM gate's progress check (evict_for_ram)
     size_t oldest_evictable_bytes() const {
-        for (size_t i = 0; i < entries_.size(); ++i)
-            if (!entries_[i].pinned() && !(guarded_ != 0 && serials_[i] == guarded_)) return entries_[i].bytes();
-        return 0;
+        const size_t i = pick_victim();
+        return i == SIZE_MAX ? 0 : entries_[i].bytes();
     }
     /// #2253 (PR by alanthinker, from Arthur031221's #1394): what evict_oldest() could give back in all - every parked entry
-    /// that may go (the same rule as oldest_evictable_bytes: no pinned shared prefix, not the guarded donor).  The RAM gate
+    /// that may go (the same rule as oldest_evictable_bytes: not sticky).  The RAM gate
     /// evicts nothing when even all of it would leave the park short.
     size_t evictable_bytes() const {
         size_t n = 0;
         for (size_t i = 0; i < entries_.size(); ++i)
-            if (!entries_[i].pinned() && !(guarded_ != 0 && serials_[i] == guarded_)) n += entries_[i].bytes();
+            if (!sticky(i)) n += entries_[i].bytes();
         return n;
     }
 
@@ -572,7 +609,8 @@ public:
             for (const auto& c : e.checkpoints)
                 if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
             if (e.cvec == cvec && !(guarded_ != 0 && serials_[i] == guarded_) &&
-                ((deepest && !deepest->ids.empty() && held(*deepest)) || live_extended_by(e, ids, images))) {
+                ((deepest && !deepest->ids.empty() && held(*deepest)) || live_extended_by(e, ids, images) ||
+                 conversation_rewritten_tail_held(e, ids, images, checkpoints))) {
                 if (dropped_tokens) dropped_tokens->push_back(e.live.ids.size());
                 bytes_ -= e.bytes();
                 erase(i);
@@ -628,7 +666,8 @@ public:
             for (const auto& k : checkpoints)
                 if (deepest && !deepest->ids.empty() && !holds && k.ids == deepest->ids && k.imgs == deepest->imgs) holds = true;
             if (holds) longest = std::max(longest, deepest->ids.size());
-            else if (live_extended_by(e, ids, images)) longest = std::max(longest, e.live.ids.size());   // (no checkpoint chain to report)
+            else if (live_extended_by(e, ids, images) || conversation_rewritten_tail_held(e, ids, images, checkpoints))
+                longest = std::max(longest, e.live.ids.size());   // (no checkpoint chain or rewritten tail)
         }
         return longest;
     }
@@ -681,19 +720,36 @@ private:
         const size_t total = bytes() + pool_->idle_bytes();
         if (incoming_and_held > budget_ || total > budget_ - incoming_and_held) pool_->shrink(total - (budget_ - std::min(budget_, incoming_and_held)));
     }
+    // #2255: the guarded donor and the newest pinned shared-prefix entry always stay; older pinned entries may be
+    // evicted after all unpinned entries so stale pinned prefixes never deadlock the cache.
+    size_t newest_pinned_index() const {
+        for (size_t i = entries_.size(); i-- > 0;)
+            if (entries_[i].pinned()) return i;
+        return SIZE_MAX;
+    }
+    bool sticky(size_t i) const {
+        if (guarded_ != 0 && serials_[i] == guarded_) return true;
+        if (!entries_[i].pinned()) return false;
+        return i == newest_pinned_index();
+    }
+    size_t pick_victim() const {
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (!entries_[i].pinned() && !(guarded_ != 0 && serials_[i] == guarded_)) return i;
+        const size_t np = newest_pinned_index();
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (entries_[i].pinned() && i != np && !(guarded_ != 0 && serials_[i] == guarded_)) return i;
+        return SIZE_MAX;
+    }
     // evict_oldest() without handing the memory back (make_room's loop)
     bool drop_oldest() {
-        // the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor
-        for (size_t i = 0; i < entries_.size(); ++i) {
-            if (entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_)) continue;
-            bytes_ -= entries_[i].bytes();
-            SavedConversation victim = sink_ ? std::move(entries_[i]) : SavedConversation{};
-            erase(i);
-            ++evictions_;
-            if (sink_) sink_(std::move(victim));   // (its RAM is freed when the sink is done with it)
-            return true;
-        }
-        return false;
+        const size_t i = pick_victim();
+        if (i == SIZE_MAX) return false;
+        bytes_ -= entries_[i].bytes();
+        SavedConversation victim = sink_ ? std::move(entries_[i]) : SavedConversation{};
+        erase(i);
+        ++evictions_;
+        if (sink_) sink_(std::move(victim));   // (its RAM is freed when the sink is done with it)
+        return true;
     }
     void erase(size_t index) {
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);

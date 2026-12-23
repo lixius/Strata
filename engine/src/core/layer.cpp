@@ -35,6 +35,7 @@
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -45,6 +46,7 @@
 #include <limits>
 #ifndef _WIN32
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 #include <memory>
 #include <vector>
@@ -589,10 +591,58 @@ uint64_t g_kv_host_bytes = 0;
 // staging buffers. Elsewhere cudaHostAlloc stays first. Either way the other method is the fallback when the first
 // is refused. STRATA_KV_HOST_REGISTER=1/0 forces registering first or cudaHostAlloc first. Like the cudaHostAlloc
 // copy it lives as long as the process.
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+// #10733: ROCm libamdhip64 can segfault instead of returning OOM when pinned host KV
+// exceeds the Linux AMDGPU TTM page limit (~50% RAM by default).  Query ttm.pages_limit
+// (falling back to 50% physical RAM) and keep a safe margin before calling hipHostAlloc /
+// hipHostRegister so oversized contexts fail cleanly with an actionable OOM message.
+// Opt-out: STRATA_HIP_TTM_GUARD=0.
+static uint64_t hip_linux_ttm_pin_cap_bytes() {
+    if (const char* e = std::getenv("STRATA_HIP_TTM_GUARD"); e != nullptr && e[0] == '0') return 0;
+    uint64_t limit = 0;
+    if (std::FILE* f = std::fopen("/sys/module/ttm/parameters/pages_limit", "r")) {
+        unsigned long long pages = 0;
+        if (std::fscanf(f, "%llu", &pages) == 1 && pages > 0 && pages < (1ull << 48)) {
+            limit = (uint64_t) pages * 4096ull;
+        }
+        std::fclose(f);
+    }
+    if (limit == 0) {
+        const long phys_pages = sysconf(_SC_PHYS_PAGES);
+        const long page_sz = sysconf(_SC_PAGESIZE);
+        if (phys_pages > 0 && page_sz > 0) {
+            limit = ((uint64_t) phys_pages * (uint64_t) page_sz) / 2ull;
+        }
+    }
+    if (limit == 0) return 0;
+    const uint64_t margin = std::max<uint64_t>(1024ull << 20, limit / 8ull);
+    return limit > margin ? (limit - margin) : 0;
+}
+static std::atomic<uint64_t> g_hip_kv_pinned_bytes{0};
+#endif
+
 uint8_t* kv_host_alloc(uint64_t bytes) {
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+    {
+        const uint64_t cap = hip_linux_ttm_pin_cap_bytes();
+        const uint64_t cur = g_hip_kv_pinned_bytes.load(std::memory_order_relaxed);
+        if (cap > 0 && (bytes > cap || cur + bytes > cap)) {
+            std::fprintf(stderr,
+                         "strata: KV streaming: requested %.2f GiB (+ %.2f GiB already pinned) exceeds Linux AMDGPU TTM pin ceiling (%.2f GiB); "
+                         "lower --max-context or raise ttm.pages_limit (#10733)\n",
+                         (double) bytes / 1073741824.0, (double) cur / 1073741824.0, (double) cap / 1073741824.0);
+            return nullptr;
+        }
+    }
+#endif
     auto host_alloc = [](uint64_t n) -> uint8_t* {
         uint8_t* h = nullptr;
-        if (strata::core::host_alloc_guarded((void**) &h, n, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) return h;
+        if (strata::core::host_alloc_guarded((void**) &h, n, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+            g_hip_kv_pinned_bytes.fetch_add(n, std::memory_order_relaxed);
+#endif
+            return h;
+        }
         (void) cudaGetLastError();
         return nullptr;
     };
@@ -612,6 +662,9 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
             munmap(m, (size_t) n);
             return nullptr;
         }
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+        g_hip_kv_pinned_bytes.fetch_add(n, std::memory_order_relaxed);
+#endif
         static bool said = false;
         if (!said) {
             std::fprintf(stderr, "strata: KV streaming: the host copy is pinned with cudaHostRegister\n");

@@ -1,4 +1,6 @@
 #include "strata/core/conversation_cache.hpp"
+#include "strata/core/lm_stage_plan.hpp"
+#include "strata/core/vmm.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -1297,6 +1299,82 @@ int main() {
 
         check(conversation_checkpoints_prefixing(checks, live, true).empty(),
               "#2518: an image prompt carries no checkpoints (its tokens do not match again)");
+    }
+    {   // Stage Q4-19: STRATA_CKPT_COW, conversation_rewritten_tail_held, #2255 multi-pin eviction, #10724 lm_stage_plan, #10938 hip_kv_trim_keep_mapped
+        check(!strata::core::ckpt_cow_parse(nullptr) && !strata::core::ckpt_cow_parse("") &&
+              !strata::core::ckpt_cow_parse("0") && !strata::core::ckpt_cow_parse("true") &&
+              strata::core::ckpt_cow_parse("1"), "ckpt_cow_parse strict '1' only");
+        ConversationCheckpoint c;
+        c.ids = {1, 2, 3, 4};
+        c.gdn.assign(128, 0x5A);
+        c.ple.assign(32, 0x3C);
+        c.tails.assign(16, 0x11);
+        c.dead.assign(16, 0x22);
+        c.block_pos.assign(4, 0x33);
+        const uint8_t* raw_gdn = c.gdn.data();
+        strata::core::ckpt_freeze_shared(c);
+        check(strata::core::ckpt_is_shared(c) && c.gdn.empty() && strata::core::ckpt_gdn(c).data() == raw_gdn &&
+              strata::core::ckpt_gdn(c).size() == 128 && strata::core::ckpt_ple(c).size() == 32,
+              "ckpt_freeze_shared moves without copying");
+        ConversationCheckpoint c2 = c;
+        check(c2.shared_payload.get() == c.shared_payload.get() && c2.shared_payload.use_count() == 2 &&
+              strata::core::ckpt_gdn(c2).data() == raw_gdn,
+              "frozen checkpoint copies share immutable payload in O(1)");
+        strata::core::ckpt_reset_shared(c2);
+        check(!strata::core::ckpt_is_shared(c2) && c.shared_payload.use_count() == 1,
+              "ckpt_reset_shared drops ref without disturbing original");
+
+        // conversation_rewritten_tail_held: agent rewrites final 15% of reply while keeping checkpoint at 80%
+        SavedConversation old = image({1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20});
+        ConversationCheckpoint ck;
+        ck.ids = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+        ck.gdn.resize(64, 9);
+        old.checkpoints.push_back(ck);
+        std::vector<int32_t> rewritten = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,99,100,101};
+        std::vector<ConversationCheckpoint> new_checks = {ck};
+        check(strata::core::conversation_rewritten_tail_held(old, rewritten, {}, new_checks),
+              "rewritten tail <=25% with held checkpoint is superseded");
+        std::vector<int32_t> unrelated = {1,2,3,4,5,6,7,8,9,10,99,99,99,99,99,99,99,99,99,99};
+        check(!strata::core::conversation_rewritten_tail_held(old, unrelated, {}, new_checks),
+              "diverging >25% is NOT superseded");
+        ConversationCache rcache(old.bytes() * 4, 4);
+        check(rcache.put(std::move(old)) && rcache.size() == 1, "parked rewritten-tail baseline");
+        check(rcache.drop_superseded(rewritten, {}, new_checks, true) == 1 && rcache.size() == 0,
+              "drop_superseded drops rewritten-tail snapshot");
+
+        // #2255: two pinned entries -> older pin can be evicted while newest pin stays
+        auto make_pin = [&](std::vector<int32_t> ids) {
+            auto s = image(ids);
+            ConversationCheckpoint p;
+            p.ids = {ids[0], ids[1]};
+            p.pinned = true;
+            p.gdn.resize(64, 1);
+            s.checkpoints.push_back(std::move(p));
+            return s;
+        };
+        auto pin_a = make_pin({10, 20, 30});
+        auto pin_b = make_pin({40, 50, 60});
+        const size_t pb = pin_a.bytes();
+        ConversationCache pcache(pb * 2 + 64, 2);
+        check(pcache.put(std::move(pin_a)) && pcache.put(std::move(pin_b)) && pcache.size() == 2,
+              "#2255: two pinned entries parked");
+        check(pcache.put(image({70, 80, 90})) && pcache.size() == 2 && pcache.evictions() == 1,
+              "#2255: older pinned entry evicted when newer pin exists");
+        check(pcache.best(std::vector<int32_t>{40, 50, 99}, {}, true).tokens == 2,
+              "#2255: newest pinned entry stays protected");
+
+        // #10724 lm_stage_plan
+        check(strata::core::lm_max_grp_staged(16, 32) == 16, "lm_max_grp_staged 16/32");
+        check(strata::core::lm_max_grp_staged(16, 12) == 6, "lm_max_grp_staged caps at stage_n/2");
+        check(strata::core::lm_max_grp_staged(16, 1) == 1, "lm_max_grp_staged floor 1");
+        check(strata::core::lm_lookahead(true, 12, 6) == 5, "lm_lookahead grouped");
+        check(strata::core::lm_lookahead(false, 8, 4) == 7, "lm_lookahead ungrouped");
+
+        // #10938 hip_kv_trim_keep_mapped
+        check(strata::core::hip_kv_trim_keep_mapped(true, false, nullptr), "Linux HIP keeps elastic KV mapped by default");
+        check(!strata::core::hip_kv_trim_keep_mapped(true, false, "0"), "STRATA_Q4_ELASTIC_KEEP=0 restores hand-back");
+        check(!strata::core::hip_kv_trim_keep_mapped(true, true, nullptr), "Windows HIP unchanged");
+        check(!strata::core::hip_kv_trim_keep_mapped(false, false, nullptr), "CUDA unchanged");
     }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }

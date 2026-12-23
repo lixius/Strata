@@ -2640,7 +2640,7 @@ public:
         return given;
     }
     void give(ConvCheckpoint&& c) {
-        if (!on_ || c.gdn.empty()) return;
+        if (!on_ || c.shared_payload != nullptr || c.gdn.empty()) return;
         strata::core::conversation_checkpoint_join(c.gdn.data());
         clear_marks(c);
         std::lock_guard<std::mutex> lk(mu_);
@@ -3672,18 +3672,23 @@ static void exit_if_gpu_fatal(const std::string& err) {
         }
         if (fire) exit_gpu_fatal("injected (STRATA_INJECT_FATAL): an illegal memory access was encountered");
     }
+    static const char* const gone[] = {"illegal memory access", "illegal address", "unspecified launch failure", "launch failure",
+                                       "hardware exception", "illegal instruction", "misaligned address", "uncorrectable", "launch timed out",
+                                       "device-side assert", "device lost"};
+    const auto has_fatal_phrase = [](const std::string& s) {
+        for (const char* w : gone)
+            if (s.find(w) != std::string::npos) return true;
+        return false;
+    };
     const cudaError_t sticky = cudaPeekAtLastError();
     if (sticky != cudaSuccess) {
         // (by the runtime's own text, so that CUDA, HIP and SYCL builds read it the same way)
         const std::string text = cudaGetErrorString(sticky);
-        static const char* const gone[] = {"illegal memory access", "illegal address", "unspecified launch failure", "launch failure",
-                                           "hardware exception", "illegal instruction", "misaligned address", "uncorrectable", "launch timed out",
-                                           "device-side assert"};
-        bool context_gone = false;
-        for (const char* w : gone)
-            if (text.find(w) != std::string::npos) context_gone = true;
-        if (context_gone) exit_gpu_fatal(err.empty() ? std::string(cudaGetErrorString(sticky)) : err);
+        if (has_fatal_phrase(text)) exit_gpu_fatal(err.empty() ? text : err);
     }
+    // #10775: even when an upstream error path already consumed the sticky runtime status, a fatal phrase in `err`
+    // means the device context is poisoned and must exit cleanly so the server restarts it rather than hanging.
+    if (!err.empty() && has_fatal_phrase(err)) exit_gpu_fatal(err);
 }
 
 namespace {
@@ -4843,6 +4848,26 @@ int main(int argc, char** argv) {
         return n > 0 ? n : 0;
     }();
     strata::core::set_primary_device(primary_device);
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+    if (primary_device == 0) {
+        // #10603: validate HIP device visibility before any host-pin / arena allocation so a stale
+        // --gpu / HIP_VISIBLE_DEVICES index or broken driver fails with a clear diagnostic.
+        int n_vis = 0;
+        const cudaError_t hip_rc = cudaGetDeviceCount(&n_vis);
+        if (hip_rc != cudaSuccess || n_vis < 1) {
+            (void) cudaGetLastError();
+            const char* hvd = std::getenv("HIP_VISIBLE_DEVICES");
+            std::fprintf(stderr,
+                         "strata generate: no ROCm/HIP GPU is visible (%s)%s%s. "
+                         "Check that your AMD driver supports ROCm/HIP and that --gpu / HIP_VISIBLE_DEVICES "
+                         "does not select a disabled or removed GPU index (#10603).\n",
+                         hip_rc != cudaSuccess ? cudaGetErrorString(hip_rc) : "0 devices",
+                         (hvd && hvd[0]) ? " with HIP_VISIBLE_DEVICES=" : "",
+                         (hvd && hvd[0]) ? hvd : "");
+            return 2;
+        }
+    }
+#endif
     // parking with --layer-split saves every stage (SavedConversation::stage_images)
     // Layer split (multi-GPU): the later stages run layers [K_i, K_i+1) on their own GPUs (--split-device, default
     // the next visible ones); "auto" places the K from each GPU's free VRAM once the weights are in (below).  KV
@@ -8425,13 +8450,30 @@ int main(int argc, char** argv) {
 #endif
                     }
                 } else if (df2_solo) {
-                    std::fprintf(stderr, "strata generate: --draft dflash2 --draft-fallback none: %s. DFlash2 needs about 1.2 GiB of VRAM; there is no MTP to draft instead, so the start ends here%s\n",
-                                 err.c_str(), vram_free_note().c_str());
+                    const bool oom_like = err.find("out of memory") != std::string::npos ||
+                                          err.find("VRAM") != std::string::npos ||
+                                          err.find("alloc") != std::string::npos ||
+                                          err.find("memory") != std::string::npos;
+                    if (oom_like) {
+                        std::fprintf(stderr, "strata generate: --draft dflash2 --draft-fallback none: %s. DFlash2 needs about 1.2 GiB of VRAM; there is no MTP to draft instead, so the start ends here%s\n",
+                                     err.c_str(), vram_free_note().c_str());
+                    } else {
+                        std::fprintf(stderr, "strata generate: --draft dflash2 --draft-fallback none: %s; there is no MTP to draft instead, so the start ends here%s\n",
+                                     err.c_str(), vram_free_note().c_str());
+                    }
                     return 1;
                 } else {
-                    std::fprintf(stderr, "strata generate: --draft dflash2: %s. DFlash2 needs about 1.2 GiB of VRAM (the pack 0.76 GiB, its buffers and K/V ring "
-                                         "0.25 GiB, a draft head 0.2 GiB); start with --vram-reserve-mib 1900 to keep it (the expert cache then gives up about 2.5%% "
-                                         "of its experts to the CPU), or a smaller --max-context. The MTP drafts instead.\n", err.c_str());
+                    const bool oom_like = err.find("out of memory") != std::string::npos ||
+                                          err.find("VRAM") != std::string::npos ||
+                                          err.find("alloc") != std::string::npos ||
+                                          err.find("memory") != std::string::npos;
+                    if (oom_like) {
+                        std::fprintf(stderr, "strata generate: --draft dflash2: %s. DFlash2 needs about 1.2 GiB of VRAM (the pack 0.76 GiB, its buffers and K/V ring "
+                                             "0.25 GiB, a draft head 0.2 GiB); start with --vram-reserve-mib 1900 to keep it (the expert cache then gives up about 2.5%% "
+                                             "of its experts to the CPU), or a smaller --max-context. The MTP drafts instead.\n", err.c_str());
+                    } else {
+                        std::fprintf(stderr, "strata generate: --draft dflash2: %s; the MTP drafts instead.\n", err.c_str());
+                    }
                 }
             } else if (df2_solo) {
                 std::fprintf(stderr, "strata generate: --draft dflash2 --draft-fallback none: DFlash2 is off here: %s; there is no MTP to draft instead, so the start ends here\n", why);
@@ -11877,6 +11919,20 @@ int main(int argc, char** argv) {
     // profile's hottest experts the GPU does not hold.  Run on a quiet device (as kvg_ensure's `quiesce`).
     auto kvg_trim = [&](int64_t cells, int64_t hold) -> bool {   // `hold`: the cells a parked conversation could need
         if (!kvg.on || !kvg.from_cache) return true;   // new VRAM only: nothing to hand back to the cache
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+        // #7884 / #10938: on Linux ROCm, unmapping grown K/V chunks and remapping them back into the expert cache
+        // triggers UTCL2 page faults on the next SDMA/shader write. Keep grown K/V chunks mapped by default
+        // (`STRATA_Q4_ELASTIC_KEEP=0` restores hand-back).
+        static const bool hip_keep_kv = strata::core::hip_kv_trim_keep_mapped(
+            true,
+#if defined(_WIN32)
+            true,
+#else
+            false,
+#endif
+            std::getenv("STRATA_Q4_ELASTIC_KEEP"));
+        if (hip_keep_kv) return true;
+#endif
         // #1128: a parked conversation comes back through kvg_ensure's grow, so a K/V that fell to a short request's
         // size is grown again (its experts shuffled again) after every short request in between: the K/V keeps the
         // longest parked conversation's cells while it is parked
@@ -21671,10 +21727,16 @@ int main(int argc, char** argv) {
                         sl.partial_from0 = read_from == 0 || resumed_from0;
                         if (planned) sl.partial_plan = plan;   // the resend reads the rest in these chunks
                         sl.cvec = cvec_cached;
-                        for (const ConvCheckpoint& c : checks)   // the root / periodic checkpoints of this read
+                        for (ConvCheckpoint& c : checks)   // the root / periodic checkpoints of this read
                             if ((int64_t) c.ids.size() <= q && std::equal(c.ids.begin(), c.ids.end(), ids.begin(),
-                                    [](int32_t x, int64_t y) { return (int64_t) x == y; }))
+                                    [](int32_t x, int64_t y) { return (int64_t) x == y; })) {
+                                if (strata::core::ckpt_cow_enabled() && !c.shared_payload) {
+                                    strata::core::conversation_checkpoint_join(c.gdn.data());
+                                    for (auto& p : c.stage_parts) strata::core::conversation_checkpoint_join(p.gdn.data());
+                                    strata::core::ckpt_freeze_shared(c);
+                                }
                                 sl.checks.push_back(c);
+                            }
                         yielded_at = q;
                         yielded_slot = ys;
                         std::fprintf(stderr, "strata batch: the prompt read gives way at %lld of %lld tokens; slot %d "
@@ -24721,10 +24783,10 @@ int main(int argc, char** argv) {
                     }
                     sl.cvec = cvec_cached;
                     sl.img = !live_imgs.empty();   // pictures: not matched again by tokens alone, so not cached
-                    const ConvCheckpoint* best = nullptr;
+                    ConvCheckpoint* best = nullptr;
                     size_t best_at = 0;   // its place in `checks` (STRATA_SLOT_CKPT_MOVE)
                     for (size_t i = 0; i < checks.size(); ++i) {
-                        const ConvCheckpoint& c = checks[i];
+                        ConvCheckpoint& c = checks[i];
                         if (c.ids.size() < live.size() && (best == nullptr || c.ids.size() > best->ids.size()) &&
                             std::equal(c.ids.begin(), c.ids.end(), live.begin())) {
                             best = &c;
@@ -24734,7 +24796,7 @@ int main(int argc, char** argv) {
                     bool best_lent = false;
                     // STRATA_SLOT_CKPT_MOVE: the checkpoint this request mounted from another slot (that slot keeps it)
                     if (lent_slot >= 0 && lent_slot != admit_slot && (best == nullptr || (int64_t) best->ids.size() < resume))
-                        for (const ConvCheckpoint& c : bs[(size_t) lent_slot].checks)
+                        for (ConvCheckpoint& c : bs[(size_t) lent_slot].checks)
                             if ((int64_t) c.ids.size() == resume && c.ids.size() < live.size() &&
                                 std::equal(c.ids.begin(), c.ids.end(), live.begin())) {
                                 best = &c;
@@ -24746,7 +24808,23 @@ int main(int argc, char** argv) {
                                            !best->pinned && ((turn_at > 0 && (int64_t) best->ids.size() == turn_at) ||
                                             (int64_t) best->ids.size() == moved_in);
                     const auto tc3 = Clock::now();
-                    auto push_ckpt_copy = [&](const ConvCheckpoint& src_c) {
+                    auto push_ckpt_copy = [&](ConvCheckpoint& src_c) {
+                        if (strata::core::ckpt_cow_enabled()) {
+                            static bool cow_logged = false;
+                            if (!cow_logged) {
+                                cow_logged = true;
+                                std::fprintf(stderr, "strata serve: STRATA_CKPT_COW=1 active (zero-copy immutable shared checkpoints)\n");
+                            }
+                            if (!src_c.shared_payload) {
+                                strata::core::conversation_checkpoint_join(src_c.gdn.data());
+                                for (auto& p : src_c.stage_parts) strata::core::conversation_checkpoint_join(p.gdn.data());
+                                strata::core::ckpt_freeze_shared(src_c);
+                            }
+                            if (src_c.shared_payload) {
+                                sl.checks.push_back(src_c);
+                                return;
+                            }
+                        }
                         if (ckpt_pool.on()) {   // a copy into a dropped checkpoint's vectors (their pages are in)
                             ConvCheckpoint c = ckpt_pool.take();
                             c = src_c;
@@ -24761,7 +24839,7 @@ int main(int argc, char** argv) {
                         // message-boundary or root checkpoint held by the slot.
                         for (size_t i = 0; i < checks.size(); ++i) {
                             if (best != nullptr && !best_lent && i == best_at) continue;
-                            const ConvCheckpoint& c = checks[i];
+                            ConvCheckpoint& c = checks[i];
                             if (best != nullptr && c.ids.size() == best->ids.size()) continue;
                             if (c.ids.size() < live.size() && std::equal(c.ids.begin(), c.ids.end(), live.begin()))
                                 push_ckpt_copy(c);
