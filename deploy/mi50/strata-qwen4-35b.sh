@@ -40,6 +40,7 @@
 #                                        dual/learn 启动引擎原生 --draft auto 双驻 DFlash2+MTP 并在推理中按请求类型 Bandit 自动切换, 仅支持单路 P=1)
 #    DRAFT_RULE=learn|df2|mtp (DRAFTING=dual 下的默认路由规则, 默认 learn; 单请求也可传 draft=mtp|dflash2)  DRAFT_MTP_SPEC=4  DRAFT_LOG=0|1
 #    DF2_MODEL=auto|quantmind|blackwellboy|oceanz|radixark|dari|incoai (auto: sc117/huihui 优先 QuantMind Uncensored-Agent DFlash2，official 优先 OceanZ WiSE-FT 524K，缺失时依次回退 OceanZ -> RadixArk)
+#    DF2_SEL_Q4=1|0 (默认 1 使用省 174 MiB 显存的 Q4_0 selector codebook；设为 0 时优先选用未量化 BF16 selector .q4_0.pack，长上下文代码/Agent 更强但多占 174 MiB)
 #    DF2_PACK_CTR=/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-quantmind_unc_agent.q4_0-selq4.pack (显式指定时优先覆盖 DF2_MODEL)
 #    DF2_VOCAB_CTR=/work/Strata-data/dflash2/qwen4_vocab_144k.bin (仅 DF2_HEAD=pruned 时生效)
 #    DRAFT_CONF=0.30  DF2_MIN_T=2  DF2_LOOKUP_SKIP=8  DF2_SHADOW_SKIP=8  DF2_ATTN_MODE=causal|noncausal  DF2_PROB=1  DF2_PROB_DT=0.75  DF2_BLOCK_VERIFY=1  DF2_HEAD=native|pruned (默认 native 全量 248K SoA 零漏词最优)
@@ -54,7 +55,7 @@
 #    RAM+SSD 两级会话缓存 (默认全档接入统一跨模型 200 GiB 全局 LRU 共享池, 模型分桶互不干扰):
 #      CONV_CACHE_MIB=49152  CONV_CACHE_SLOTS=64  CONV_SPILL_MIB=204800  CONV_SPILL_PERSIST=1
 #      CONV_SPILL_POOL_ROOT=/work/Strata-data/conversation-spill-pool  CONV_SPILL_SHARED_POOL=1
-#      CONV_SPILL_DIR=<pool_root>/qwen4-<model>-<quant>  EXACT_REPLY_CACHE=1
+#      CONV_SPILL_DIR=<pool_root>/qwen4-<model>-<quant>  EXACT_REPLY_CACHE=1  RESTORE_REASONING=1 (#10018 客户端剥离 reasoning_content 时自动回补以命中 KV/精确复原缓存)  STRATA_HIP_CONV_BOUNCE=1 (#10402 ROCm 7.x 2 MiB 锁页中转防 SDMA1 页错误)
 #      CONV_CACHE_MIN_FREE_MIB=""  CONV_CACHE_MIN_TOKENS=""
 #    REASONING_CLOSE_RETRY=1 (#1053: 未闭合 </think> 吐 EOS 时自动补 </think> 续写答案)  DEFAULT_TEMP="" (留空沿用 qwen4exp 模型卡默认采样; 可设 0.6 等)
 #    HOST=127.0.0.1  PORT=8082  API_KEY=""  CTR_NAME=strata714
@@ -379,23 +380,40 @@ NR_HUGEPAGES="${NR_HUGEPAGES:-auto}"
 # Speculative drafting: auto prefers QuantMind Uncensored-Agent DFlash2 for abliterated models (sc117/huihui) and OceanZ WiSE-FT for official, falling back to OceanZ -> RadixArk -> embedded blk.40 MTP (695 MiB)
 DRAFTING="${DRAFTING:-auto}"
 DF2_MODEL="${DF2_MODEL:-auto}"
+DF2_SEL_Q4="${DF2_SEL_Q4:-1}"
 if [[ -z "${DF2_PACK_CTR:-}" ]]; then
+  _df2_suffix=".q4_0-selq4.pack"
+  if [[ "$DF2_SEL_Q4" == "0" ]]; then
+    _df2_suffix=".q4_0.pack"
+  fi
+  _pick_df2_pack() {
+    local base="$1"
+    if [[ "$DF2_SEL_Q4" == "0" && "$ACTION" == "start" ]] && docker exec "$CTR_NAME" test -f "${base}.q4_0.pack" 2>/dev/null; then
+      echo "${base}.q4_0.pack"
+    else
+      echo "${base}.q4_0-selq4.pack"
+    fi
+  }
   case "$DF2_MODEL" in
     auto)
-      if [[ "$ACTION" == "start" ]] && [[ "$MODEL" == "sc117" || "$MODEL" == "huihui" ]] && docker exec "$CTR_NAME" test -f /work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-quantmind_unc_agent.q4_0-selq4.pack 2>/dev/null; then
+      if [[ "$ACTION" == "start" ]] && [[ "$MODEL" == "sc117" || "$MODEL" == "huihui" ]] && docker exec "$CTR_NAME" test -f "/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-quantmind_unc_agent${_df2_suffix}" 2>/dev/null; then
+        DF2_PACK_CTR="/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-quantmind_unc_agent${_df2_suffix}"
+      elif [[ "$ACTION" == "start" ]] && [[ "$MODEL" == "sc117" || "$MODEL" == "huihui" ]] && docker exec "$CTR_NAME" test -f /work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-quantmind_unc_agent.q4_0-selq4.pack 2>/dev/null; then
         DF2_PACK_CTR="/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-quantmind_unc_agent.q4_0-selq4.pack"
+      elif [[ "$ACTION" == "start" ]] && docker exec "$CTR_NAME" test -f "/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-oceanz${_df2_suffix}" 2>/dev/null; then
+        DF2_PACK_CTR="/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-oceanz${_df2_suffix}"
       elif [[ "$ACTION" == "start" ]] && docker exec "$CTR_NAME" test -f /work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-oceanz.q4_0-selq4.pack 2>/dev/null; then
         DF2_PACK_CTR="/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-oceanz.q4_0-selq4.pack"
       else
-        DF2_PACK_CTR="/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack"
+        DF2_PACK_CTR="$(_pick_df2_pack /work/Strata-data/dflash2/qwen4-35b-a3b-dflash2)"
       fi
       ;;
-    quantmind|quantmind_unc|quantmind_unc_agent) DF2_PACK_CTR="/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-quantmind_unc_agent.q4_0-selq4.pack" ;;
-    blackwellboy|blackwellboy_be)              DF2_PACK_CTR="/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-blackwellboy_be.q4_0-selq4.pack" ;;
-    oceanz)    DF2_PACK_CTR="/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-oceanz.q4_0-selq4.pack" ;;
-    radixark)  DF2_PACK_CTR="/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack" ;;
-    dari|dari_agent) DF2_PACK_CTR="/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-dari_agent.q4_0-selq4.pack" ;;
-    incoai)    DF2_PACK_CTR="/work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-incoai.q4_0-selq4.pack" ;;
+    quantmind|quantmind_unc|quantmind_unc_agent) DF2_PACK_CTR="$(_pick_df2_pack /work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-quantmind_unc_agent)" ;;
+    blackwellboy|blackwellboy_be)              DF2_PACK_CTR="$(_pick_df2_pack /work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-blackwellboy_be)" ;;
+    oceanz)    DF2_PACK_CTR="$(_pick_df2_pack /work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-oceanz)" ;;
+    radixark)  DF2_PACK_CTR="$(_pick_df2_pack /work/Strata-data/dflash2/qwen4-35b-a3b-dflash2)" ;;
+    dari|dari_agent) DF2_PACK_CTR="$(_pick_df2_pack /work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-dari_agent)" ;;
+    incoai)    DF2_PACK_CTR="$(_pick_df2_pack /work/Strata-data/dflash2/qwen4-35b-a3b-dflash2-incoai)" ;;
     *)
       echo "Unknown DF2_MODEL: '$DF2_MODEL' (valid: auto, quantmind, blackwellboy, oceanz, radixark, dari, incoai)" >&2
       exit 1 ;;
@@ -547,6 +565,7 @@ CONV_SPILL_PERSIST="${CONV_SPILL_PERSIST:-1}"
 CONV_CACHE_MIN_FREE_MIB="${CONV_CACHE_MIN_FREE_MIB:-}"
 CONV_CACHE_MIN_TOKENS="${CONV_CACHE_MIN_TOKENS:-}"
 EXACT_REPLY_CACHE="${EXACT_REPLY_CACHE:-1}"
+RESTORE_REASONING="${RESTORE_REASONING:-${STRATA_RESTORE_REASONING:-1}}"
 SHORT_READ="${SHORT_READ:-128}"
 REASONING_CLOSE_RETRY="${REASONING_CLOSE_RETRY:-1}"
 DEFAULT_TEMP="${DEFAULT_TEMP:-}"
@@ -1030,6 +1049,7 @@ for _k, _v in [
     ("STRATA_SELECT_TWO_PASS", "${STRATA_SELECT_TWO_PASS:-}"),
     ("STRATA_SELECT_TWO_PASS_CHECK", "${STRATA_SELECT_TWO_PASS_CHECK:-}"),
     ("STRATA_SELECT_TWO_PASS_MIN", "${STRATA_SELECT_TWO_PASS_MIN:-}"),
+    ("STRATA_HIP_CONV_BOUNCE", "${STRATA_HIP_CONV_BOUNCE:-}"),
 ]:
     if _v:
         env[_k] = _v
@@ -1076,6 +1096,7 @@ SRV_CMD=(
   docker exec -u "$(id -u):$(id -g)" -e HOME=/tmp
   -e "PYTHONPATH=${REPO_CTR}/terminal"
   -e "STRATA_EXACT_REPLY_CACHE=${EXACT_REPLY_CACHE}"
+  -e "STRATA_RESTORE_REASONING=${RESTORE_REASONING}"
   -w "$REPO_CTR" "$CTR_NAME"
   "$VENV_PY" -m serve.server
   --engine strata --config "$CFG_CTR"

@@ -3,7 +3,11 @@
 > **硬件环境**：AMD Instinct MI50 32 GiB HBM2 (`gfx906`, `pp_table` 超频 `1850/1175 MHz`, 实测 D2D `876.7 GB/s`, `FCLK 1278 MHz`) + Intel Xeon E5-2673 v4 @ 2.30GHz（单路 20 核 40 线程）+ 123 GiB RAM + ROCm 7.14 Docker (`strata714`)  
 > **目标模型**：`unsloth/Qwen4-35B-A3B-GGUF`（**`UD-Q4_K_XL`** 与 **`UD-Q5_K_XL`**），**10,240 / 10,240 全权重常驻 32 GiB HBM2 显存（0% CPU 专家未命中）**，Engram（`per_layer_token_embd.weight`）常驻主机内存（`--ple-io ram`）。  
 > **核心战绩（端到端 OpenAI HTTP Server 与 CLI 实测）**：
-> - **`UD-Q5_K_XL` + `BF16` Engram (`40.96 GB` 全锁内存) + `QuantMind Uncensored-Agent DFlash2` + ICLR 2025 Block Verification + Stage Q4-15/16/17 全链路优化（生产默认 `q5-prod` `P=2×512K` + 单路最高精度 `UD-Q6_K_XL` 预设 `--preset q6-512k` / `--preset q6-512k-i8`）**：
+> - **`UD-Q5_K_XL` + `BF16` Engram (`40.96 GB` 全锁内存) + `QuantMind Uncensored-Agent DFlash2` + ICLR 2025 Block Verification + Stage Q4-15/16/17/18 全链路优化（生产默认 `q5-prod` `P=2×512K` + 单路最高精度 `UD-Q6_K_XL` 预设 `--preset q6-512k` / `--preset q6-512k-i8`）**：
+>   - **Stage Q4-18（`mi50-stage-q4-18`，零热核改动、`q4_lite` + `flash_next` 44/44 组 `0 B` spill、ROCm 7.x 会话拷贝防页错 + O(n) 后缀重设 + Qwen4 解析/多轮思考缓存修复 + `#10459` BF16 Selector 16 组全量实证）**：
+>     - **C++ 通用引擎加固**：① 移植上游 **`#10402`**（`engine/src/core/conversation_copy.hpp`，`STRATA_HIP_CONV_BOUNCE=1` 默认开、可设 `=0` 回退）：针对 ROCm 7.x 对未注册分页内存与 GPU 间异步拷贝（尤其跨 2 MiB VMM 边界）触发 `SDMA1 PERMISSION_FAULTS` 的隐患，以线程本地池化 2 MiB 锁页缓冲按 2 MiB 设备边界切片中转（`hipHostMalloc(2 MiB)` 实测 **`0 KiB` 显存占用**，`conversation_copy_streams_test` 含 5 MiB 非对齐跨多边界回环 **`220/220 PASS`**，实机 `6,605` token / `281.2 MiB` 会话 park `39.8 ms` / restore `36.6 ms`，`0` HIP/SDMA 错误）；② 移植 **`#10043`**（`suffix_drafter.{hpp,cpp}`）：稀疏 `touched3_`/`touched6_` 跟踪实现 `O(n)` `SuffixDrafter::reset()`（`suffix_drafter_test` PASS）。
+>     - **Qwen4 解析与通用 Serve 增强**：合入上游 **`v0.2.38 046799b28`**（修复思考末尾接代码块误判 + Qwen4 专用 `</think>` token `248069` 直通）、**`v0.2.35 #10174/#10195/min_p=0`**（思考内嵌 `<tool_call>`、反引号紧贴 `</think><tool_call>`、`min_p=0.0` 透传修复）与 **`v0.2.37 #10018`**（`STRATA_RESTORE_REASONING=1` 默认开，线程安全自动回补客户端剥离的 `reasoning_content` 并与 `STRATA_EXACT_REPLY_CACHE=1` 协同，实机剥离思考字段后多轮前缀复用达 **`6,605 / 6,627 = 99.67%`**）；容器内 Python serve 全套单测 **`141/141 PASS`**，`mmvq_multi_parity` / `native_grouped_parity` 零失败，隔离 `:8089` 配对零回归。
+>     - **`#10459` QuantMind BF16 Selector vs `selq4` 16 组配对实测**：确认 BF16 selector（`+174 MiB`）在 `q5-prod` (`837 MiB` 余) / `q5-prod-i8` (`741 MiB` 余) / `q6-512k` (`1,383 MiB` 余) 显存均安全；速度呈现明确场景分化——`long8` 18K 代码/Agent 提速 **`+4.84%` (Q6) / `+6.14%` (Q5)**，但日常短文 `short24` `selq4` 反胜（Q6 ABBA **`207.37 vs 200.02 tok/s`, BF16 `-3.54%`**；Q5 `-1.04%`）。因此保持默认 `DF2_SEL_Q4=1`（`selq4`）并在 `strata-qwen4-35b.sh` 新增 **`DF2_SEL_Q4=0`** 按需切换开关（见 §3.13 & §8.1.15）。
 >   - **Stage Q4-17（`mi50-stage-q4-17`，相对 Stage Q4-16 `3e12c50f9` 全隔离配对，`q4_lite` 与 `flash_next` 44/44 组热核全部 `0 B` spill，`+0 B` VRAM，11/11 Parity 零失败，同时加速 `UD-Q5_K_XL` 与 `UD-Q6_K_XL` 预填充突破 `2,520 tok/s @ 200K`）**：
 >     - **支柱 A — `gfx906` 专用 `Q5_K`/`Q6_K` `SoA64`+Raw `64×128×64` `sdot4` MoE 预填充专核（`gfx906_moe_prefill_soa64.cuh` + `iq_kernels.cu`，`STRATA_GFX906_MOE_PF_SOA64=1`）**：根治原通用 `i8b64_kernel<13, true>` 隐蔽 `40 B` 溢出与 `11.8%` `dot4` 占比；采用四分之一波 `4×8`/线程、2 blk/CU、`pf_pin_v` LICM 钉扎与 `if constexpr (!GU)` `Q6_K h16` 展开（8 个内核 **`114–121 VGPR, 0 B spill`**，微基准 `Q5/Q6 SoA64` **`23.95 TOP/s`**、`Q6/Q6 SoA64` **`21.93 TOP/s`**，`60/60 PASS`）；实机 200K MoE `gemm gate/up` 直降 **`-27.1%` (`Q5`: `25,661 → 18,629 ms`, `-7.03 s`)** / **`-22.3%` (`Q6`: `25,756 → 20,014 ms`, `-5.74 s`)**。
 >     - **支柱 B1 — 直接 `SoA64` `Q8_0` `sdot4` Hyper-Connection 预填充流水线（`gfx906_hc_prefill_i8.cuh` + `kernels.{hpp,cu}` + `prefill.cpp`，`STRATA_GFX906_HC_PF_I8=1`）**：消除全部 `80 次/chunk` `hc_bf16_view` 反量化，`write_norm_rs_inj_q8` 原地写入 `X_q8`，`down_silu_q8_64x64`（**`29.2 TOP/s`**）与 `upmix_q8_64x64`（`bn`-fast 互质轮转消除 `D=8192` `32 KB` HBM2 通道冲突，**`20.2 TOP/s`**，9 核 **`15–83 VGPR, 0 B spill`**）使实机 200K HC 总耗时直降 **`-24.9%` (`10,762 → 8,089 ms`, `-2.67 s`)**（`down+silu -45.0%`, `up -18.4%`）。
@@ -529,6 +533,47 @@
 
 ---
 
+### 3.13 Stage Q4-18：上游 Qwen4/通用稳定性补丁精选移植与 `#10459` BF16 Selector 16 组实证（`mi50-stage-q4-18`，`44/44` 组 `0 B` spill，`+0 B` 默认显存）
+
+本轮对上游 Strata `v0.2.35`–`v0.2.38` 全部涉及 Qwen4 与通用引擎/服务层的改动做逐项源码核验（暂不改动 `strata-nemochonk`），落地 **2 项 C++ 通用引擎加固 + 5 项 Qwen4 解析/多轮缓存修复**，并对 `#10459`（未量化 BF16 DFlash2 Selector）完成 16 组隔离配对实证：
+
+#### 3.13.1 落地清单、双几何 ELF 门禁与单测验收
+
+| 轨道 | 核心改动与开关（全部默认开，支持 env 关闭） | 改动文件 | 门禁与验证结果 |
+| :--- | :--- | :--- | :--- |
+| **C++ `#10402`** | ROCm 7.x 分页主机内存 <-> GPU 2 MiB 池化锁页中转（按 2 MiB 设备边界切片，防 `SDMA1 PERMISSION_FAULTS`；`STRATA_HIP_CONV_BOUNCE=1`，宏同时兼容 `STRATA_HIP_GFX906`） | `engine/src/core/conversation_copy.hpp`, `conversation_copy_streams_test.cpp` | `hipHostMalloc(2 MiB)` 占 **`0 KiB` 显存**；`conversation_copy_streams_test`（200 串行线程 + 10×6 并发 + **5 MiB 非对齐跨多 2 MiB 边界回环**）**`220/220 PASS`** |
+| **C++ `#10043`** | `SuffixDrafter::reset()` 稀疏 `touched3_`/`touched6_`（`<12.5%` 负载）`O(n)` 清理，避免短上下文高并发下反复 `memset` 全表 | `engine/include/strata/spec/suffix_drafter.hpp`, `suffix_drafter.cpp`, `suffix_drafter_test.cpp` | `suffix_drafter_test` 稀疏/稠密复位一致性 **PASS** |
+| **Serve `046799b28`** | 修复思考末尾接 ```` ```python ```` 代码块偶发卡住/吞块 + `OutputParser.feed_token` 对 Qwen4 专用 `</think>` token (`248069`) 直接放行 | `terminal/serve/frontend.py`, `server.py`, `test_parser_think_end_quotes.py` | 本地 + 容器 `strata714` **141/141 PASS**；实机 `:8089` 验证思考与 ```` ```python ```` 分离无泄漏 |
+| **Serve `#10174/#10195` & `min_p=0`** | 思考正文行内 `<tool_call>` 识别、反引号紧贴 `</think><tool_call>` 解析、以及 `min_p=0.0` 合法透传（不再静默忽略） | `terminal/serve/frontend.py`, `server.py`, `test_parser_think_end_quotes.py` | 141/141 覆盖全部边界；实机 `min_p=0.0` 请求 `HTTP 200` |
+| **Serve `#10018`** | 自动记忆并回补被 OpenAI 客户端剥离的 `reasoning_content`（线程安全 `self._reasoning_lock`，`STRATA_RESTORE_REASONING=1` / `RESTORE_REASONING=1`），在 `encode_prompt` 前执行并与 `STRATA_EXACT_REPLY_CACHE=1` 协同 | `terminal/serve/server.py`, `test_restore_reasoning.py`, `strata-qwen4-35b.sh` | 实机 6.6K 对话剥离 `reasoning_content` 后二轮命中 **`6,605 / 6,627 (99.67%)`** KV 前缀复用 |
+| **构建与 ELF/Parity** | 零热核改动，双几何全量验证 | `build-q4lite-mi50`, `build-flash-next-mi50` | 两套构建 **44/44 组 `0 B` spill PASS**；`mmvq_multi_parity` (`148,480/148,480`) & `native_grouped_parity` **0 失败** |
+
+#### 3.13.2 `#10459` QuantMind BF16 Selector vs `selq4` 16 组配对实测（隔离 `:8089`）
+
+使用 `dflash2_pack.py ... --q4_0` 重新生成未量化 BF16 Selector 草稿包 `qwen4-35b-a3b-dflash2-quantmind_unc_agent.q4_0.pack`（`387 MiB`，较 `selq4` `213 MiB` 多占 `+174 MiB` 显存，非 codebook 张量已校验逐字节一致）：
+
+| 测试档位 / 套件 | `selq4` (`233 MiB` 草稿显存) | `bf16sel` (`408 MiB`, `+174 MiB`) | 实测变化 (`bf16` vs `selq4`) |
+| :--- | :---: | :---: | :--- |
+| `q5-prod` (`P=2×512K FP16 48K`) 空闲显存 | `1,011 MiB` (全常驻) | `837 MiB` (全常驻, `>656` 底线) | `-174 MiB`（安全） |
+| `q5-prod-i8` (`P=2×512K INT8 96K`) 空闲显存 | `915 MiB` (全常驻) | `741 MiB` (全常驻, `>656` 底线) | `-174 MiB`（安全） |
+| `q6-512k` (`P=1×512K FP16 96K`) 空闲显存 | `1,557 MiB` | `1,383 MiB` | `-174 MiB`（安全） |
+| **Q6 `short24` ABBA** (`48` req/臂 `temp=1.0`, 12,288 tok) | **`207.37 tok/s`** (`208.73/206.00`, `58.28%`) | `200.02 tok/s` (`199.24/200.80`, `55.89%`) | **`-3.54%`** (`-2.39 pp` 命中率) |
+| **Q5 `short24`** (`24` req `temp=1.0`, 6,144 tok) | **`203.48 tok/s`** (`57.89%`) | `201.36 tok/s` (`56.96%`) | **`-1.04%`** (`-0.93 pp`) |
+| **Q6 `long8`** (`8×18K temp=1.0`, 2,048 tok) | `196.81 tok/s` (`58.24%`) | **`206.33 tok/s`** (`60.98%`) | **`+4.84%`** (`+2.74 pp`) |
+| **Q5 `long8`** (`8×18K temp=1.0`, 2,048 tok) | `191.76 tok/s` (`55.93%`) | **`203.54 tok/s`** (`60.04%`) | **`+6.14%`** (`+4.11 pp`) |
+| **Q6 `suite7`** (`4` 贪心 + `3` 采样) | **`272.52 tok/s`** (`69.06%`) | `256.76 tok/s` (`66.60%`) | `-5.78%`（贪心 4 项持平 `-0.24%`） |
+| **Q5 `suite7`** (`4` 贪心 + `3` 采样) | `258.32 tok/s` (`66.86%`) | **`285.15 tok/s`** (`68.94%`) | **`+10.39%`** (`+2.08 pp`) |
+
+- **工程决策**：保持 **`DF2_SEL_Q4=1`（`selq4`）为默认**（保住 `+174 MiB` 显存余量并避免 Q6 `short24` `-3.54%` 倒退），同时在 `strata-qwen4-35b.sh` 暴露 **`DF2_SEL_Q4=0`** 供重度长上下文代码/Agent 用户按需开启。
+
+#### 3.13.3 隔离 `:8089` 回归配对与端到端实机功能铁证（`strata.last_good d6efc385d` vs Stage Q4-18）
+
+- **配对回归（`CONV_SPILL_MIB=0`，同 `selq4`）**：Q6 `short24` `205.42 → 210.48 tok/s` (`+2.46%`)、Q6 `long8` `ms/r 13.75 → 13.33 ms/r`、Q6 `suite7` `265.97 → 285.10 tok/s`（贪心 `code_py 282→284`, `json 367.9→368.1`, `keys=T/T/T`）、Q5 `short24` `ms/r 12.53 → 12.44 ms/r`、Q5 `q5-prod P=2` 空闲显存完全持平 `1,011 MiB`，全 11 臂 0 错误。
+- **`#10402` + `#10018` 联合实机闭环（`func_live_new`）**：Conv A（`6,486` prompt + `120` 生成，含思考+正文）被 Conv B 逐出 GPU —— **`parked 6605 tokens (281.2 MiB) in 39.8 ms`（~7.06 GB/s）**；随后客户端**剥离 `reasoning_content`** 发起 Conv A 第 2 轮 —— **`restored 6605 tokens in 36.6 ms`（~7.68 GB/s）** + DFlash2 2,025 行环日志 `8.2 ms` 重建 -> 命中 **`6605 / 6627 (99.67%)` KV 前缀复用**（仅读 `22` 新 token，耗时 `152 ms`），100% 召回隐藏口令 `MI50-BOUNCE-918273`，`0` HIP/SDMA 错误。
+- **归档目录**：[`docs/bench-results/2026-12-23-mi50-stage-q4-18/`](bench-results/2026-12-23-mi50-stage-q4-18/SUMMARY.md)。
+
+---
+
 ## 4. 端到端 HTTP Server 终极性能总表（`bench_qwen4.py` 实测）
 
 > 全部测试经由 `serve.server` OpenAI `/v1/chat/completions` 接口（`temperature=0`），`64K` 上下文、`--ple-io ram`、100% 显存常驻。`q4_final_*` 与 `q5_final_*` 均启用 **纯 FP32 `Q8_0` HCF (`STRATA_HC_Q8_GFX906=4`)**。
@@ -805,6 +850,12 @@ API_KEY="your-secret" ./deploy/mi50/strata-qwen4-35b.sh -H 0.0.0.0 -p 8082 -d
     - **⚠️ 独立 Parity 无法替代实机 `STRATA_SELECT_TWO_PASS_CHECK=1`（`QsaStep` 4-int ABI 与尾块 `+1e9f` 偏置）**：独立测试与内核头文件曾同时写错 `kStepCount = 3`（实为 `qsa.hpp` 的 4-int `{pos, n_kv, n_bid, width}`），且自写 `tail_kernel` 漏掉了 `n_kv % 4 != 0` 的 `+1e9f` 偏置与 32-lane 树归约顺序；首次实机开启 `STRATA_SELECT_TWO_PASS_CHECK=1` 立即抓出全部 3 处集成缺陷，修复并加 `static_assert` 后实机 41K+200K 覆盖 **`46.50 B` 块零差异**。
     - **⚠️ 实机 `max_blocks = 131,074` (`512 KiB + 8 B/行`) 下 `q`-fast 网格导致 `-28%` 写冲突与注意力汇 block 0 击穿全局 `F_skip`**：微基准使用紧致步长 `nb+1` 时 `q`-fast 跑出 `17.4T`，但实机 `CTX=512K` 的 `512 KiB/行` 步长使 `q`-fast 同时向 256 行相距 `512 KiB` 的地址写回，引发严重 L2/HBM2 组冲突（`s1` 暴跌至 `12.3T`），且真实 Qwen4 的注意力汇 block 0 巨大范数撑爆全局 `hdr->max_kn`，令 `band_kernel` 跳过率归零，实机 200K 仅省 `-572 ms`；切换为 **`b`-fast `score1_f16_128x128<true>`**（恢复 **`17.0 TFLOPS`**）+ **每 256 块超块 `hdr[b>>8]`**（波一致标量加载隔离 block 0）后，实机 200K `qsa select` 净收益翻近 `3×` 至 **`-1,585 ms (-21.2%)`**！
     - **归档目录**：[`docs/bench-results/2026-12-20-mi50-stage-q4-17/`](bench-results/2026-12-20-mi50-stage-q4-17/SUMMARY.md)。
+
+15. **Stage Q4-18 实测发现与 ROCm 7.14 适配教训**：
+    - **⚠️ `#10459` 未量化 BF16 Selector 在 `QuantMind` 上呈显著场景分化（切勿盲目替换 `selq4` 默认值）**：在 `QuantMind Uncensored-Agent` 草稿模型 + `SC117 UD-Q6_K_XL / UD-Q5_K_XL` 下，`bf16` selector 虽在 `long8` 18K 长文代码/Agent 上稳定领先 **`+4.84% ~ +6.14%`**（更精准区分长文稀有标识符 bigram 转移），但在 `short24`（`temp=1.0, dt=0.75` 短对话）上 `Q4_0` codebook（余弦 `0.989–0.996`）的轻微正则平滑反而令 `selq4` 在 Q6 ABBA 48 req/臂以 **`207.37 vs 200.02 tok/s (+3.54%, +2.39 pp)`** 稳定胜出且省 `174 MiB` 显存；故默认保留 `DF2_SEL_Q4=1`，仅提供 `DF2_SEL_Q4=0` 按需开关。
+    - **⚠️ MI50 构建宏陷阱（`STRATA_USE_HIP` 未定义）**：MI50 通过 `-DSTRATA_HIP_GFX906=ON` + `STRATA_ENABLE_CUDA=ON` 走 HIP 兼容层，上游使用 `#if defined(STRATA_USE_HIP)` 保护的 AMD 修复（如 `#10402`）会静默失效；移植上游 HIP 修复时必须统一改用 `#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__)`。
+    - **⚠️ ROCm 7.14 冷进程首次 `hipStreamCreateWithFlags` 的 `146 MiB` HSA 队列初始化开销**：单测 `conversation_copy_streams_test` 在冷进程下误报 `151,552 KiB` 超出 CUDA `16 MiB` 上限；实测 `hipMemGetInfo` 逐调用拆解证实 `hipHostMalloc(2 MiB)` 占 **`0 KiB` 显存**，而进程首次创建 HIP 流会一次性初始化 `146 MiB` CLR/HSA 队列池（真实引擎加载阶段早已预热）；在 HIP 测试中先暖机并释放一条流后，实测边际拷贝流+事件显存回落至 **`4,096 KiB`** 并 `220/220 PASS`。
+    - **归档目录**：[`docs/bench-results/2026-12-23-mi50-stage-q4-18/`](bench-results/2026-12-23-mi50-stage-q4-18/SUMMARY.md)。
 
 ### 8.2 后续优化空间与外部参考评估（`jwyjohn/qwen4-35b-a3b-mi50` 拆解）
 

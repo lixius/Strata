@@ -1,0 +1,96 @@
+{
+  "tag": "q6_s7_bf16",
+  "cases": {
+    "code_py_greedy": {
+      "prompt_tokens": 45,
+      "completion_tokens": 512,
+      "wall_s": 1.897,
+      "pp_tps": 455.9,
+      "pp_ms": 98.7,
+      "dec_tps": 290.1,
+      "dec_ms": 1764.8,
+      "head_text": "```python \"\"\" Thread-safe LRU Cache with TTL (Time-To-Live) expiration.  Features: - LRU eviction when capacity is exceeded - Per-entry TTL ",
+      "has_alpha": false,
+      "has_beta": false,
+      "has_gamma": false
+    },
+    "json_edit_greedy": {
+      "prompt_tokens": 499,
+      "completion_tokens": 426,
+      "wall_s": 1.752,
+      "pp_tps": 875.7,
+      "pp_ms": 569.8,
+      "dec_tps": 371.4,
+      "dec_ms": 1147.0,
+      "head_text": "```json {\"tool\":\"write_file\",\"path\":\"/etc/strata.json\",\"content\":\"{\\n  \\\"service\\\": \\\"strata-mi50-gateway\\\",\\n  \\\"version\\\": \\\"2.5.0\\\",\\n  \\",
+      "has_alpha": false,
+      "has_beta": false,
+      "has_gamma": false
+    },
+    "think_math_greedy": {
+      "prompt_tokens": 55,
+      "completion_tokens": 512,
+      "wall_s": 1.552,
+      "pp_tps": 448.2,
+      "pp_ms": 122.7,
+      "dec_tps": 366.8,
+      "dec_ms": 1395.9,
+      "head_text": "We need n+2 divides n^3 + 2n + 3.  Do polynomial division: n^3 + 2n + 3 divided by n+2.  n^3 + 0n^2 + 2n + 3 ÷ (n+2): n^3 / n = n^2; n^2(n+2",
+      "has_alpha": false,
+      "has_beta": false,
+      "has_gamma": false
+    },
+    "zh_prose_t07": {
+      "prompt_tokens": 62,
+      "completion_tokens": 320,
+      "wall_s": 1.716,
+      "pp_tps": 451.2,
+      "pp_ms": 137.4,
+      "dec_tps": 207.3,
+      "dec_ms": 1543.8,
+      "head_text": "# AMD Vega20 (gfx906) 运行稀疏 MoE 大语言模型的性能分析  ---  ## 第一部分：Vega20 硬件架构深度剖析  ### 1.1 GCN 5.0/5.1 微架构核心参数  ``` ┌─────────────────────────────────",
+      "has_alpha": false,
+      "has_beta": false,
+      "has_gamma": false
+    },
+    "agent_22k_t1_temp06": {
+      "prompt_tokens": 30038,
+      "completion_tokens": 512,
+      "wall_s": 14.157,
+      "pp_tps": 2546.6,
+      "pp_ms": 11795.3,
+      "dec_tps": 223.7,
+      "dec_ms": 2288.4,
+      "head_text": "The user wants: locate the three critical bugs, quote exact alert/audit keys, and emit a concise JSON patch plan plus unified diff for Telem",
+      "has_alpha": true,
+      "has_beta": true,
+      "has_gamma": true
+    },
+    "agent_22k_t2_reuse": {
+      "prompt_tokens": 30136,
+      "completion_tokens": 512,
+      "wall_s": 3.079,
+      "pp_tps": 422.7,
+      "pp_ms": 241.3,
+      "dec_tps": 183.5,
+      "dec_ms": 2790.2,
+      "head_text": "The user wants a standalone Python verification script plus bash commands that check TelemetryRing_18, TokenBucket_54, wave64_sum_89, includ",
+      "has_alpha": true,
+      "has_beta": true,
+      "has_gamma": true
+    },
+    "agent_22k_t3_greedy": {
+      "prompt_tokens": 30112,
+      "completion_tokens": 512,
+      "wall_s": 13.939,
+      "pp_tps": 2525.8,
+      "pp_ms": 11921.6,
+      "dec_tps": 263.1,
+      "dec_ms": 1945.7,
+      "head_text": "## Bug Summaries  ### CRITICAL_BUG_ALPHA (TelemetryRing_18) The burst overflow counter wraps at 65535 and drops alert key **AGENT-ALPHA-4917",
+      "has_alpha": true,
+      "has_beta": true,
+      "has_gamma": true
+    }
+  }
+}
