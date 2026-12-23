@@ -278,6 +278,8 @@ case "$PRESET" in
     [[ "$SPEC_SET" == "0" ]] && SPEC=8
     [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
     DF2_DEFAULT_SPEC=8
+    [[ "$HOST_SET" == "0" ]] && HOST="0.0.0.0"
+    [[ "$PORT_SET" == "0" ]] && PORT="8082"
     [[ "$CONV_CACHE_MIN_FREE_MIB_SET" == "0" ]] && CONV_CACHE_MIN_FREE_MIB=8192
     [[ "$CONV_CACHE_MIN_TOKENS_SET" == "0" ]] && CONV_CACHE_MIN_TOKENS=1024
     ;;
@@ -292,6 +294,8 @@ case "$PRESET" in
     [[ "$SPEC_SET" == "0" ]] && SPEC=8
     [[ "$SPEC_COST_SET" == "0" ]] && SPEC_COST=0
     DF2_DEFAULT_SPEC=8
+    [[ "$HOST_SET" == "0" ]] && HOST="0.0.0.0"
+    [[ "$PORT_SET" == "0" ]] && PORT="8082"
     [[ "$CONV_CACHE_MIN_FREE_MIB_SET" == "0" ]] && CONV_CACHE_MIN_FREE_MIB=8192
     [[ "$CONV_CACHE_MIN_TOKENS_SET" == "0" ]] && CONV_CACHE_MIN_TOKENS=1024
     ;;
