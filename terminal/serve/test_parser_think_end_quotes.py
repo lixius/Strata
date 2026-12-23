@@ -100,6 +100,56 @@ class ThinkEndQuotes(unittest.TestCase):
         self.check("plan" + END + "answer", "plan", "answer")
         self.check("Simple.\n" + END + "\n\n2", "Simple.\n", "2")
 
+    def test_think_to_code_fence_and_special_token_v0238(self):
+        f3 = "`" * 3
+        code = f3 + "python\ndef f(): pass\n" + f3
+        # Stray odd backtick on prior thinking line + </think> + newline + ```python
+        self.check("Note: check `foo\n" + END + "\n" + code, "Note: check `foo\n", code)
+        # Space before closing backtick + </think>```python
+        self.check("Use `foo `" + END + code, "Use `foo `", code)
+        # Double-backtick inline code + </think>```python
+        self.check("Use `` `foo` ``" + END + code, "Use `` `foo` ``", code)
+        # Unclosed quote before </think> followed by ```python code fence
+        self.check('Output: "' + END + code, 'Output: "', code)
+        # Dedicated special </think> token (e.g. Qwen4 248069) always ends thinking even after opening quote
+        p = OutputParser(thinking=True)
+        ev = p.feed('check "') + p.feed_token(END, is_special=True) + p.feed('"done') + p.finish()
+        got = {k: "".join(e.text for e in ev if e.kind == k) for k in ("reasoning", "content")}
+        self.assertEqual(got, {"reasoning": 'check "', "content": '"done'})
+
+    def test_tool_call_glued_to_think_end_after_backtick_10195(self):
+        tools = [{"name": "read", "parameters": {"type": "object", "properties": {"p": {"type": "string"}}}}]
+        text = "Use `x = 1;`" + END + "<tool_call>\n<function=read>\n<parameter=p>a.py</parameter>\n</function>\n</tool_call>"
+        for step in (1, 3, 11, 100000):
+            p = OutputParser(thinking=True, tools=tools, recover=True)
+            ev = []
+            for k in range(0, len(text), step):
+                ev += p.feed(text[k:k + step])
+            ev += p.finish()
+            calls = [e.call for e in ev if e.kind == "tool_call"]
+            self.assertEqual(len(calls), 1, (step, ev))
+            self.assertEqual(calls[0].name, "read")
+            self.assertEqual(calls[0].arguments, {"p": "a.py"})
+
+    def test_inline_tool_call_after_prose_in_reasoning_10174(self):
+        tools = [{"name": "read", "parameters": {"type": "object", "properties": {"p": {"type": "string"}}}}]
+        text = "Check the file:<tool_call>\n<function=read>\n<parameter=p>b.py</parameter>\n</function>\n</tool_call>\n" + END
+        for step in (1, 4, 17, 100000):
+            p = OutputParser(thinking=True, tools=tools, recover=True)
+            ev = []
+            for k in range(0, len(text), step):
+                ev += p.feed(text[k:k + step])
+            ev += p.finish()
+            calls = [e.call for e in ev if e.kind == "tool_call"]
+            self.assertEqual(len(calls), 1, (step, ev))
+            self.assertEqual(calls[0].name, "read")
+            self.assertEqual(calls[0].arguments, {"p": "b.py"})
+        # Mentioning `<tool_call>` mid-sentence after a plain word + space stays reasoning text
+        plain = "I could run <tool_call>\n<function=read>\n<parameter=p>c.py</parameter>\n</function>\n</tool_call>\n" + END + "\nno"
+        p = OutputParser(thinking=True, tools=tools, recover=True)
+        ev = p.feed(plain) + p.finish()
+        self.assertEqual([e.call for e in ev if e.kind == "tool_call"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

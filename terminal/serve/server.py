@@ -1437,7 +1437,7 @@ class StrataEngine:
             # the engine's sampled path keeps at most 64 candidates: 0 ("off") and wider lists get all 64
             keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
         mp = sampling.get("min_p")
-        if isinstance(mp, (int, float)) and 0.0 < float(mp) <= 1.0:
+        if isinstance(mp, (int, float)) and not isinstance(mp, bool) and 0.0 <= float(mp) <= 1.0:
             keys += f" min_p={float(mp)!r}"
         rp = sampling.get("repetition_penalty")
         rp_on = isinstance(rp, (int, float)) and float(rp) != 1.0
@@ -4449,6 +4449,11 @@ class Service:
                  fit_max_tokens: bool = True):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
+        # #10018: the thinking of the latest replies, by their answer's text, each beside the end of the prompt it
+        # answered (_restore_reasoning). Opt-out: STRATA_RESTORE_REASONING=0.
+        self.restore_reasoning = os.environ.get("STRATA_RESTORE_REASONING", "1").strip().lower() not in ("0", "off", "false", "no")
+        self._reasoning_lock = threading.Lock()
+        self.recent_reasoning: collections.OrderedDict[str, list[tuple[str, str]]] = collections.OrderedDict()
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
         self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
@@ -5995,6 +6000,8 @@ class Service:
                     else:
                         part["source"] = str(image)
         fetched = self._note_unreadable_tool_images(messages, cancel, retained)
+        if self.restore_reasoning:
+            self._restore_reasoning(messages, log=kwargs.get("enable_thinking") is not False)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and (not self._thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
@@ -6338,6 +6345,85 @@ class Service:
                   f"{el:.0f} s", flush=True)
         return now
 
+    @staticmethod
+    def _answer_key(content, calls=()) -> str:
+        """An assistant turn's answer text and its tool calls (name and arguments), as the reply wrote them or as a
+        client sends them back; a tool-call turn often has no text (#10018)."""
+        if isinstance(content, list):
+            content = "".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+        text = content.strip() if isinstance(content, str) else ""
+        norm = []
+        for c in calls or ():
+            if hasattr(c, "name") and hasattr(c, "arguments"):   # the reply's own ToolCall
+                name, args = c.name, c.arguments
+            elif isinstance(c, dict):
+                f = c.get("function") if isinstance(c.get("function"), dict) else c
+                name, args = f.get("name"), f.get("arguments")
+            else:
+                continue
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    pass
+            norm.append([name, args])
+        return text + ("\n\0" + json.dumps(norm, sort_keys=True, ensure_ascii=False) if norm else "")
+
+    def _remember_reasoning(self, ids, thinking, content, calls, reasoning):
+        """A finished reply's thinking, kept by its answer for _restore_reasoning, with the decoded end of its prompt (#10018)."""
+        if not self.restore_reasoning:
+            return
+        key = self._answer_key(content, calls)
+        if not key or not reasoning:
+            return
+        ctx_tail = self.tok.decode(ids[-160:])
+        with self._reasoning_lock:
+            written = self.recent_reasoning.setdefault(key, [])
+            written.append((ctx_tail, reasoning))
+            del written[:-32]
+            self.recent_reasoning.move_to_end(key)
+            while len(self.recent_reasoning) > 4096:
+                self.recent_reasoning.popitem(last=False)
+
+    @staticmethod
+    def _reasoning_for(written, before):
+        """The thinking of the reply that wrote this turn: among replies with this answer, the one whose prompt ended
+        with the message this turn follows (#10018)."""
+        if not written or before is None:
+            return None
+        text = before.get("content")
+        if isinstance(text, list):
+            text = "".join(p.get("text", "") for p in text if isinstance(p, dict) and p.get("type") == "text")
+        tail = text.strip()[-48:] if isinstance(text, str) else ""
+        if not tail:
+            return None
+        for ctx, r in reversed(written):   # only the template's turn markers may follow it
+            at = ctx.rfind(tail)
+            if at >= 0 and len(ctx) - at - len(tail) <= 80:
+                return r
+        return None
+
+    def _restore_reasoning(self, messages, log=True):
+        """An assistant turn sent back without its thinking (OpenAI chat clients drop reasoning_content) gets the
+        thinking this server wrote for that answer so multi-turn prompts keep KV & exact-reply cache hits (#10018)."""
+        with self._reasoning_lock:
+            if not self.recent_reasoning:
+                return
+            for i, m in enumerate(messages):
+                if not isinstance(m, dict) or m.get("role") != "assistant" or (m.get("reasoning_content") or "").strip():
+                    continue
+                key = self._answer_key(m.get("content"), m.get("tool_calls"))
+                r = self._reasoning_for(self.recent_reasoning.get(key), messages[i - 1] if i else None)
+                if r:
+                    m["reasoning_content"] = r
+                    self.recent_reasoning.move_to_end(key)
+                elif log and key and m is messages[-2 if len(messages) > 1 else -1]:
+                    best = max(self.recent_reasoning, key=lambda k: len(os.path.commonprefix([k, key])))
+                    n = len(os.path.commonprefix([best, key]))
+                    print(f"[strata] reasoning not restored: the previous answer ({len(key)} chars) matches none of the "
+                          f"last {len(self.recent_reasoning)}; nearest ({len(best)} chars) differs at char {n}: "
+                          f"sent {key[n:n + 40]!r}, written {best[n:n + 40]!r}", flush=True)
+
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
             declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
         """The request's events (see _run); with "prevent_sleep" in the config, the PC stays awake while it runs or waits."""
@@ -6365,8 +6451,10 @@ class Service:
                         ev_c.append(x.text)
                     elif x.kind == "tool_call":
                         ev_calls.append(x.call)
-                elif kind == "done" and raw_box:
-                    self._remember_exact_reply(raw_box[0][0], raw_box[0][1], ev_r, ev_c, ev_calls)
+                elif kind == "done":
+                    if raw_box:
+                        self._remember_exact_reply(raw_box[0][0], raw_box[0][1], ev_r, ev_c, ev_calls)
+                    self._remember_reasoning(ids, thinking, "".join(ev_c), ev_calls, "".join(ev_r).strip())
                 yield kind, x
         finally:
             if counted:
@@ -6433,6 +6521,15 @@ class Service:
                     i for i, ty in enumerate(types)
                     if ty == 3 and i < len(toks) and toks[i] in inkling_dialect.ALL_CHANNEL_TAGS
                 }
+        think_end_special_id = None
+        if self._is_qwen_family and hasattr(parser, "feed_token"):
+            try:
+                te_special = self.tok.encode(THINK_END, parse_special=True)
+                te_plain = self.tok.encode(THINK_END, parse_special=False)
+                if len(te_special) == 1 and te_special != te_plain:
+                    think_end_special_id = te_special[0]
+            except Exception:                           # noqa: BLE001
+                think_end_special_id = None
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
@@ -6674,6 +6771,8 @@ class Service:
                                 tail = (tail + piece)[-2:]
                                 if inkling_special_ids is not None:
                                     evs = cut(parser.feed_token(piece, is_special=(t in inkling_special_ids)))
+                                elif think_end_special_id is not None:
+                                    evs = cut(parser.feed_token(piece, is_special=(t == think_end_special_id)))
                                 else:
                                     evs = cut(parser.feed(piece))
                                 self._note(n, evs, st, rate)

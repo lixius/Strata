@@ -2002,6 +2002,7 @@ class OutputParser:
         self.rbare = False           # #5804: the call held in the reasoning ("rcall") opened with <function= alone
         self.batch = False           # the call being finished is followed by another in the same wrapper
         self._final = False          # #4701: the turn has ended: a call held for what might follow it is decided now
+        self._special_think_tail: int | None = None   # v0.2.38: distance from end of self.buf for a dedicated special </think> token (Qwen4 248069)
         self._held = ""              # #5276/#5409: the end of a misspelt opener or a prefixed name still arriving (see _prefixed)
         self._reset_scan()
 
@@ -2232,6 +2233,22 @@ class OutputParser:
         inline code (`_in_code`)."""
         return not self.fence and not self.line.strip() and self.ticks % 2 == 0 and not self._in_indented_block()
 
+    def _inline_open(self, p: int):
+        """#10174 (recover): the `<tool_call>` at self.buf[p] stands in the middle of a line of the reasoning, and may
+        still be the model's call: written right behind prose/closed tag or after whitespace following `.`, `:`, `!`, `?`.
+        Outside a code fence, inline code and an indented block, and `<function=` must follow.
+        -> True; False; None while what follows the tag has not arrived."""
+        snap = self._snap()
+        self._track(self.buf[:p])
+        line, in_code = self.line, self._in_code()
+        self._restore(snap)
+        if in_code or not line.strip():
+            return False
+        if line[-1:].isspace() and line.rstrip()[-1:] not in (".", ":", "!", "?"):
+            return False
+        kind = self._follower(self.buf[p + len(CALL_START):].lstrip())
+        return None if kind == "wait" else kind == "call"
+
     def _in_indented_block(self) -> bool:
         """#4703: the current line is part of an indented code block: four spaces or a tab, after a blank line or another such line."""
         return (self._prev_blank or self._indented) and self.line.startswith(("    ", "\t"))
@@ -2260,6 +2277,17 @@ class OutputParser:
         head = self.line + self.buf[:i]
         before = self.buf[i - 1] if i else self.line[-1:]
         after = self.buf[i + len(THINK_END):]
+        if self.schemas and after and before in ('"', "'", "`"):
+            # PR #10195: a call glued to the tag (`...code;` + tag + `<tool_call>` + `<function=`) is the real end of
+            # the thinking, not a quote of the tag. Hold a partial opener until it resolves.
+            if after.startswith(CALL_START):
+                kind = self._follower(after[len(CALL_START):].lstrip())
+                if kind == "wait":
+                    return None
+                if kind == "call":
+                    return False
+            elif CALL_START.startswith(after):
+                return None
         if before == "`" and len(head) - len(head.rstrip("`")) >= 3:
             # EMPTY-0229: three backticks or more right before the tag are a code fence the model closed (a draft block in the thinking, then
             # `</think>` glued to its fence, then the answer: GSQ-RCO-IQ3_XXS writes "```</think>```python ..." in about a quarter of the turns), not
@@ -2278,7 +2306,10 @@ class OutputParser:
             if (line_now.rstrip().endswith("`") or not line_now.strip()) and (ticks_now + line_now.count("`")) % 2 == 1:
                 if not after.strip():
                     return None
-                return after.lstrip().startswith("`")
+                after_s = after.lstrip()
+                if not self._final and after_s in ("`", "``"):
+                    return None                              # wait for a 3rd char so a ``` code fence opener is never taken for a closing single backtick
+                return after_s.startswith("`") and not after_s.startswith("```")
             return False
         # #5605: a quote that CLOSES a sentence ("... said "Reply with the number only."" + tag + answer) is not the opening of a quotation the tag
         # is in: a quote right after a non-space character (a full stop, a letter) closes one.  A quote after a space, a bracket, an `=` or at the
@@ -2286,9 +2317,15 @@ class OutputParser:
         # (Two lanes fixed #5605; the merge keeps both rules: the pair rule of the app lane, then the closing-quote rule of FIX-ENG.)
         if not after:
             return None
+        after_s = after.lstrip(" \t")
+        if not self._final and after_s in ("`", "``"):
+            return None                                      # hold 1-2 backticks so a ``` code fence arriving char-by-char matches full-chunk delivery
+        if after_s.startswith("```"):
+            return False                                     # a fenced code block right after </think> is the answer, never a closing inline/string quote
         if after[0] == before:                       # "</think>" / `</think>`: the tag inside a pair of quotes
             return True
-        prev = head[-2:-1]
+        run = len(head) - len(head.rstrip(before))
+        prev = head[-run - 1:-run] if len(head) > run else ""
         if prev and not prev.isspace() and prev not in "([{<=:,;":
             return False
         return after[0] not in "\r\n"
@@ -2699,6 +2736,18 @@ class OutputParser:
             self._held = self._prefixed(len(delta))
         return self._feed()
 
+    def feed_token(self, piece: str, *, is_special: bool = False) -> list[Event]:
+        """Feed one decoded token; when `is_special=True` on a dedicated `</think>` token (e.g. Qwen4 248069),
+        close reasoning directly without running the text-quoting heuristic on that token (v0.2.38)."""
+        if not is_special or THINK_END not in piece:
+            return self.feed(piece)
+        prev = self._special_think_tail
+        self._special_think_tail = len(piece) - piece.index(THINK_END)
+        try:
+            return self.feed(piece)
+        finally:
+            self._special_think_tail = prev
+
     def _feed(self) -> list[Event]:
         out: list[Event] = []
         while True:
@@ -2781,9 +2830,14 @@ class OutputParser:
                     self.state, self.rbare = "rcall", True
                     continue
                 if tool >= 0 and (i < 0 or tool < i):
+                    inline = False
+                    if self.recover and not self._ok_at(tool):
+                        inline = self._inline_open(tool)      # #10174: a call written right behind prose, on the same line
+                        if inline is None:
+                            return out                        # held, prose and tag, until its `<function=` has arrived
                     if tool:
                         out.append(Event("reasoning", self._track(self.buf[:tool])))
-                    if self._opener_ok():
+                    if inline or self._opener_ok():
                         self.buf = self.buf[tool:]
                         self.state = "rcall"
                     else:                            # mid-sentence, in a fence or in inline code: a quote
@@ -2797,7 +2851,8 @@ class OutputParser:
                         out.append(Event("reasoning", self._track(self.buf[:len(self.buf) - keep])))
                         self.buf = self.buf[len(self.buf) - keep:]
                     return out
-                quoted = self._quoted_think_end(i)
+                is_special_end = self._special_think_tail is not None and (len(self.buf) - i) == self._special_think_tail
+                quoted = False if is_special_end else self._quoted_think_end(i)
                 if quoted is None:                   # held like a partial tag until the character after it is here
                     if i:
                         out.append(Event("reasoning", self._track(self.buf[:i])))
