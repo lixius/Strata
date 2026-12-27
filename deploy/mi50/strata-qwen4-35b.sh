@@ -839,6 +839,12 @@ for _req in "$G1_CTR" "$G2_CTR" "$PACK_CTR/native_experts.txt"; do
   fi
 done
 
+# Stage Q4-21 Pillar 1B: INT8 KV presets default PA_FAST=1 (4 blk/CU i8_v2: 200K qsa attn 17.36s -> 10.42s, 9/9 NIAH, +0.0001 KL delta).
+# FP16 presets keep PA_FAST=0 (100% HBM2-bound, 0 ms speedup from PA_FAST=1). Overridable via PA_FAST=0|1.
+if [[ -z "${PA_FAST:-}" ]]; then
+  if [[ "$KV_TYPE" == "int8" ]]; then PA_FAST=1; else PA_FAST=0; fi
+fi
+
 mkdir -p "$RUN_HOST"
 
 # Generate server JSON config cleanly
@@ -942,7 +948,8 @@ env = {
     "STRATA_NORM_ROPE": "1",
     "STRATA_DF_PLE": "1",
     "STRATA_MMVQ_FAST": "1",
-    "STRATA_PA_FAST": "0",
+    "STRATA_PA_FAST": "$PA_FAST",
+    "STRATA_GFX906_PA_I8_V2": "${STRATA_GFX906_PA_I8_V2:-1}",
     "STRATA_GDN_CHUNKED": "1",
     "STRATA_GR_SPLIT": "1",
     "STRATA_GR_DOWN_ROWS": "1",
