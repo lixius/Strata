@@ -59,6 +59,9 @@
 #      CONV_SPILL_DIR=<pool_root>/qwen4-<model>-<quant>  EXACT_REPLY_CACHE=1  RESTORE_REASONING=1 (#10018 客户端剥离 reasoning_content 时自动回补以命中 KV/精确复原缓存)  STRATA_HIP_CONV_BOUNCE=1 (#10402 ROCm 7.x 2 MiB 锁页中转防 SDMA1 页错误)
 #      CONV_CACHE_MIN_FREE_MIB=""  CONV_CACHE_MIN_TOKENS=""
 #    REASONING_CLOSE_RETRY=1 (#1053: 未闭合 </think> 吐 EOS 时自动补 </think> 续写答案)  DEFAULT_TEMP="" (留空沿用 qwen4exp 模型卡默认采样; 可设 0.6 等)
+#    PA_FAST=auto|0|1 (Stage Q4-21 Pillar 1B: INT8 KV 预设默认 1 启用 4-blk/CU i8_v2, 200K qsa attn -40%, 9/9 NIAH; FP16 预设默认 0)
+#    TURBO_PREFILL=0|1|moe|max (也可传 --turbo-prefill[=1|moe|max]; Stage Q4-21 Pillar 2 可选 opt-in FWHT-64 + sdot8 W4A4 预填充, 默认 0 全无损/+0 B VRAM;
+#                               1/blk32 均衡极速 9/9 NIAH & PPL 1.031, moe 仅加速 MoE, max/blk256 极速 3,200+ tok/s 9/9 NIAH; 解码全程 100% 无损)
 #    HOST=127.0.0.1  PORT=8082  API_KEY=""  CTR_NAME=strata714
 #    WORK_ROOT=$HOME/mi50-rocm  REPO_CTR=/work/Strata-mi50-q4  BUILD_DIR=$REPO_CTR/build-q4lite-mi50
 # =============================================================================
@@ -101,6 +104,8 @@ while [[ $# -gt 0 ]]; do
     --resident-experts) EXPERT_RAM_MODE="resident"; shift ;;
     --mmap-experts) EXPERT_RAM_MODE="mmap"; shift ;;
     --no-mmap-experts) EXPERT_RAM_MODE="arena"; shift ;;
+    --turbo-prefill) TURBO_PREFILL="1"; shift ;;
+    --turbo-prefill=*) TURBO_PREFILL="${1#*=}"; shift ;;
     -d|--daemon) DAEMON=1; shift ;;
     -h|--help)
       awk 'NR>1{print} NR>5 && /^# ===/{exit}' "$0"
@@ -845,6 +850,35 @@ if [[ -z "${PA_FAST:-}" ]]; then
   if [[ "$KV_TYPE" == "int8" ]]; then PA_FAST=1; else PA_FAST=0; fi
 fi
 
+# Stage Q4-21 Pillar 2: Opt-in FWHT-64 + Q4_0_SOA64 sdot8 W4A4 prefill (default OFF = 0, +0 B VRAM, 100% lossless prefill; decode is always 100% lossless).
+# Modes: 0|off (default), 1|on|blk32 (MoE+Dense BLK=32, 9/9 NIAH, PPL 1.031), moe (MoE-only W4A4, Dense lossless W8A8), max|blk256 (MoE+Dense BLK=256, 9/9 NIAH, 3,200+ tok/s).
+TURBO_PREFILL="${TURBO_PREFILL:-0}"
+case "$TURBO_PREFILL" in
+  0|off|OFF|false|none|"")
+    TURBO_PREFILL="0"
+    ;;
+  1|on|ON|true|blk32)
+    TURBO_PREFILL="1"
+    : "${STRATA_GFX906_MOE_PF_W4A4:=2}"
+    : "${STRATA_GFX906_DENSE_PF_W4A4:=1}"
+    : "${STRATA_GFX906_DENSE_W4A4_BLK:=32}"
+    ;;
+  moe|MOE)
+    TURBO_PREFILL="moe"
+    : "${STRATA_GFX906_MOE_PF_W4A4:=2}"
+    : "${STRATA_GFX906_DENSE_PF_W4A4:=0}"
+    ;;
+  max|MAX|blk256)
+    TURBO_PREFILL="max"
+    : "${STRATA_GFX906_MOE_PF_W4A4:=2}"
+    : "${STRATA_GFX906_DENSE_PF_W4A4:=1}"
+    : "${STRATA_GFX906_DENSE_W4A4_BLK:=256}"
+    ;;
+  *)
+    echo "Unknown TURBO_PREFILL: '$TURBO_PREFILL' (valid: 0|off, 1|blk32, moe, max|blk256)" >&2
+    exit 1 ;;
+esac
+
 mkdir -p "$RUN_HOST"
 
 # Generate server JSON config cleanly
@@ -1092,6 +1126,9 @@ for _k, _v in [
     ("STRATA_PF_ALIAS", "${STRATA_PF_ALIAS:-}"),
     ("STRATA_TILECERT_QSA", "${STRATA_TILECERT_QSA:-}"),
     ("STRATA_BATCH_DIRECT_SLOT", "${STRATA_BATCH_DIRECT_SLOT:-}"),
+    ("STRATA_GFX906_MOE_PF_W4A4", "${STRATA_GFX906_MOE_PF_W4A4:-}"),
+    ("STRATA_GFX906_DENSE_PF_W4A4", "${STRATA_GFX906_DENSE_PF_W4A4:-}"),
+    ("STRATA_GFX906_DENSE_W4A4_BLK", "${STRATA_GFX906_DENSE_W4A4_BLK:-}"),
 ]:
     if _v:
         env[_k] = _v
@@ -1157,7 +1194,7 @@ elif [[ "$ACTIVE_DRAFTER" == "dual" ]]; then
 elif [[ "$ACTIVE_DRAFTER" == "mtp" ]]; then
   DRAFTER_DESC="mtp(rt=$(basename "$MTP_CTR"),cost=${SPEC_COST},prob=${SPEC_PROB}${SPEC_MIN_P:+,min_p=${SPEC_MIN_P}}${MTP_Q4:+,q4=${MTP_Q4}})"
 fi
-echo "Starting Qwen4-35B-A3B [preset=$PRESET model=$MODEL quant=$QUANT ple=$ACTIVE_PLE exp_ram=$EXPERT_RAM_MODE P=$PARALLEL ctx=$CTX kv=$KV_TYPE kv_res=$KV_RESIDENT drafter=$DRAFTER_DESC spec=$SPEC vision=$ACTIVE_VISION hc_q8_mode=$HC_Q8_MODE conv_ram=${CONV_CACHE_MIB}MiB/${CONV_CACHE_SLOTS}slots spill=${CONV_SPILL_MIB}MiB(persist=$CONV_SPILL_PERSIST,pool=$CONV_SPILL_SHARED_POOL,bucket=$(basename "$CONV_SPILL_DIR"))] on http://${HOST}:${PORT}"
+echo "Starting Qwen4-35B-A3B [preset=$PRESET model=$MODEL quant=$QUANT ple=$ACTIVE_PLE exp_ram=$EXPERT_RAM_MODE P=$PARALLEL ctx=$CTX kv=$KV_TYPE kv_res=$KV_RESIDENT pa_fast=$PA_FAST${TURBO_PREFILL:+ turbo_pf=$TURBO_PREFILL} drafter=$DRAFTER_DESC spec=$SPEC vision=$ACTIVE_VISION hc_q8_mode=$HC_Q8_MODE conv_ram=${CONV_CACHE_MIB}MiB/${CONV_CACHE_SLOTS}slots spill=${CONV_SPILL_MIB}MiB(persist=$CONV_SPILL_PERSIST,pool=$CONV_SPILL_SHARED_POOL,bucket=$(basename "$CONV_SPILL_DIR"))] on http://${HOST}:${PORT}"
 if [[ "$DAEMON" == "1" ]]; then
   nohup "${SRV_CMD[@]}" > "$SRV_LOG_HOST" 2>&1 < /dev/null &
   echo $! > "$PID_HOST"

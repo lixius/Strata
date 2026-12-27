@@ -21,6 +21,7 @@
 #include "s26_tsum.cuh"
 #if defined(STRATA_HIP_GFX906)
 #include "gfx906_moe_prefill_soa64.cuh"
+#include "gfx906_moe_prefill_w4a4.cuh"
 #endif
 
 #include <cuda_fp16.h>
@@ -8033,7 +8034,12 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     const uint64_t pf906_lo = pf906_ok ? moe_soa64::g_host_lo.load(std::memory_order_relaxed) : 0ull;
     const uint64_t pf906_hi = pf906_ok ? moe_soa64::g_host_hi.load(std::memory_order_relaxed) : 0ull;
     const bool pf906_loan   = pf906_ok ? moe_soa64::g_host_has_loan.load(std::memory_order_relaxed) : false;
-    if (pf906_ok && gfx906_moe_pf::launch_gu_64x128(
+    if (pf906_ok && gfx906_moe_w4a4::launch_gu_64x128(
+            L.gu_type, L.n_embd, L.n_ff, L.up_off, L.down_off,
+            grp_ptr, grp_start, n_groups, tile_off, ent_tok, cap_groups, x_q8_1, hq,
+            a.tiles_ub, pf906_lo, pf906_hi, pf906_loan, s)) {
+        i8_note_launch(true, 6, 0);
+    } else if (pf906_ok && gfx906_moe_pf::launch_gu_64x128(
             L.gu_type, L.n_embd, L.n_ff, L.up_off, L.down_off,
             grp_ptr, grp_start, n_groups, tile_off, ent_tok, x_q8_1, hq,
             a.tiles_ub, pf906_lo, pf906_hi, pf906_loan, s)) {
@@ -8056,7 +8062,12 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     }
     check("native_expert_i8/gu");
 #if defined(STRATA_HIP_GFX906)
-    if (pf906_ok && gfx906_moe_pf::launch_down_64x128(
+    if (pf906_ok && gfx906_moe_w4a4::launch_down_64x128(
+            L.d_type, L.n_embd, L.n_ff, L.up_off, L.down_off,
+            grp_ptr, grp_start, n_groups, tile_off, ent_dst, cap_groups, hq, out,
+            a.tiles_ub, pf906_lo, pf906_hi, pf906_loan, s)) {
+        i8_note_launch(false, 6, 0);
+    } else if (pf906_ok && gfx906_moe_pf::launch_down_64x128(
             L.d_type, L.n_embd, L.n_ff, L.up_off, L.down_off,
             grp_ptr, grp_start, n_groups, tile_off, ent_dst, hq, out,
             a.tiles_ub, pf906_lo, pf906_hi, pf906_loan, s)) {
