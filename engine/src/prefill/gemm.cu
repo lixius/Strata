@@ -17,6 +17,7 @@
 #if defined(STRATA_HIP_GFX906)
 #include "strata/kernels/native_mmvq.hpp"
 #include "../kernels/cuda/gfx906_dense_i8_gemm.cuh"
+#include "../kernels/cuda/gfx906_dense_w4a4_gemm.cuh"
 #endif
 
 #include <cublas_v2.h>
@@ -1600,6 +1601,20 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             const bool is_soa16 = !is_soa64 && (pn_out % 16 == 0);
             if (is_soa64 || is_soa16) {
                 if (side_scratch_) (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+                if (strata::prefill::gfx906_dense_w4a4::launch_dense_w4a4_gemm(
+                        X, reinterpret_cast<const uint8_t*>(pqs), is_soa16, Y, T, N, K, ldy,
+                        scratch_, static_cast<size_t>(scratch_elems_) * sizeof(uint16_t),
+                        reinterpret_cast<hipStream_t>(stream_))) {
+                    static std::atomic<bool> said_w4a4{false};
+                    if (!said_w4a4.exchange(true)) {
+                        std::fprintf(stderr,
+                                     "prefill gemm: gfx906 opt-in Dense Q8_0 FWHT-64 W4A4 sdot8 active "
+                                     "(mode=%d, +0 B VRAM; STRATA_GFX906_DENSE_PF_W4A4=0 disables)\n",
+                                     strata::prefill::gfx906_dense_w4a4::dense_w4a4_mode());
+                    }
+                    if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+                    return;
+                }
                 const bool ok = strata::prefill::gfx906_q8::launch_dense_q8_gemm(
                     X, reinterpret_cast<const uint8_t*>(pqs), is_soa16, Y, T, N, K, ldy,
                     scratch_, static_cast<size_t>(scratch_elems_) * sizeof(uint16_t),

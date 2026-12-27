@@ -1,0 +1,130 @@
+{
+  "overlap_real.engine": {
+    "prompts": [
+      {
+        "prompt_tok": 39179,
+        "read_tok": 39179,
+        "pp_ms": 19790,
+        "pp_tps": 1979.8,
+        "gen_tok": 16,
+        "gen_ms": 57,
+        "gen_tps": 280.4
+      },
+      {
+        "prompt_tok": 158318,
+        "read_tok": 158318,
+        "pp_ms": 75362,
+        "pp_tps": 2100.8,
+        "gen_tok": 16,
+        "gen_ms": 66,
+        "gen_tps": 242.5
+      }
+    ],
+    "timings": [],
+    "overlap_lines": [
+      "strata prefill: selection overlap at 0: 16-query tiles read 14.5% of the cells one query at a time does",
+      "strata prefill: selection overlap at 19588: 16-query tiles read 21.8% of the cells one query at a time does",
+      "strata prefill: selection overlap at 0: 16-query tiles read 19.7% of the cells one query at a time does",
+      "strata prefill: selection overlap at 31663: 16-query tiles read 30.3% of the cells one query at a time does",
+      "strata prefill: selection overlap at 63326: 16-query tiles read 28.3% of the cells one query at a time does",
+      "strata prefill: selection overlap at 94989: 16-query tiles read 27.4% of the cells one query at a time does",
+      "strata prefill: selection overlap at 126652: 16-query tiles read 32.7% of the cells one query at a time does"
+    ]
+  },
+  "fp16_pa0.engine": {
+    "prompts": [
+      {
+        "prompt_tok": 41447,
+        "read_tok": 41447,
+        "pp_ms": 16033,
+        "pp_tps": 2585.0,
+        "gen_tok": 128,
+        "gen_ms": 588,
+        "gen_tps": 217.7
+      },
+      {
+        "prompt_tok": 200341,
+        "read_tok": 200341,
+        "pp_ms": 81428,
+        "pp_tps": 2460.3,
+        "gen_tok": 128,
+        "gen_ms": 722,
+        "gen_tps": 177.4
+      }
+    ],
+    "timings": [],
+    "overlap_lines": []
+  },
+  "fp16_pa1.engine": {
+    "prompts": [
+      {
+        "prompt_tok": 41447,
+        "read_tok": 41447,
+        "pp_ms": 15931,
+        "pp_tps": 2601.7,
+        "gen_tok": 128,
+        "gen_ms": 638,
+        "gen_tps": 200.6
+      },
+      {
+        "prompt_tok": 200341,
+        "read_tok": 200341,
+        "pp_ms": 81438,
+        "pp_tps": 2460.0,
+        "gen_tok": 128,
+        "gen_ms": 732,
+        "gen_tps": 174.7
+      }
+    ],
+    "timings": [],
+    "overlap_lines": []
+  },
+  "int8_pa0.engine": {
+    "prompts": [
+      {
+        "prompt_tok": 41447,
+        "read_tok": 41447,
+        "pp_ms": 16842,
+        "pp_tps": 2461.0,
+        "gen_tok": 128,
+        "gen_ms": 729,
+        "gen_tps": 175.7
+      },
+      {
+        "prompt_tok": 200341,
+        "read_tok": 200341,
+        "pp_ms": 84159,
+        "pp_tps": 2380.5,
+        "gen_tok": 128,
+        "gen_ms": 711,
+        "gen_tps": 180.1
+      }
+    ],
+    "timings": [],
+    "overlap_lines": []
+  },
+  "int8_pa1.engine": {
+    "prompts": [
+      {
+        "prompt_tok": 41447,
+        "read_tok": 41447,
+        "pp_ms": 16334,
+        "pp_tps": 2537.4,
+        "gen_tok": 128,
+        "gen_ms": 632,
+        "gen_tps": 202.7
+      },
+      {
+        "prompt_tok": 200341,
+        "read_tok": 200341,
+        "pp_ms": 81430,
+        "pp_tps": 2460.3,
+        "gen_tok": 128,
+        "gen_ms": 736,
+        "gen_tps": 173.9
+      }
+    ],
+    "timings": [],
+    "overlap_lines": []
+  }
+}

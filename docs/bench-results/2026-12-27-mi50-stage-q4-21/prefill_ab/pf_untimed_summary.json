@@ -1,0 +1,211 @@
+{
+  "pf_q6_i8_base": {
+    "vram_free_mib": 0,
+    "engine_prefill": [
+      {
+        "tokens": 41447,
+        "read": 41447,
+        "ms": 16805,
+        "tok_s": 2466.4
+      },
+      {
+        "tokens": 200341,
+        "read": 200341,
+        "ms": 84019,
+        "tok_s": 2384.5
+      }
+    ],
+    "http_wall_41k_s": 17.588,
+    "http_wall_200k_s": 84.962
+  },
+  "pf_q6_i8_new_def": {
+    "vram_free_mib": 0,
+    "engine_prefill": [
+      {
+        "tokens": 41447,
+        "read": 41447,
+        "ms": 15470,
+        "tok_s": 2679.2
+      },
+      {
+        "tokens": 200341,
+        "read": 200341,
+        "ms": 77145,
+        "tok_s": 2596.9
+      }
+    ],
+    "http_wall_41k_s": 16.211,
+    "http_wall_200k_s": 77.993
+  },
+  "pf_q6_i8_turbo32": {
+    "vram_free_mib": 0,
+    "engine_prefill": [
+      {
+        "tokens": 41447,
+        "read": 41447,
+        "ms": 13264,
+        "tok_s": 3124.8
+      },
+      {
+        "tokens": 200341,
+        "read": 200341,
+        "ms": 65432,
+        "tok_s": 3061.8
+      }
+    ],
+    "http_wall_41k_s": 13.99,
+    "http_wall_200k_s": 66.39
+  },
+  "pf_q6_i8_turbo256": {
+    "vram_free_mib": 0,
+    "engine_prefill": [
+      {
+        "tokens": 41447,
+        "read": 41447,
+        "ms": 12857,
+        "tok_s": 3223.6
+      },
+      {
+        "tokens": 200341,
+        "read": 200341,
+        "ms": 63533,
+        "tok_s": 3153.4
+      }
+    ],
+    "http_wall_41k_s": 13.532,
+    "http_wall_200k_s": 64.428
+  },
+  "pf_q6_fp16_base": {
+    "vram_free_mib": 0,
+    "engine_prefill": [
+      {
+        "tokens": 41447,
+        "read": 41447,
+        "ms": 16017,
+        "tok_s": 2587.6
+      },
+      {
+        "tokens": 200341,
+        "read": 200341,
+        "ms": 81569,
+        "tok_s": 2456.1
+      }
+    ],
+    "http_wall_41k_s": 16.659,
+    "http_wall_200k_s": 82.507
+  },
+  "pf_q6_fp16_new_def": {
+    "vram_free_mib": 0,
+    "engine_prefill": [
+      {
+        "tokens": 41447,
+        "read": 41447,
+        "ms": 15959,
+        "tok_s": 2597.0
+      },
+      {
+        "tokens": 200341,
+        "read": 200341,
+        "ms": 81039,
+        "tok_s": 2472.2
+      }
+    ],
+    "http_wall_41k_s": 16.668,
+    "http_wall_200k_s": 81.999
+  },
+  "pf_q6_fp16_turbo32": {
+    "vram_free_mib": 0,
+    "engine_prefill": [
+      {
+        "tokens": 41447,
+        "read": 41447,
+        "ms": 13760,
+        "tok_s": 3012.2
+      },
+      {
+        "tokens": 200341,
+        "read": 200341,
+        "ms": 69613,
+        "tok_s": 2877.9
+      }
+    ],
+    "http_wall_41k_s": 14.478,
+    "http_wall_200k_s": 70.503
+  },
+  "pf_q6_fp16_turbo256": {
+    "vram_free_mib": 0,
+    "engine_prefill": [
+      {
+        "tokens": 41447,
+        "read": 41447,
+        "ms": 13432,
+        "tok_s": 3085.7
+      },
+      {
+        "tokens": 200341,
+        "read": 200341,
+        "ms": 68283,
+        "tok_s": 2934.0
+      }
+    ],
+    "http_wall_41k_s": 14.132,
+    "http_wall_200k_s": 69.185
+  },
+  "pf_q5_fp16_base": {
+    "vram_free_mib": 0,
+    "engine_prefill": [
+      {
+        "tokens": 41447,
+        "read": 41447,
+        "ms": 15679,
+        "tok_s": 2643.4
+      },
+      {
+        "tokens": 200341,
+        "read": 200341,
+        "ms": 79783,
+        "tok_s": 2511.1
+      }
+    ],
+    "http_wall_41k_s": 16.682,
+    "http_wall_200k_s": 80.829
+  },
+  "pf_q5_fp16_turbo32": {
+    "vram_free_mib": 0,
+    "engine_prefill": [
+      {
+        "tokens": 41447,
+        "read": 41447,
+        "ms": 13743,
+        "tok_s": 3015.8
+      },
+      {
+        "tokens": 200341,
+        "read": 200341,
+        "ms": 69618,
+        "tok_s": 2877.7
+      }
+    ],
+    "http_wall_41k_s": 14.461,
+    "http_wall_200k_s": 70.654
+  },
+  "pf_q5_i8_turbo32": {
+    "vram_free_mib": 0,
+    "engine_prefill": [
+      {
+        "tokens": 41447,
+        "read": 41447,
+        "ms": 13249,
+        "tok_s": 3128.4
+      },
+      {
+        "tokens": 200341,
+        "read": 200341,
+        "ms": 65481,
+        "tok_s": 3059.5
+      }
+    ],
+    "http_wall_41k_s": 13.885,
+    "http_wall_200k_s": 66.414
+  }
+}

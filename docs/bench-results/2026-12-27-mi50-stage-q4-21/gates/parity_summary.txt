@@ -1,0 +1,44 @@
+--- mmvq_multi_parity ---
+--- native_grouped_parity ---
+--- native_i8_parity ---
+--- qsa_dec_fused_parity ---
+ALL PASSED (0 ULP bitwise exact).
+--- qsa_prompt_attn_parity (q4_lite, PA0 lossless) ---
+PASS int8 IMMA ctx 32768, 2048 queries: vs FP64 3.92e-06 (v2 3.92e-06, FP32 2.03e-06); IMMA vs v2 0 (0 of scale); v2 15.594 -> IMMA 15.595 ms per chunk (1.00x)
+PASS int8 ctx 32768, 2048 queries: vs FP64 old 2.03e-06 new 3.92e-06 (output scale 3.31); new vs old 6.32e-06 (1.7e-06 of scale); 27.309 -> 15.588 ms per chunk (1.75x); new output checksum 8603f35972bd022f
+PASS fp16 ctx 32768, 2048 queries: vs FP64 old 1.47e-06 new 2.72e-06 (output scale 2.68); new vs old 5.48e-06 (1.3e-06 of scale); 26.799 -> 12.715 ms per chunk (2.11x); new output checksum 3efed7cacb6eebee
+PASS fp16-gated (extra_ld=0) ctx 32768, 2048 queries: max_diff 0.000977 (scale 3.35); 12.258 ms per chunk
+FAILURES: 0
+--- qsa_prompt_attn_parity (q4_lite, PA1 4-blk/CU) ---
+FAIL int8 IMMA ctx 32768, 2048 queries: vs FP64 0.000771 (v2 0.000771, FP32 2.03e-06); IMMA vs v2 0 (0 of scale); v2 11.277 -> IMMA 11.335 ms per chunk (0.99x)
+FAIL int8 ctx 32768, 2048 queries: vs FP64 old 2.03e-06 new 0.000771 (output scale 3.31); new vs old 0.00097 (0.00026 of scale); 27.329 -> 11.221 ms per chunk (2.44x); new output checksum 95078d2dbc27c62b
+FAIL fp16 ctx 32768, 2048 queries: vs FP64 old 1.47e-06 new 0.0022 (output scale 2.68); new vs old 0.00226 (0.00054 of scale); 26.789 -> 10.640 ms per chunk (2.52x); new output checksum 35eec1fa848609eb
+PASS fp16-gated (extra_ld=0) ctx 32768, 2048 queries: max_diff 0.000977 (scale 3.35); 10.717 ms per chunk
+FAILURES: 6
+--- qsa_prompt_attn_parity (flash_next, PA0 lossless) ---
+PASS int8 IMMA ctx 32768, 2048 queries: vs FP64 3.82e-06 (v2 3.82e-06, FP32 2.13e-06); IMMA vs v2 0 (0 of scale); v2 30.712 -> IMMA 30.714 ms per chunk (1.00x)
+PASS int8 ctx 32768, 2048 queries: vs FP64 old 2.13e-06 new 3.82e-06 (output scale 3.62); new vs old 7.15e-06 (1.9e-06 of scale); 43.370 -> 30.707 ms per chunk (1.41x); new output checksum cd9ccd63fecf45d2
+PASS fp16 ctx 32768, 2048 queries: vs FP64 old 1.86e-06 new 3.27e-06 (output scale 3.53); new vs old 5.48e-06 (1.3e-06 of scale); 42.574 -> 21.344 ms per chunk (1.99x); new output checksum 725b24a5f70db69f
+PASS fp16-gated (extra_ld=0) ctx 32768, 2048 queries: max_diff 0.000977 (scale 3.94); 21.441 ms per chunk
+FAILURES: 0
+--- qsa_prompt_attn_parity (flash_next, PA1 4-blk/CU) ---
+FAIL int8 IMMA ctx 32768, 2048 queries: vs FP64 0.000823 (v2 0.000823, FP32 2.13e-06); IMMA vs v2 0 (0 of scale); v2 17.952 -> IMMA 17.951 ms per chunk (1.00x)
+FAIL int8 ctx 32768, 2048 queries: vs FP64 old 2.13e-06 new 0.000823 (output scale 3.62); new vs old 0.00101 (0.00027 of scale); 43.361 -> 17.949 ms per chunk (2.42x); new output checksum 9c0da96136107391
+FAIL fp16 ctx 32768, 2048 queries: vs FP64 old 1.86e-06 new 0.00156 (output scale 3.53); new vs old 0.00262 (0.00064 of scale); 42.575 -> 13.539 ms per chunk (3.14x); new output checksum 472982070db58710
+PASS fp16-gated (extra_ld=0) ctx 32768, 2048 queries: max_diff 0.000977 (scale 3.94); 13.297 ms per chunk
+FAILURES: 6
+--- gfx906_moe_prefill_parity ---
+--- Parity Tests (FP64 Reference, 64x128, SoA64 / Raw / Mixed Loan) ---
+PARITY SUMMARY: 60/60 PASS (0 FAIL)
+--- Microbenchmark (Qwen4-35B-A3B 2048 x 512, 16-expert group: 64x128) ---
+--- gfx906_w4a4_prefill_parity ---
+PASS Dense Q8 SoA64 T=2048 N=8192 K=2048: cos=0.990700 rel_rmse=0.1375 | tot=1.939ms (35.4T) [rep=0.092 q=0.108 gemm=1.739 (39.5T)]
+PASS Dense Q8 SoA64 T=2048 N=4096 K=2048: cos=0.990702 rel_rmse=0.1375 | tot=1.041ms (33.0T) [rep=0.052 q=0.110 gemm=0.879 (39.1T)]
+PASS Dense Q8 SoA64 T=2048 N=2048 K=4096: cos=0.990617 rel_rmse=0.1383 | tot=1.288ms (26.7T) [rep=0.052 q=0.303 gemm=0.933 (36.8T)]
+PASS Dense Q8 SoA64 T=2048 N=512 K=2048: cos=0.990743 rel_rmse=0.1373 | tot=0.266ms (16.1T) [rep=0.019 q=0.108 gemm=0.139 (30.9T)]
+PASS Dense Q8 SoA16 T=2048 N=512 K=2048: cos=0.990698 rel_rmse=0.1375 | tot=0.267ms (16.1T) [rep=0.019 q=0.108 gemm=0.139 (30.9T)]
+PASS MoE Q5_K SoA64 (256 exp x 64 tok): cos=0.975997 rel_rmse=0.2235 | tot=7.084ms (14.6T) [q=0.636 rep=3.905 gemm=2.542 (40.5T)]
+PASS MoE Q5_K Raw   (64 exp x 64 tok): cos=0.971350 rel_rmse=0.2460 | tot=0.000ms (0.0T) [q=0.000 rep=0.000 gemm=0.000 (0.0T)]
+PASS MoE Q6_K SoA64 (256 exp x 64 tok): cos=0.973826 rel_rmse=0.2355 | tot=7.548ms (13.7T) [q=0.637 rep=4.366 gemm=2.545 (40.5T)]
+PASS MoE Q6_K Raw   (64 exp x 64 tok): cos=0.972128 rel_rmse=0.2402 | tot=0.000ms (0.0T) [q=0.000 rep=0.000 gemm=0.000 (0.0T)]
+TOTAL FAILURES: 0
