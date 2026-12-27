@@ -1,0 +1,438 @@
+{
+  "fp16_short24_base": {
+    "vram_free_mib": 1561,
+    "n_reqs": 24,
+    "tot_tok": 6144,
+    "agg_tok_s": 206.65,
+    "ms_rnd": 12.636,
+    "tok_rnd": 2.611,
+    "acc_pct": 57.25,
+    "pp_count": 0,
+    "pp_avg_tok_s": null,
+    "pp_runs": [],
+    "keys": null
+  },
+  "fp16_short24_new": {
+    "vram_free_mib": 1561,
+    "n_reqs": 24,
+    "tot_tok": 6144,
+    "agg_tok_s": 204.56,
+    "ms_rnd": 12.494,
+    "tok_rnd": 2.556,
+    "acc_pct": 57.34,
+    "pp_count": 0,
+    "pp_avg_tok_s": null,
+    "pp_runs": [],
+    "keys": null
+  },
+  "fp16_long8_base": {
+    "vram_free_mib": 1561,
+    "n_reqs": 8,
+    "tot_tok": 2048,
+    "agg_tok_s": 207.98,
+    "ms_rnd": 13.791,
+    "tok_rnd": 2.868,
+    "acc_pct": 60.09,
+    "pp_count": 4,
+    "pp_avg_tok_s": 2509.3,
+    "pp_runs": [
+      {
+        "tokens": 17839,
+        "read": 17839,
+        "ms": 7046,
+        "tok_s": 2531.7
+      },
+      {
+        "tokens": 17844,
+        "read": 17844,
+        "ms": 7116,
+        "tok_s": 2507.7
+      },
+      {
+        "tokens": 17849,
+        "read": 17849,
+        "ms": 7127,
+        "tok_s": 2504.6
+      },
+      {
+        "tokens": 17841,
+        "read": 17841,
+        "ms": 7154,
+        "tok_s": 2493.9
+      }
+    ],
+    "keys": null
+  },
+  "fp16_long8_new": {
+    "vram_free_mib": 1561,
+    "n_reqs": 8,
+    "tot_tok": 2048,
+    "agg_tok_s": 201.93,
+    "ms_rnd": 13.559,
+    "tok_rnd": 2.738,
+    "acc_pct": 58.53,
+    "pp_count": 4,
+    "pp_avg_tok_s": 2504.8,
+    "pp_runs": [
+      {
+        "tokens": 17839,
+        "read": 17839,
+        "ms": 7060,
+        "tok_s": 2526.9
+      },
+      {
+        "tokens": 17844,
+        "read": 17844,
+        "ms": 7129,
+        "tok_s": 2503.2
+      },
+      {
+        "tokens": 17849,
+        "read": 17849,
+        "ms": 7139,
+        "tok_s": 2500.1
+      },
+      {
+        "tokens": 17841,
+        "read": 17841,
+        "ms": 7166,
+        "tok_s": 2489.6
+      }
+    ],
+    "keys": null
+  },
+  "fp16_long8_turbo32": {
+    "vram_free_mib": 1561,
+    "n_reqs": 8,
+    "tot_tok": 2048,
+    "agg_tok_s": 210.83,
+    "ms_rnd": 13.759,
+    "tok_rnd": 2.901,
+    "acc_pct": 61.5,
+    "pp_count": 4,
+    "pp_avg_tok_s": 2863.6,
+    "pp_runs": [
+      {
+        "tokens": 17839,
+        "read": 17839,
+        "ms": 6179,
+        "tok_s": 2886.8
+      },
+      {
+        "tokens": 17844,
+        "read": 17844,
+        "ms": 6237,
+        "tok_s": 2860.9
+      },
+      {
+        "tokens": 17849,
+        "read": 17849,
+        "ms": 6240,
+        "tok_s": 2860.3
+      },
+      {
+        "tokens": 17841,
+        "read": 17841,
+        "ms": 6268,
+        "tok_s": 2846.1
+      }
+    ],
+    "keys": null
+  },
+  "fp16_suite7_base": {
+    "vram_free_mib": 1561,
+    "n_reqs": 7,
+    "tot_tok": 3306,
+    "agg_tok_s": 278.12,
+    "ms_rnd": 14.84,
+    "tok_rnd": 4.127,
+    "acc_pct": 70.01,
+    "pp_count": 2,
+    "pp_avg_tok_s": 2532.6,
+    "pp_runs": [
+      {
+        "tokens": 30038,
+        "read": 30038,
+        "ms": 11805,
+        "tok_s": 2544.4
+      },
+      {
+        "tokens": 30112,
+        "read": 30112,
+        "ms": 11945,
+        "tok_s": 2520.8
+      }
+    ],
+    "keys": null
+  },
+  "fp16_suite7_new": {
+    "vram_free_mib": 1561,
+    "n_reqs": 7,
+    "tot_tok": 3306,
+    "agg_tok_s": 269.13,
+    "ms_rnd": 14.503,
+    "tok_rnd": 3.903,
+    "acc_pct": 68.19,
+    "pp_count": 2,
+    "pp_avg_tok_s": 2533.2,
+    "pp_runs": [
+      {
+        "tokens": 30038,
+        "read": 30038,
+        "ms": 11804,
+        "tok_s": 2544.8
+      },
+      {
+        "tokens": 30112,
+        "read": 30112,
+        "ms": 11941,
+        "tok_s": 2521.8
+      }
+    ],
+    "keys": null
+  },
+  "fp16_suite7_turbo32": {
+    "vram_free_mib": 1561,
+    "n_reqs": 7,
+    "tot_tok": 3306,
+    "agg_tok_s": 271.65,
+    "ms_rnd": 14.488,
+    "tok_rnd": 3.936,
+    "acc_pct": 69.48,
+    "pp_count": 2,
+    "pp_avg_tok_s": 2951.6,
+    "pp_runs": [
+      {
+        "tokens": 30038,
+        "read": 30038,
+        "ms": 10133,
+        "tok_s": 2964.2
+      },
+      {
+        "tokens": 30112,
+        "read": 30112,
+        "ms": 10246,
+        "tok_s": 2938.9
+      }
+    ],
+    "keys": null
+  },
+  "i8_short24_base": {
+    "vram_free_mib": 1495,
+    "n_reqs": 24,
+    "tot_tok": 6144,
+    "agg_tok_s": 196.41,
+    "ms_rnd": 12.488,
+    "tok_rnd": 2.453,
+    "acc_pct": 55.02,
+    "pp_count": 0,
+    "pp_avg_tok_s": null,
+    "pp_runs": [],
+    "keys": null
+  },
+  "i8_short24_new": {
+    "vram_free_mib": 1495,
+    "n_reqs": 24,
+    "tot_tok": 6144,
+    "agg_tok_s": 204.94,
+    "ms_rnd": 12.586,
+    "tok_rnd": 2.579,
+    "acc_pct": 57.93,
+    "pp_count": 0,
+    "pp_avg_tok_s": null,
+    "pp_runs": [],
+    "keys": null
+  },
+  "i8_long8_base": {
+    "vram_free_mib": 1495,
+    "n_reqs": 8,
+    "tot_tok": 2048,
+    "agg_tok_s": 217.78,
+    "ms_rnd": 14.036,
+    "tok_rnd": 3.057,
+    "acc_pct": 63.94,
+    "pp_count": 4,
+    "pp_avg_tok_s": 2391.2,
+    "pp_runs": [
+      {
+        "tokens": 17839,
+        "read": 17839,
+        "ms": 7405,
+        "tok_s": 2409.0
+      },
+      {
+        "tokens": 17844,
+        "read": 17844,
+        "ms": 7466,
+        "tok_s": 2390.1
+      },
+      {
+        "tokens": 17849,
+        "read": 17849,
+        "ms": 7476,
+        "tok_s": 2387.4
+      },
+      {
+        "tokens": 17841,
+        "read": 17841,
+        "ms": 7501,
+        "tok_s": 2378.4
+      }
+    ],
+    "keys": null
+  },
+  "i8_long8_new": {
+    "vram_free_mib": 1495,
+    "n_reqs": 8,
+    "tot_tok": 2048,
+    "agg_tok_s": 203.82,
+    "ms_rnd": 13.898,
+    "tok_rnd": 2.833,
+    "acc_pct": 58.22,
+    "pp_count": 4,
+    "pp_avg_tok_s": 2585.6,
+    "pp_runs": [
+      {
+        "tokens": 17839,
+        "read": 17839,
+        "ms": 6841,
+        "tok_s": 2607.6
+      },
+      {
+        "tokens": 17844,
+        "read": 17844,
+        "ms": 6905,
+        "tok_s": 2584.3
+      },
+      {
+        "tokens": 17849,
+        "read": 17849,
+        "ms": 6916,
+        "tok_s": 2580.8
+      },
+      {
+        "tokens": 17841,
+        "read": 17841,
+        "ms": 6942,
+        "tok_s": 2570.1
+      }
+    ],
+    "keys": null
+  },
+  "i8_long8_turbo32": {
+    "vram_free_mib": 1495,
+    "n_reqs": 8,
+    "tot_tok": 2048,
+    "agg_tok_s": 235.43,
+    "ms_rnd": 14.426,
+    "tok_rnd": 3.396,
+    "acc_pct": 67.43,
+    "pp_count": 4,
+    "pp_avg_tok_s": 2968.9,
+    "pp_runs": [
+      {
+        "tokens": 17839,
+        "read": 17839,
+        "ms": 5959,
+        "tok_s": 2993.6
+      },
+      {
+        "tokens": 17844,
+        "read": 17844,
+        "ms": 6013,
+        "tok_s": 2967.4
+      },
+      {
+        "tokens": 17849,
+        "read": 17849,
+        "ms": 6022,
+        "tok_s": 2964.1
+      },
+      {
+        "tokens": 17841,
+        "read": 17841,
+        "ms": 6046,
+        "tok_s": 2950.8
+      }
+    ],
+    "keys": null
+  },
+  "i8_suite7_base": {
+    "vram_free_mib": 1495,
+    "n_reqs": 7,
+    "tot_tok": 3306,
+    "agg_tok_s": 277.88,
+    "ms_rnd": 15.04,
+    "tok_rnd": 4.179,
+    "acc_pct": 70.9,
+    "pp_count": 2,
+    "pp_avg_tok_s": 2407.6,
+    "pp_runs": [
+      {
+        "tokens": 30038,
+        "read": 30038,
+        "ms": 12426,
+        "tok_s": 2417.3
+      },
+      {
+        "tokens": 30112,
+        "read": 30112,
+        "ms": 12557,
+        "tok_s": 2398.1
+      }
+    ],
+    "keys": null
+  },
+  "i8_suite7_new": {
+    "vram_free_mib": 1495,
+    "n_reqs": 7,
+    "tot_tok": 3306,
+    "agg_tok_s": 263.55,
+    "ms_rnd": 14.519,
+    "tok_rnd": 3.826,
+    "acc_pct": 68.71,
+    "pp_count": 2,
+    "pp_avg_tok_s": 2609.7,
+    "pp_runs": [
+      {
+        "tokens": 30038,
+        "read": 30038,
+        "ms": 11457,
+        "tok_s": 2621.9
+      },
+      {
+        "tokens": 30112,
+        "read": 30112,
+        "ms": 11592,
+        "tok_s": 2597.6
+      }
+    ],
+    "keys": null
+  },
+  "i8_suite7_turbo32": {
+    "vram_free_mib": 1495,
+    "n_reqs": 7,
+    "tot_tok": 3306,
+    "agg_tok_s": 271.12,
+    "ms_rnd": 14.639,
+    "tok_rnd": 3.969,
+    "acc_pct": 70.88,
+    "pp_count": 2,
+    "pp_avg_tok_s": 3055.0,
+    "pp_runs": [
+      {
+        "tokens": 30038,
+        "read": 30038,
+        "ms": 9796,
+        "tok_s": 3066.4
+      },
+      {
+        "tokens": 30112,
+        "read": 30112,
+        "ms": 9893,
+        "tok_s": 3043.8
+      }
+    ],
+    "keys": null
+  }
+}

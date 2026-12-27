@@ -1,0 +1,686 @@
+{
+  "dump_bytes": 3791401308,
+  "records": 18,
+  "summary": {
+    "p0_39k": {
+      "aggregate_10_layers": {
+        "W2": {
+          "layers": 9,
+          "mean_union_cells": 2829.6,
+          "traffic_pct_vs_W1": 68.98,
+          "kv_reduction_x": 1.45,
+          "compute_inflation_x": 1.38
+        },
+        "W4": {
+          "layers": 9,
+          "mean_union_cells": 3892.6,
+          "traffic_pct_vs_W1": 47.45,
+          "kv_reduction_x": 2.11,
+          "compute_inflation_x": 1.898
+        },
+        "W8": {
+          "layers": 9,
+          "mean_union_cells": 5331.5,
+          "traffic_pct_vs_W1": 32.49,
+          "kv_reduction_x": 3.08,
+          "compute_inflation_x": 2.599
+        },
+        "W16": {
+          "layers": 9,
+          "mean_union_cells": 7159.7,
+          "traffic_pct_vs_W1": 21.82,
+          "kv_reduction_x": 4.6,
+          "compute_inflation_x": 3.491
+        }
+      },
+      "per_layer": {
+        "L0": {
+          "W2": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 2851.3,
+            "mean_union_blk4": 713.5,
+            "traffic_pct_vs_W1": 69.51,
+            "kv_reduction_x": 1.44,
+            "compute_inflation_x": 1.39
+          },
+          "W4": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 4064.9,
+            "mean_union_blk4": 1016.8,
+            "traffic_pct_vs_W1": 49.55,
+            "kv_reduction_x": 2.02,
+            "compute_inflation_x": 1.982
+          },
+          "W8": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 5846.1,
+            "mean_union_blk4": 1462.3,
+            "traffic_pct_vs_W1": 35.63,
+            "kv_reduction_x": 2.81,
+            "compute_inflation_x": 2.85
+          },
+          "W16": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 8210.9,
+            "mean_union_blk4": 2053.5,
+            "traffic_pct_vs_W1": 25.02,
+            "kv_reduction_x": 4.0,
+            "compute_inflation_x": 4.003
+          }
+        },
+        "L1": {
+          "W2": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 2822.1,
+            "mean_union_blk4": 706.3,
+            "traffic_pct_vs_W1": 68.8,
+            "kv_reduction_x": 1.45,
+            "compute_inflation_x": 1.376
+          },
+          "W4": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 3930.5,
+            "mean_union_blk4": 983.3,
+            "traffic_pct_vs_W1": 47.91,
+            "kv_reduction_x": 2.09,
+            "compute_inflation_x": 1.916
+          },
+          "W8": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 5440.7,
+            "mean_union_blk4": 1361.2,
+            "traffic_pct_vs_W1": 33.16,
+            "kv_reduction_x": 3.02,
+            "compute_inflation_x": 2.653
+          },
+          "W16": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 7346.2,
+            "mean_union_blk4": 1837.8,
+            "traffic_pct_vs_W1": 22.39,
+            "kv_reduction_x": 4.47,
+            "compute_inflation_x": 3.582
+          }
+        },
+        "L2": {
+          "W2": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 2841.0,
+            "mean_union_blk4": 710.9,
+            "traffic_pct_vs_W1": 69.26,
+            "kv_reduction_x": 1.44,
+            "compute_inflation_x": 1.385
+          },
+          "W4": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 3891.0,
+            "mean_union_blk4": 973.3,
+            "traffic_pct_vs_W1": 47.43,
+            "kv_reduction_x": 2.11,
+            "compute_inflation_x": 1.897
+          },
+          "W8": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 5286.1,
+            "mean_union_blk4": 1322.2,
+            "traffic_pct_vs_W1": 32.22,
+            "kv_reduction_x": 3.1,
+            "compute_inflation_x": 2.577
+          },
+          "W16": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 6973.5,
+            "mean_union_blk4": 1744.1,
+            "traffic_pct_vs_W1": 21.25,
+            "kv_reduction_x": 4.71,
+            "compute_inflation_x": 3.4
+          }
+        },
+        "L3": {
+          "W2": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 2866.2,
+            "mean_union_blk4": 717.3,
+            "traffic_pct_vs_W1": 69.87,
+            "kv_reduction_x": 1.43,
+            "compute_inflation_x": 1.397
+          },
+          "W4": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 3923.1,
+            "mean_union_blk4": 981.4,
+            "traffic_pct_vs_W1": 47.82,
+            "kv_reduction_x": 2.09,
+            "compute_inflation_x": 1.913
+          },
+          "W8": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 5323.5,
+            "mean_union_blk4": 1331.7,
+            "traffic_pct_vs_W1": 32.44,
+            "kv_reduction_x": 3.08,
+            "compute_inflation_x": 2.596
+          },
+          "W16": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 7040.0,
+            "mean_union_blk4": 1760.8,
+            "traffic_pct_vs_W1": 21.45,
+            "kv_reduction_x": 4.66,
+            "compute_inflation_x": 3.432
+          }
+        },
+        "L4": {
+          "W2": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 2817.1,
+            "mean_union_blk4": 705.0,
+            "traffic_pct_vs_W1": 68.68,
+            "kv_reduction_x": 1.46,
+            "compute_inflation_x": 1.374
+          },
+          "W4": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 3809.2,
+            "mean_union_blk4": 952.9,
+            "traffic_pct_vs_W1": 46.43,
+            "kv_reduction_x": 2.15,
+            "compute_inflation_x": 1.857
+          },
+          "W8": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 5072.5,
+            "mean_union_blk4": 1268.9,
+            "traffic_pct_vs_W1": 30.91,
+            "kv_reduction_x": 3.23,
+            "compute_inflation_x": 2.473
+          },
+          "W16": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 6656.7,
+            "mean_union_blk4": 1665.2,
+            "traffic_pct_vs_W1": 20.28,
+            "kv_reduction_x": 4.93,
+            "compute_inflation_x": 3.246
+          }
+        },
+        "L5": {
+          "W2": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 2776.5,
+            "mean_union_blk4": 694.9,
+            "traffic_pct_vs_W1": 67.69,
+            "kv_reduction_x": 1.48,
+            "compute_inflation_x": 1.354
+          },
+          "W4": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 3737.4,
+            "mean_union_blk4": 935.0,
+            "traffic_pct_vs_W1": 45.56,
+            "kv_reduction_x": 2.2,
+            "compute_inflation_x": 1.822
+          },
+          "W8": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 5021.0,
+            "mean_union_blk4": 1256.1,
+            "traffic_pct_vs_W1": 30.6,
+            "kv_reduction_x": 3.27,
+            "compute_inflation_x": 2.448
+          },
+          "W16": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 6685.1,
+            "mean_union_blk4": 1672.5,
+            "traffic_pct_vs_W1": 20.37,
+            "kv_reduction_x": 4.91,
+            "compute_inflation_x": 3.259
+          }
+        },
+        "L6": {
+          "W2": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 2830.0,
+            "mean_union_blk4": 708.2,
+            "traffic_pct_vs_W1": 68.99,
+            "kv_reduction_x": 1.45,
+            "compute_inflation_x": 1.38
+          },
+          "W4": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 3903.0,
+            "mean_union_blk4": 976.4,
+            "traffic_pct_vs_W1": 47.57,
+            "kv_reduction_x": 2.1,
+            "compute_inflation_x": 1.903
+          },
+          "W8": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 5381.8,
+            "mean_union_blk4": 1346.3,
+            "traffic_pct_vs_W1": 32.8,
+            "kv_reduction_x": 3.05,
+            "compute_inflation_x": 2.624
+          },
+          "W16": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 7257.0,
+            "mean_union_blk4": 1815.4,
+            "traffic_pct_vs_W1": 22.11,
+            "kv_reduction_x": 4.52,
+            "compute_inflation_x": 3.538
+          }
+        },
+        "L7": {
+          "W2": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 2820.1,
+            "mean_union_blk4": 705.7,
+            "traffic_pct_vs_W1": 68.75,
+            "kv_reduction_x": 1.45,
+            "compute_inflation_x": 1.375
+          },
+          "W4": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 3873.4,
+            "mean_union_blk4": 968.9,
+            "traffic_pct_vs_W1": 47.21,
+            "kv_reduction_x": 2.12,
+            "compute_inflation_x": 1.889
+          },
+          "W8": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 5292.4,
+            "mean_union_blk4": 1323.8,
+            "traffic_pct_vs_W1": 32.26,
+            "kv_reduction_x": 3.1,
+            "compute_inflation_x": 2.58
+          },
+          "W16": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 7134.6,
+            "mean_union_blk4": 1784.4,
+            "traffic_pct_vs_W1": 21.74,
+            "kv_reduction_x": 4.6,
+            "compute_inflation_x": 3.479
+          }
+        },
+        "L8": {
+          "W2": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 2842.1,
+            "mean_union_blk4": 711.3,
+            "traffic_pct_vs_W1": 69.28,
+            "kv_reduction_x": 1.44,
+            "compute_inflation_x": 1.386
+          },
+          "W4": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 3900.8,
+            "mean_union_blk4": 975.8,
+            "traffic_pct_vs_W1": 47.55,
+            "kv_reduction_x": 2.1,
+            "compute_inflation_x": 1.902
+          },
+          "W8": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 5319.7,
+            "mean_union_blk4": 1330.7,
+            "traffic_pct_vs_W1": 32.42,
+            "kv_reduction_x": 3.08,
+            "compute_inflation_x": 2.594
+          },
+          "W16": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 7133.4,
+            "mean_union_blk4": 1784.3,
+            "traffic_pct_vs_W1": 21.74,
+            "kv_reduction_x": 4.6,
+            "compute_inflation_x": 3.478
+          }
+        }
+      }
+    },
+    "p0_158k": {
+      "aggregate_10_layers": {
+        "W2": {
+          "layers": 9,
+          "mean_union_cells": 2946.4,
+          "traffic_pct_vs_W1": 71.83,
+          "kv_reduction_x": 1.39,
+          "compute_inflation_x": 1.437
+        },
+        "W4": {
+          "layers": 9,
+          "mean_union_cells": 4228.7,
+          "traffic_pct_vs_W1": 51.55,
+          "kv_reduction_x": 1.94,
+          "compute_inflation_x": 2.062
+        },
+        "W8": {
+          "layers": 9,
+          "mean_union_cells": 6112.4,
+          "traffic_pct_vs_W1": 37.25,
+          "kv_reduction_x": 2.7,
+          "compute_inflation_x": 2.98
+        },
+        "W16": {
+          "layers": 9,
+          "mean_union_cells": 8955.3,
+          "traffic_pct_vs_W1": 27.29,
+          "kv_reduction_x": 3.71,
+          "compute_inflation_x": 4.366
+        }
+      },
+      "per_layer": {
+        "L0": {
+          "W2": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 2999.5,
+            "mean_union_blk4": 750.6,
+            "traffic_pct_vs_W1": 73.12,
+            "kv_reduction_x": 1.37,
+            "compute_inflation_x": 1.462
+          },
+          "W4": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 4525.0,
+            "mean_union_blk4": 1132.0,
+            "traffic_pct_vs_W1": 55.16,
+            "kv_reduction_x": 1.81,
+            "compute_inflation_x": 2.206
+          },
+          "W8": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 6950.2,
+            "mean_union_blk4": 1738.6,
+            "traffic_pct_vs_W1": 42.36,
+            "kv_reduction_x": 2.36,
+            "compute_inflation_x": 3.389
+          },
+          "W16": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 10813.1,
+            "mean_union_blk4": 2705.0,
+            "traffic_pct_vs_W1": 32.95,
+            "kv_reduction_x": 3.03,
+            "compute_inflation_x": 5.272
+          }
+        },
+        "L1": {
+          "W2": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 2857.8,
+            "mean_union_blk4": 715.2,
+            "traffic_pct_vs_W1": 69.67,
+            "kv_reduction_x": 1.44,
+            "compute_inflation_x": 1.393
+          },
+          "W4": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 4022.1,
+            "mean_union_blk4": 1006.2,
+            "traffic_pct_vs_W1": 49.03,
+            "kv_reduction_x": 2.04,
+            "compute_inflation_x": 1.961
+          },
+          "W8": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 5751.4,
+            "mean_union_blk4": 1438.8,
+            "traffic_pct_vs_W1": 35.05,
+            "kv_reduction_x": 2.85,
+            "compute_inflation_x": 2.804
+          },
+          "W16": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 8442.1,
+            "mean_union_blk4": 2111.8,
+            "traffic_pct_vs_W1": 25.73,
+            "kv_reduction_x": 3.89,
+            "compute_inflation_x": 4.116
+          }
+        },
+        "L2": {
+          "W2": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 2872.6,
+            "mean_union_blk4": 718.9,
+            "traffic_pct_vs_W1": 70.03,
+            "kv_reduction_x": 1.43,
+            "compute_inflation_x": 1.401
+          },
+          "W4": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 4014.4,
+            "mean_union_blk4": 1004.3,
+            "traffic_pct_vs_W1": 48.93,
+            "kv_reduction_x": 2.04,
+            "compute_inflation_x": 1.957
+          },
+          "W8": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 5609.0,
+            "mean_union_blk4": 1403.2,
+            "traffic_pct_vs_W1": 34.18,
+            "kv_reduction_x": 2.93,
+            "compute_inflation_x": 2.735
+          },
+          "W16": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 7966.3,
+            "mean_union_blk4": 1992.9,
+            "traffic_pct_vs_W1": 24.28,
+            "kv_reduction_x": 4.12,
+            "compute_inflation_x": 3.884
+          }
+        },
+        "L3": {
+          "W2": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 2865.2,
+            "mean_union_blk4": 717.1,
+            "traffic_pct_vs_W1": 69.85,
+            "kv_reduction_x": 1.43,
+            "compute_inflation_x": 1.397
+          },
+          "W4": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 3988.7,
+            "mean_union_blk4": 997.9,
+            "traffic_pct_vs_W1": 48.62,
+            "kv_reduction_x": 2.06,
+            "compute_inflation_x": 1.945
+          },
+          "W8": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 5595.4,
+            "mean_union_blk4": 1399.9,
+            "traffic_pct_vs_W1": 34.1,
+            "kv_reduction_x": 2.93,
+            "compute_inflation_x": 2.728
+          },
+          "W16": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 7998.6,
+            "mean_union_blk4": 2001.0,
+            "traffic_pct_vs_W1": 24.37,
+            "kv_reduction_x": 4.1,
+            "compute_inflation_x": 3.9
+          }
+        },
+        "L4": {
+          "W2": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 2908.4,
+            "mean_union_blk4": 727.9,
+            "traffic_pct_vs_W1": 70.9,
+            "kv_reduction_x": 1.41,
+            "compute_inflation_x": 1.418
+          },
+          "W4": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 4063.1,
+            "mean_union_blk4": 1016.5,
+            "traffic_pct_vs_W1": 49.53,
+            "kv_reduction_x": 2.02,
+            "compute_inflation_x": 1.981
+          },
+          "W8": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 5676.3,
+            "mean_union_blk4": 1420.1,
+            "traffic_pct_vs_W1": 34.59,
+            "kv_reduction_x": 2.89,
+            "compute_inflation_x": 2.768
+          },
+          "W16": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 8018.7,
+            "mean_union_blk4": 2006.1,
+            "traffic_pct_vs_W1": 24.44,
+            "kv_reduction_x": 4.09,
+            "compute_inflation_x": 3.91
+          }
+        },
+        "L5": {
+          "W2": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 2889.5,
+            "mean_union_blk4": 723.2,
+            "traffic_pct_vs_W1": 70.44,
+            "kv_reduction_x": 1.42,
+            "compute_inflation_x": 1.409
+          },
+          "W4": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 4033.2,
+            "mean_union_blk4": 1009.0,
+            "traffic_pct_vs_W1": 49.16,
+            "kv_reduction_x": 2.03,
+            "compute_inflation_x": 1.966
+          },
+          "W8": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 5687.2,
+            "mean_union_blk4": 1422.8,
+            "traffic_pct_vs_W1": 34.66,
+            "kv_reduction_x": 2.89,
+            "compute_inflation_x": 2.773
+          },
+          "W16": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 8132.8,
+            "mean_union_blk4": 2034.5,
+            "traffic_pct_vs_W1": 24.78,
+            "kv_reduction_x": 4.03,
+            "compute_inflation_x": 3.965
+          }
+        },
+        "L6": {
+          "W2": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 3054.7,
+            "mean_union_blk4": 764.5,
+            "traffic_pct_vs_W1": 74.47,
+            "kv_reduction_x": 1.34,
+            "compute_inflation_x": 1.489
+          },
+          "W4": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 4529.4,
+            "mean_union_blk4": 1133.1,
+            "traffic_pct_vs_W1": 55.21,
+            "kv_reduction_x": 1.81,
+            "compute_inflation_x": 2.208
+          },
+          "W8": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 6723.8,
+            "mean_union_blk4": 1682.0,
+            "traffic_pct_vs_W1": 40.98,
+            "kv_reduction_x": 2.44,
+            "compute_inflation_x": 3.278
+          },
+          "W16": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 10094.3,
+            "mean_union_blk4": 2524.9,
+            "traffic_pct_vs_W1": 30.76,
+            "kv_reduction_x": 3.25,
+            "compute_inflation_x": 4.922
+          }
+        },
+        "L7": {
+          "W2": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 3022.2,
+            "mean_union_blk4": 756.3,
+            "traffic_pct_vs_W1": 73.68,
+            "kv_reduction_x": 1.36,
+            "compute_inflation_x": 1.474
+          },
+          "W4": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 4400.6,
+            "mean_union_blk4": 1100.9,
+            "traffic_pct_vs_W1": 53.64,
+            "kv_reduction_x": 1.86,
+            "compute_inflation_x": 2.146
+          },
+          "W8": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 6428.0,
+            "mean_union_blk4": 1608.2,
+            "traffic_pct_vs_W1": 39.18,
+            "kv_reduction_x": 2.55,
+            "compute_inflation_x": 3.134
+          },
+          "W16": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 9450.2,
+            "mean_union_blk4": 2364.2,
+            "traffic_pct_vs_W1": 28.8,
+            "kv_reduction_x": 3.47,
+            "compute_inflation_x": 4.608
+          }
+        },
+        "L8": {
+          "W2": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 3048.1,
+            "mean_union_blk4": 762.8,
+            "traffic_pct_vs_W1": 74.31,
+            "kv_reduction_x": 1.35,
+            "compute_inflation_x": 1.486
+          },
+          "W4": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 4481.7,
+            "mean_union_blk4": 1121.2,
+            "traffic_pct_vs_W1": 54.63,
+            "kv_reduction_x": 1.83,
+            "compute_inflation_x": 2.185
+          },
+          "W8": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 6590.1,
+            "mean_union_blk4": 1648.7,
+            "traffic_pct_vs_W1": 40.16,
+            "kv_reduction_x": 2.49,
+            "compute_inflation_x": 3.213
+          },
+          "W16": {
+            "mean_w": 2051.0,
+            "mean_union_cells": 9682.0,
+            "mean_union_blk4": 2422.2,
+            "traffic_pct_vs_W1": 29.5,
+            "kv_reduction_x": 3.39,
+            "compute_inflation_x": 4.721
+          }
+        }
+      }
+    }
+  }
+}

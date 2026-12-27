@@ -3,7 +3,11 @@
 > **硬件环境**：AMD Instinct MI50 32 GiB HBM2 (`gfx906`, `pp_table` 超频 `1850/1175 MHz`, 实测 D2D `876.7 GB/s`, `FCLK 1278 MHz`) + Intel Xeon E5-2673 v4 @ 2.30GHz（单路 20 核 40 线程）+ 123 GiB RAM + ROCm 7.14 Docker (`strata714`)  
 > **目标模型**：`unsloth/Qwen4-35B-A3B-GGUF`（**`UD-Q4_K_XL`** 与 **`UD-Q5_K_XL`**），**10,240 / 10,240 全权重常驻 32 GiB HBM2 显存（0% CPU 专家未命中）**，Engram（`per_layer_token_embd.weight`）常驻主机内存（`--ple-io ram`）。  
 > **核心战绩（端到端 OpenAI HTTP Server 与 CLI 实测）**：
-> - **`UD-Q5_K_XL` + `BF16` Engram (`40.96 GB` 全锁内存) + `QuantMind Uncensored-Agent DFlash2` + ICLR 2025 Block Verification + Stage Q4-15/16/17/18 全链路优化（生产默认 `q5-prod` `P=2×512K` + 单路最高精度 `UD-Q6_K_XL` 预设 `--preset q6-512k` / `--preset q6-512k-i8`）**：
+> - **`UD-Q5_K_XL` + `BF16` Engram (`40.96 GB` 全锁内存) + `QuantMind Uncensored-Agent DFlash2` + ICLR 2025 Block Verification + Stage Q4-15/16/17/18/19/20/21 全链路优化（生产默认 `q5-prod` `P=2×512K` + 单路最高精度 `UD-Q6_K_XL` 预设 `--preset q6-512k` / `--preset q6-512k-i8`）**：
+>   - **Stage Q4-21（`mi50-stage-q4-21`，跨仓库择优反哺 MI50 `gfx906` 两大预填充突破，`q4_lite` 49/49 组 & `flash_next` 全受保护热核 `0 B` spill，`+0 B` 默认显存，10/10 Parity 零失败，36/36 NIAH 100% 全命中，200K 预填充首次突破 `3,061–3,153 tok/s`！）**：
+>     - **支柱 1B — `CH=64` 4-blk/CU 2-Half 向量化 INT8 QSA 预填充注意力 `i8_v2`（`gfx906_qsa_prompt_i8_v2.cuh`，`STRATA_GFX906_PA_I8_V2=1` + INT8 预设默认 `PA_FAST=1`）**：以 2-half 平衡累加、`uint16_t` 向量化 V 读取与 LDS 单调 `s_vmax_run` 消除 `tmp[G]` 寄存器压力，将 `q4_lite` 压至 **`58–61 VGPR / 0 B spill`（4 blk/CU）**、`flash_next G=12` 压至 **`62–63 VGPR / 0 B spill`**（微基准 `32K/2048q`：`q4_lite PA0 19.06 → 15.59 ms (+22.3%, 0 fail)`、`PA1 15.98 → 11.22 ms (1.43×, 反超 FP16 12.72 ms)`；`flash_next PA1 17.95 ms` 反超 FP16 `21.34 ms`）。实机 `q6-512k-i8`（`192K` INT8 KV）无计时配对 200K `qsa attn` 直降 **`-40.0%` (`17,364 → 10,415 ms`, `-6.95 s`)**，默认整段预填充 **41K `2,466.4 → 2,679.2 tok/s (+8.63%)` / 200K `2,384.5 → 2,596.9 tok/s (+8.91%, -6.87 s)`（默认无损即反超原 FP16 `2,456.1 tok/s`！）**，`32K+76K` KL 仅 `+0.0001`、NIAH **`9/9 (100.0%)`**。
+>     - **支柱 2 — 可选 opt-in `FWHT-64 * D_64 + Q4_0_SOA64 + v_dot8_i32_i4`（`sdot8` W4A4）稠密+MoE 预填充（`gfx906_fwht_q40_common.cuh` + `gfx906_dense_w4a4_gemm.cuh` + `gfx906_moe_prefill_w4a4.cuh`，`TURBO_PREFILL=0|1|moe|max` / `--turbo-prefill`，默认 `0` 全无损/`+0 B` VRAM，解码始终 100% 无损）**：独创零 `ds_bpermute` 8×8 寄存器内 FWHT-64 原地重排（将 MoE 实时重排提速 `2.8×`），叠加 `40.5 TOP/s` `sdot8` 矩阵核（19 个新核全部 `0 B` spill，`gfx906_w4a4_prefill_parity 9/9 PASS`），隔离 `:8089` 无计时配对 **`q6-512k` FP16 200K 达 `2,877.9 tok/s (+17.17%, -11.96 s)`（`max`: `2,934.0`, `+19.46%`）**、**`q6-512k-i8` INT8 200K 达 `3,061.8 tok/s (+28.40%, -18.59 s)`（`max`: `3,153.4 tok/s`, `+32.25%, -20.49 s`, 41K `3,223.6 tok/s`！）**、**`UD-Q5_K_XL` 200K 达 `2,877.7` (FP16) / `3,059.5 tok/s` (INT8)**；全部 3 组 Turbo 配置通过 **`32K/128K/245K` NIAH `9/9 (100.0%)`**（`245K@15%` 仅 `85.79 / 80.54 / 78.21 s`），`short24/long8/suite7` 日常解码零回归且 `keys=True/True/True`。
+>     - **支柱 1A 实测证伪（已回退记录于 §8.1.18）**：FP16 `W=4/8` 稀疏并集注意力虽在合成 100% 重合下胜出，但在 Qwen4-35B-A3B 真实 41K/200K（`47.5%/32.5%` 真实重叠率）反慢 **`+27% ~ +62%`**——根因是现有 `W=1` `4 blk/CU × 60 CU = 240` 并发 CTA 已由 MI50 8 MiB L2 免费完成硬件去重（见 §3.16 & §8.1.18）。
 >   - **Stage Q4-18（`mi50-stage-q4-18`，零热核改动、`q4_lite` + `flash_next` 44/44 组 `0 B` spill、ROCm 7.x 会话拷贝防页错 + O(n) 后缀重设 + Qwen4 解析/多轮思考缓存修复 + `#10459` BF16 Selector 16 组全量实证）**：
 >     - **C++ 通用引擎加固**：① 移植上游 **`#10402`**（`engine/src/core/conversation_copy.hpp`，`STRATA_HIP_CONV_BOUNCE=1` 默认开、可设 `=0` 回退）：针对 ROCm 7.x 对未注册分页内存与 GPU 间异步拷贝（尤其跨 2 MiB VMM 边界）触发 `SDMA1 PERMISSION_FAULTS` 的隐患，以线程本地池化 2 MiB 锁页缓冲按 2 MiB 设备边界切片中转（`hipHostMalloc(2 MiB)` 实测 **`0 KiB` 显存占用**，`conversation_copy_streams_test` 含 5 MiB 非对齐跨多边界回环 **`220/220 PASS`**，实机 `6,605` token / `281.2 MiB` 会话 park `39.8 ms` / restore `36.6 ms`，`0` HIP/SDMA 错误）；② 移植 **`#10043`**（`suffix_drafter.{hpp,cpp}`）：稀疏 `touched3_`/`touched6_` 跟踪实现 `O(n)` `SuffixDrafter::reset()`（`suffix_drafter_test` PASS）。
 >     - **Qwen4 解析与通用 Serve 增强**：合入上游 **`v0.2.38 046799b28`**（修复思考末尾接代码块误判 + Qwen4 专用 `</think>` token `248069` 直通）、**`v0.2.35 #10174/#10195/min_p=0`**（思考内嵌 `<tool_call>`、反引号紧贴 `</think><tool_call>`、`min_p=0.0` 透传修复）与 **`v0.2.37 #10018`**（`STRATA_RESTORE_REASONING=1` 默认开，线程安全自动回补客户端剥离的 `reasoning_content` 并与 `STRATA_EXACT_REPLY_CACHE=1` 协同，实机剥离思考字段后多轮前缀复用达 **`6,605 / 6,627 = 99.67%`**）；容器内 Python serve 全套单测 **`141/141 PASS`**，`mmvq_multi_parity` / `native_grouped_parity` 零失败，隔离 `:8089` 配对零回归。
@@ -608,6 +612,50 @@
 - **工程取舍与建议**：默认关路径零回归（`short24 +0.36%`, `suite7 +2.24%`, `+0 B` VRAM）。开启全部三项显存优化后，Prefill 稳定提速 **`+0.79% ~ +1.43%`** 且借槽少 `-2.08 GiB`，但 `E12` 在 18K (`281` 块) 增加约 `+0.88 ms/rnd`、`BATCH_DIRECT_SLOT` 因单对话走 `run_slot_rows`（跳过单路融合 `qsa_dec_fused_kv_post`/`fuse_convab` 与异步 commit 重叠）增加约 `+0.78 ms/rnd`（合计约 `-4.4% ~ -5.5%` 解码吞吐）。因此既有 `q5-prod` / `q6-512k` 保持默认关闭以保极限单路速度，而 **`--preset q6-p2-512k`** 默认启用三件套，以极小单步代价换取单卡 MI50 此前无法企及的 **`UD-Q6_K_XL` `P=2×512K` 全专家常驻**能力。
 - **归档目录**：[`docs/bench-results/2026-12-23-mi50-stage-q4-20/`](bench-results/2026-12-23-mi50-stage-q4-20/SUMMARY.md)。
 
+### 3.16 Stage Q4-21：跨仓库高收益 `gfx906` 预填充突破——`CH=64` 4-blk/CU INT8 QSA `i8_v2` + 可选 `FWHT-64 sdot8 W4A4`（`mi50-stage-q4-21`，`49/49` 组 `0 B` spill，200K 突破 `3,061–3,153 tok/s`，`36/36` NIAH 100%）
+
+本轮将 `glimmer-turbo-gfx906` 中验证有效的两项 `gfx906` 预填充核心技术择优移植至 Strata `Qwen4-35B-A3B`（全部独立封装于 `engine/src/kernels/cuda/gfx906_*.cuh`，保留 `flash_next` 跨几何兼容、opt-out/opt-in 开关与 `STRATA_BIT_EXACT=1` 自动关闭）：
+
+#### 3.16.1 核心组件、双几何 ELF 门禁与精度验证
+
+| 支柱 / 组件 | 核心实现与开关 | 新增/改动文件 | ELF 0-Spill (`q4_lite` / `flash_next`) | 精度与 Parity 门禁 |
+| :--- | :--- | :--- | :---: | :--- |
+| **Pillar 1A（实测证伪，已回退）** | FP16 稀疏并集 `W=4/8` QSA 预填充注意力 | 未合入（详见 §8.1.18） | V3 `0 B` spill | 真实 41K/200K 反慢 `+26.8% ~ +62.1%`，已干净回退 |
+| **Pillar 1B: `i8_v2` + INT8 `PA_FAST=1`** | `CH=64` 2-Half 平衡累加、`uint16_t` 向量化 V 加载、LDS `s_vmax_run` 消除 `tmp[G]` 压力；`STRATA_GFX906_PA_I8_V2=1` 默认开；INT8 预设默认 `PA_FAST=1`（FP16 保持 `PA_FAST=0`） | `gfx906_qsa_prompt_i8_v2.cuh`, `qsa_prompt_attn.cu`, `strata-qwen4-35b.sh`, `elf-audit-gfx906.py` | 4 核 `58–61 VGPR` / `62–63 VGPR` (**`0 B` spill**, 4 blk/CU) | `qsa_prompt_attn_parity`: `q4_lite PA0 15.59 ms` (`0` fail, `3.92e-6`), `PA1 11.22 ms` (`0.000771`); `flash_next PA0 30.71 ms` (`0` fail), **`PA1 17.95 ms`**; KL `mean=0.01018` (`+0.0001`), **NIAH `9/9 (100%)`** |
+| **Pillar 2: `TURBO_PREFILL` (`FWHT-64 + sdot8 W4A4`)** | 零 `ds_bpermute` 8×8 寄存器内 `FWHT-64 * D_64` 原地实时重排（`Q8_0` 复用 `Gemm::scratch_` `+0 B` 常驻 VRAM；`Q5_K/Q6_K` 懒分配 `~71 MiB` `B=32` 批工作区）+ `v_dot8_i32_i4` (`40.5 TOP/s`) 预填充 GEMM；默认 **OFF (`TURBO_PREFILL=0`, `+0 B` VRAM)**，可选 `--turbo-prefill` (`1`/`blk32`, `moe`, `max`/`blk256`)；**解码全程 100% 无损** | `gfx906_fwht_q40_common.cuh`, `gfx906_dense_w4a4_gemm.cuh`, `gfx906_moe_prefill_w4a4.cuh`, `gfx906_w4a4_prefill_parity.cu`, `gemm.cu`, `iq_kernels.cu`, `strata_gpu_engine.cmake`, `strata-qwen4-35b.sh` | Dense 7 核 `24–252 VGPR` + MoE 12 核 `31–125 VGPR` (**双几何均 `0 B` spill**) | `gfx906_w4a4_prefill_parity` **9/9 PASS (`0` fail)**; 32K+76K KL: `moe` `Top-1 91.41% / PPL 1.0253`, `blk32` **`Top-1 92.97% / PPL 1.0307`**, `blk256` `89.84% / 1.0499`; **3 组 Turbo NIAH 全部 `9/9 (100.0%)`（`245K@15%` 仅 `85.79 / 80.54 / 78.21 s`）** |
+| **全量回归门禁** | `q4_lite` + `flash_next` 双几何编译 + 10 项 GPU Parity | `elf-audit-gfx906.py` | **49/49 组 `0 B` spill PASS** | `mmvq_multi_parity`, `native_grouped_parity`, `native_i8_parity`, `qsa_dec_fused_parity`, `gfx906_moe_prefill_parity` (`60/60`) 全 **0 fail** |
+
+#### 3.16.2 隔离 `:8089` 无计时开销 41K / 200K Prefill 11 臂配对 A/B（`strata.last_good 0f4ec93b2` vs Stage Q4-21）
+
+| 测试臂 | 模型 / KV / 模式 | 空闲 VRAM | 41K 引擎预填充 (`ms` / `tok/s`) | 41K 对比 | 200K 引擎预填充 (`ms` / `tok/s`) | 200K 对比 | 200K HTTP 墙钟 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `pf_q6_i8_base` (`last_good`) | `UD-Q6_K_XL` INT8 192K (`PA0`) | `1,495 MiB` | `16,805 ms` (`2,466.4`) | 基线 | `84,019 ms` (`2,384.5`) | 基线 | `84.96 s` |
+| **`pf_q6_i8_new_def` (新默认)** | `UD-Q6_K_XL` INT8 192K (`i8_v2 PA1`) | `1,495 MiB` | **`15,470 ms` (`2,679.2`)** | **`+8.63% (-1.34 s)`** | **`77,145 ms` (`2,596.9`)** | **`+8.91% (-6.87 s)`** | **`77.99 s`** |
+| **`pf_q6_i8_turbo32`** | + `TURBO_PREFILL=1` (`blk32`) | `1,495 MiB` | **`13,264 ms` (`3,124.8`)** | **`+26.69% (-3.54 s)`** | **`65,432 ms` (`3,061.8`)** | **`+28.40% (-18.59 s)`** | **`66.39 s`** |
+| **`pf_q6_i8_turbo256`** | + `TURBO_PREFILL=max` (`blk256`) | `1,495 MiB` | **`12,857 ms` (`3,223.6`)** | **`+30.70% (-3.95 s)`** | **`63,533 ms` (`3,153.4`)** | **`+32.25% (-20.49 s)`** | **`64.43 s`** |
+| `pf_q6_fp16_base` (`last_good`) | `UD-Q6_K_XL` FP16 96K (`PA0`) | `1,561 MiB` | `16,017 ms` (`2,587.6`) | 基线 | `81,569 ms` (`2,456.1`) | 基线 | `82.51 s` |
+| **`pf_q6_fp16_new_def` (新默认)** | `UD-Q6_K_XL` FP16 96K (`OFF`) | `1,561 MiB` | `15,959 ms` (`2,597.0`) | `+0.36%`（零回归） | `81,039 ms` (`2,472.2`) | `+0.65%`（零回归） | `82.00 s` |
+| **`pf_q6_fp16_turbo32`** | + `TURBO_PREFILL=1` (`blk32`) | `1,561 MiB` | **`13,760 ms` (`3,012.2`)** | **`+16.41% (-2.26 s)`** | **`69,613 ms` (`2,877.9`)** | **`+17.17% (-11.96 s)`** | **`70.50 s`** |
+| **`pf_q6_fp16_turbo256`** | + `TURBO_PREFILL=max` (`blk256`) | `1,561 MiB` | **`13,432 ms` (`3,085.7`)** | **`+19.25% (-2.59 s)`** | **`68,283 ms` (`2,934.0`)** | **`+19.46% (-13.29 s)`** | **`69.19 s`** |
+| `pf_q5_fp16_base` (`last_good`) | `UD-Q5_K_XL` FP16 48K (`PA0`) | `4,699 MiB` | `15,679 ms` (`2,643.4`) | 基线 | `79,783 ms` (`2,511.1`) | 基线 | `80.83 s` |
+| **`pf_q5_fp16_turbo32`** | `UD-Q5_K_XL` FP16 + `TURBO_PREFILL=1` | `4,699 MiB` | **`13,743 ms` (`3,015.8`)** | **`+14.09% (-1.94 s)`** | **`69,618 ms` (`2,877.7`)** | **`+14.60% (-10.17 s)`** | **`70.65 s`** |
+| **`pf_q5_i8_turbo32`** | `UD-Q5_K_XL` INT8 + `TURBO_PREFILL=1` | `4,667 MiB` | **`13,249 ms` (`3,128.4`)** | **`+18.35% (-2.43 s)`** | **`65,481 ms` (`3,059.5`)** | **`+21.84% (-14.30 s)`** | **`66.41 s`** |
+
+> **GPU 分项拆解（`STRATA_PREFILL_TIMING=1`，`q6-512k*` 200K）**：`qsa attn` 由 `17,364 → 10,415 ms (-40.0%, -6.95 s)`（`i8_v2 PA1` 反超 FP16 `13,596 ms` `-3.18 s`）；MoE `gemm gate/up` 由 `20,026 → 12,904 ms (-35.6%, -7.12 s)`；Dense `gdn + qsa_proj + gdn_out` 由 `19,554 → 15,220 ms` (`blk32`, `-4.33 s`) / **`13,351 ms` (`blk256`, `-6.20 s`)**。
+
+#### 3.16.3 隔离 `:8089` 日常解码零回归与长上下文 16 臂配对 A/B（`short24` `temp=1.0`, `long8` `8×18K`, `suite7`）
+
+| 套件 / 臂（`q6-512k` & `q6-512k-i8`） | `last_good` (`0f4ec93b2`) | Stage Q4-21 默认 (`OFF` / `i8_v2 PA1`) | Stage Q4-21 + `TURBO_PREFILL=1` (`blk32`) |
+| :--- | :---: | :---: | :---: |
+| **FP16 `short24`** (`24×256, T=1.0`) | `206.65 tok/s` (`12.636 ms/r`, `57.25%`) | **`204.56 tok/s` (`12.494 ms/r, -1.12%`, `57.34%`)** | — |
+| **FP16 `long8`** (`8×18K, T=1.0`) | `207.98 tok/s` (`13.791 ms/r`, `pp 2,509.3`) | `201.93 tok/s` (`13.559 ms/r`, `pp 2,504.8`) | **`210.83 tok/s` (`13.759 ms/r`, `pp 2,863.6, +14.12%`)** |
+| **FP16 `suite7`** (`含 30K Agent`) | `278.12 tok/s` (`14.840 ms/r`, `pp 2,532.6`, `keys=T/T/T`) | `269.13 tok/s` (`14.503 ms/r`, `pp 2,533.2`, `keys=T/T/T`) | **`271.65 tok/s` (`14.488 ms/r`, `pp 2,951.6, +16.54%`, `keys=T/T/T`)** |
+| **INT8 `short24`** (`24×256, T=1.0`) | `196.41 tok/s` (`12.488 ms/r`, `55.02%`) | **`204.94 tok/s (+4.34%)` (`12.586 ms/r`, `57.93%`)** | — |
+| **INT8 `long8`** (`8×18K, T=1.0`) | `217.78 tok/s` (`14.036 ms/r`, `pp 2,391.2`) | `203.82 tok/s` (`13.898 ms/r`, **`pp 2,585.6, +8.13%`**) | **`235.43 tok/s` (`14.426 ms/r`, `pp 2,968.9, +24.16%`)** |
+| **INT8 `suite7`** (`含 30K Agent`) | `277.88 tok/s` (`15.040 ms/r`, `pp 2,407.6`, `keys=T/T/T`) | `263.55 tok/s` (`14.519 ms/r`, **`pp 2,609.7, +8.39%`**, `keys=T/T/T`) | **`271.12 tok/s` (`14.639 ms/r`, `pp 3,055.0, +26.89%`, `keys=T/T/T`)** |
+
+- **归档目录**：[`docs/bench-results/2026-12-27-mi50-stage-q4-21/`](bench-results/2026-12-27-mi50-stage-q4-21/SUMMARY.md)。
+
 ---
 
 ## 4. 端到端 HTTP Server 终极性能总表（`bench_qwen4.py` 实测）
@@ -749,7 +797,8 @@ Qwen4-35B-A3B GGUF 原生声明 `qwen4exp.context_length = 1,048,576`（1M 原�
 ./deploy/mi50/strata-qwen4-35b.sh --preset q5-prod -d                   # 线上默认：SC117 + QuantMind DFlash2 + BV=1 + DT=0.75 (P=2, 512K FP16 流式 48K, 0.0.0.0:8082)
 PLE_MODE=bf16 ./deploy/mi50/strata-qwen4-35b.sh --preset q5-prod-i8 -d  # 双路超长上下文档：P=2×512K INT8 KV + 96K 零缺页窗 (省 9.68 GiB 锁页内存, 独立 -kv-int8 桶)
 PLE_MODE=bf16 ./deploy/mi50/strata-qwen4-35b.sh --preset q6-512k -d     # 单路最高精度档：SC117 UD-Q6_K_XL (40层全Q6_K专家100%驻显存, P=1×512K FP16 96K窗, 余 1,557 MiB, 独立 q6_k_xl 桶)
-PLE_MODE=bf16 ./deploy/mi50/strata-qwen4-35b.sh --preset q6-512k-i8 -d  # 单路最高精度超长档：SC117 UD-Q6_K_XL (P=1×512K INT8 KV 192K窗, 200K 99.64%命中, 仅 5.16 GiB 锁页内存)
+PLE_MODE=bf16 ./deploy/mi50/strata-qwen4-35b.sh --preset q6-512k-i8 -d  # 单路最高精度超长档：SC117 UD-Q6_K_XL (P=1×512K INT8 KV 192K窗, 默认启用 i8_v2 PA1 200K 2,597 tok/s, 仅 5.16 GiB 锁页内存)
+PLE_MODE=bf16 ./deploy/mi50/strata-qwen4-35b.sh --preset q6-512k-i8 --turbo-prefill -d      # 开启 opt-in FWHT-64 sdot8 预填充加速 (blk32 均衡档: 200K 3,062 tok/s, 9/9 NIAH, 解码100%无损; 可选 --turbo-prefill=moe 或 =max 达 3,153 tok/s)
 DF2_MODEL=oceanz DF2_BLOCK_VERIFY=0 DF2_PROB_DT=1.0 ./deploy/mi50/strata-qwen4-35b.sh --preset q5-prod -d  # 一键回退至 Q4-11 OceanZ / 逐 token 验证行为
 ./deploy/mi50/strata-qwen4-35b.sh --preset q5-prod --model huihui -d    # 一键切回 Huihui abliterated UD-Q5_K_XL (沿用独立 SSD 缓存)
 ./deploy/mi50/strata-qwen4-35b.sh --preset q5-prod --model official -d  # 一键切回原版 unsloth/Qwen4-35B-A3B-GGUF (沿用原模型 SSD 缓存)
@@ -905,6 +954,15 @@ API_KEY="your-secret" ./deploy/mi50/strata-qwen4-35b.sh -H 0.0.0.0 -p 8082 -d
     - **⚠️ `STRATA_BATCH_DIRECT_SLOT=1` 与 DFlash2 + `DF2_PROB=1` 协同三要点**：(1) 必须对 `batch_df2 || (batch_direct_slot && use_df2)` 均启用 `ver.set_batch_taps(true)`，否则单对话走 `run_slot_rows` 时不会写入 `tap_dev_`；(2) 上游 `Verifier::sample_rows()` 不消费 `spec_q_`，必须补充单槽连续窗口分支调用 `sample_tokens_spec`/`sample_tokens_proposal`（含 `block_verify=1`）方可保留 `STRATA_DF2_PROB=1` 无损拒绝采样；(3) `KV streaming` 日志统计在直槽模式下需聚合 `bslot_ss[0]` 全部槽位计数，否则读取 `meta_only` `ss` 会恒报 `0 block reads`。
     - **⚠️ `E12` 与 `BATCH_DIRECT_SLOT` 的单步延迟开销透明化**：`E12=2 + HOST_FP32=1` 在 `<32K` 上下文比原生 FP32 Wave64 选块器多 `+0.26–0.88 ms/rnd`（主要优势在省 `306 MiB/槽` VRAM 及 `>=64K–512K` 内存墙）；`BATCH_DIRECT_SLOT=1` 使单对话走 `batch_rec_=true` 路径并跳过单路 `qsa_dec_fused_kv_post`/`fuse_convab`/异步 commit 重叠，增加约 `+0.78 ms/rnd`。因此两项均保持 opt-in，默认仅在需极致 VRAM 余量的 `--preset q6-p2-512k` 启用。
     - **归档目录**：[`docs/bench-results/2026-12-23-mi50-stage-q4-20/`](bench-results/2026-12-23-mi50-stage-q4-20/SUMMARY.md)。
+
+18. **Stage Q4-21 实测踩坑、负收益证伪与 `gfx906` `sdot8` 预填充工程规律（避免重复踩坑）**：
+    - **❌ Pillar 1A（FP16 `W=4/8` 稀疏并集 QSA 预填充注意力）在真实 Qwen4-35B-A3B 上反慢 `+27% ~ +62%`（已证伪回退）**：
+      - 虽在合成 100% 重叠微基准上 V3 `W=4`（`0 B` spill）以 `11.997 ms` 小胜 `f16_v2` (`12.480 ms`)，但对真实 Qwen4-35B-A3B 10 层 QSA 索引实测（`overlap_analysis.json`）显示真实相邻查询去重仅 `47.5%`（`W=4`，计算量膨胀 `1.90×`）/ `32.5%`（`W=8`，计算量膨胀 `2.60×`）。实机 41K/200K 预填充中 `qsa attn` 从 `f16_v2` (`W=1`: `2,424 / 13,596 ms`) 恶化至 `W=4` (`3,139 / 17,242 ms`, `+26.8%`) 与 `W=8` (`3,867 / 22,040 ms`, `+62.1%`)。
+      - **硬件根因**：现有 `f16_v2`（`W=1`, `4 blk/CU × 60 CU = 240` 并发顺序查询 CTA）的相邻查询 CTA 已在 MI50 **8 MiB L2 缓存**中免费完成硬件跨 CTA KV 去重（41K→200K 单 query 耗时仅微增 `+3%`），无需软件并集膨胀、双调归并或掩码负载不均（`Binomial(SUB, p)` 引起的波屏障长尾）。因此真正的高收益点不在 FP16 并集，而在将原 `CH=32 / 3 blk/CU` 标量 V 读取的 `i8_sdot4` 升级为 `CH=64 / 4 blk/CU` 的 **`i8_v2`**（200K `qsa attn` 直降 **`-40.0%`**, `17.36 → 10.42 s`, 反超 FP16 `13.60 s`）。
+    - **⚠️ `gfx906` 切勿在在线权重重排核内高频调用 `ds_bpermute`（共享 16-cycle LDS 管线致慢 `16×`）**：Pillar 2 初版 FWHT-64 权重重排每行需 `13` 次 `ds_bpermute`（`13 × 16 行 × 4 波 = 3,328 次/CTA`），彻底打爆 `gfx906` 共享 LDS 管线（MoE 重排耗时 `20.26 ms`、Dense `2.21 ms`）；重构为 **零 `ds_bpermute` 8×8 寄存器内 FWHT-64**（`fw40_quant_8x8_q40`：3 级寄存器蝶形 + 2 级 DPP + 1 次 `ds_swizzle(0x101f)`，`sm_w[64][68]` 16B 对齐 `float4` 加载，循环次数由 `16` 砍至 `2`）后，MoE 重排暴速 **`2.8×`**（`20.26 → 7.08 ms`），Dense 重排压至 **`0.052–0.092 ms`**！
+    - **⚠️ MoE 在线 W4A4 重排收益高度依赖真实 chunk 大小（`64` tok/专家合成微基准会低估真实收益 `2–4×`）**：合成微基准采用 `256 专家 × 64 tok/专家` 时，在线重排占比偏高使总耗时 `7.08–7.55 ms` 慢于 `gfx906_moe_pf` `5.11 ms`；但真实 Strata 预填充单 chunk `T = 4096–8192`（每活跃专家平均 `128–256` token），重排开销被额外摊薄 **`2–4×`**，令 `40.5 TOP/s` `sdot8` 矩阵核主导全场，实机 200K MoE `gemm gate/up` 反以 **`20,026 → 12,904 ms (-35.6%, -7.12 s)`** 大幅胜出！
+    - **⚠️ Dense W4A4 `BLK=32` vs `BLK=256` 精度/速度帕累托前沿与 `flash_next` 几何守卫**：`BLK=32` 配合 `MOE=2` 在 32K+76K 教师强制 KL 保持 **`Top-1 92.97% / PPL 1.0307`** 且 200K 提速 `+17.2%` (FP16) / `+28.4%` (INT8)；`BLK=256` 额外再省 `-1.3 ~ -1.9 s`（INT8 冲至 **`3,153.4 tok/s`**）且同样通过 `9/9` NIAH，但 KL 略升（`Top-1 89.84% / PPL 1.0499`）。故 `TURBO_PREFILL=1` 默认映射至最均衡的 `blk32`，`TURBO_PREFILL=moe` / `=max` 分别供极致保真与极致吞吐选用，整体默认保持 `0`（全无损 `+0 B` VRAM）。同时 `gfx906_moe_prefill_w4a4.cuh` 通过 `(n_embd % 256) == 0 && (n_ff % 256) == 0` 在 `flash_next`（`n_ff=640`）上自动安全回退。
+    - **归档目录**：[`docs/bench-results/2026-12-27-mi50-stage-q4-21/`](bench-results/2026-12-27-mi50-stage-q4-21/SUMMARY.md)。
 
 ### 8.2 后续优化空间与外部参考评估（`jwyjohn/qwen4-35b-a3b-mi50` 拆解）
 
