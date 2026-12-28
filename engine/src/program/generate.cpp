@@ -140,6 +140,7 @@
 #include "strata/program/split_walk.hpp"
 #include "strata/program/gpu_report.hpp"
 #include "strata/prefill/loan_rules.hpp"
+#include "strata/prefill/stage_lazy_rule.hpp"
 #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
 #include "strata/prefill/equal_cut_rule.hpp"
 #include "strata/prefill/fit_out_rule.hpp"
@@ -12824,6 +12825,7 @@ int main(int argc, char** argv) {
             int32_t first_now = -1;        // where its buffers are laid out now
             int64_t lent_chunk = 0;
             std::vector<std::pair<int32_t, int32_t>> lent;
+            bool using_short_own = false;  // true while sp is bound to short_own_buf instead of borrowed xcache
         };
         // bytes -> slots for one cache: exact when it knows its per-slot offsets (a native pack's blobs differ
         // per layer), otherwise max_blob each.
@@ -12836,6 +12838,13 @@ int main(int argc, char** argv) {
         auto part_slots = [&](const PfPart& p, int64_t c, int64_t tail = -1) -> int64_t {
             return cache_slots_for(*p.cache, strata::program::split_part_figure(on_part_device, p.dev, [&] {
                 return strata::prefill::Prefill::bytes_needed(g, *p.ses, c, srcp != nullptr, tail);
+            }));
+        };
+        auto part_slots_sized = [&](const PfPart& p, int64_t c, int64_t tail, int64_t stage_pages,
+                                    bool no_ring) -> int64_t {
+            return cache_slots_for(*p.cache, strata::program::split_part_figure(on_part_device, p.dev, [&] {
+                return strata::prefill::Prefill::bytes_needed_sized(g, *p.ses, c, srcp != nullptr, tail, stage_pages,
+                                                                    no_ring);
             }));
         };
         auto part_bytes = [&](const PfPart& p, int32_t first) -> uint64_t {
@@ -16714,6 +16723,66 @@ int main(int argc, char** argv) {
                     const std::string why = strata::program::gpu_report::planned_vs_free_text(
                         strata::program::stage_reserve::reserve_mib(rin), sf_mib);
                     if (!why.empty()) std::fprintf(stderr, "strata serve: CUDA%d: %s\n", stp->dev, why.c_str());
+                }
+            }
+        }
+        // Dedicated short-prompt prefill scratch (STRATA_PF_SHORT_OWN): carved from post-load free VRAM on single-GPU
+        // all-resident runs while strictly retaining VRAM guardrails (>= 900 MiB P=1, >= 800 MiB P>=2 + 32 MiB graph
+        // headroom). Lets short prompts (<= short_own.chunk, direct-resident KV) run with 0 lent slots and 0 refill.
+        struct ShortOwnBuf {
+            void* dev = nullptr;
+            uint64_t bytes = 0;
+            int64_t chunk = 0;
+            ~ShortOwnBuf() {
+                if (dev != nullptr) (void) cudaFree(dev);
+            }
+        } short_own;
+        {
+            namespace sl = strata::prefill::stage_lazy;
+            const int64_t cap = sl::short_own_cap_tokens_env();
+            const bool eligible =
+                cap >= sl::kShortOwnMinChunk &&
+                pf_parts.size() == 1 && pf_parts[0].first >= 0 &&
+                stages.empty() && !multi_gpu && !peer.valid() &&
+                !kvg.on && !o.prefill_head_alias &&
+                d_res != nullptr && !host_res.empty() &&
+                xcache.slots() >= g.n_layers * g.n_expert &&
+                o.prefill_chunk >= sl::kShortOwnMinChunk;
+            if (eligible) {
+                size_t fb = 0, tb = 0;
+                if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+                    fb = std::min(fb, strata::core::device_free_bytes());
+                    const uint64_t keep_b = (uint64_t) sl::short_own_keep_mib(o.batch) << 20;
+                    int64_t try_cap = cap;
+                    while (try_cap >= sl::kShortOwnMinChunk) {
+                        const int64_t picked = sl::short_own_pick_chunk(
+                            (uint64_t) fb, keep_b, try_cap, o.prefill_chunk, [&](int64_t c) {
+                                return strata::prefill::Prefill::bytes_needed_sized(
+                                    g, ss, c, srcp != nullptr, -1, 0, true);
+                            });
+                        if (picked < sl::kShortOwnMinChunk) break;
+                        const uint64_t need = strata::prefill::Prefill::bytes_needed_sized(
+                            g, ss, picked, srcp != nullptr, -1, 0, true);
+                        void* ptr = nullptr;
+                        if (cudaMalloc(&ptr, need) == cudaSuccess && ptr != nullptr) {
+                            short_own.dev = ptr;
+                            short_own.bytes = need;
+                            short_own.chunk = picked;
+                            break;
+                        }
+                        (void) cudaGetLastError();
+                        try_cap = picked - sl::kShortOwnMinChunk;
+                    }
+                    if (short_own.dev != nullptr) {
+                        size_t fb_after = 0, tb_after = 0;
+                        cudaMemGetInfo(&fb_after, &tb_after);
+                        std::fprintf(stderr, "strata serve: short-prompt own scratch: %lld tokens (%llu MiB, no-ring, "
+                                             "stage_pages=0; %llu MiB VRAM free; STRATA_PF_SHORT_OWN=0 disables)\n",
+                                     (long long) short_own.chunk, (unsigned long long) (short_own.bytes >> 20),
+                                     (unsigned long long) (fb_after >> 20));
+                    }
+                } else {
+                    (void) cudaGetLastError();
                 }
             }
         }
@@ -21791,10 +21860,56 @@ int main(int argc, char** argv) {
             // rounded up to 256), laid out in the last of the slots it may borrow - per participant, out of that
             // participant's own cache, and marking only that participant's own layers
             int64_t seg_lend = 0;   // the loan the last lend left (the largest participant's chunk; 0: none)
-            auto lend = [&](int64_t tokens, std::string& e, int64_t exact) -> bool {
+            auto lend = [&](int64_t tokens, std::string& e, int64_t exact, int64_t seg_end) -> bool {
                 seg_lend = 0;
                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
                 const auto t_ln = Clock::now();
+                namespace sl = strata::prefill::stage_lazy;
+                const bool stage_lazy_on = sl::stage_lazy_enabled_env();
+                const bool premap_on = sl::kv_identity_premap_env();
+                const bool stage_own_env = std::getenv("STRATA_KV_STAGE_OWN") != nullptr;
+                const strata::kernels::QsaShapes qsa_s = strata::core::qsa_shapes(g);
+                auto stage_pages_for = [&](const PfPart& p) -> int64_t {
+                    if (p.ses == nullptr || g.n_qsa_layers() <= 0) return 0;
+                    const int64_t qpri = p.ses->qsa_primary();
+                    if (qpri < 0 || p.ses->qsa_states == nullptr) return 0;
+                    const strata::core::QsaState& q0 = p.ses->qsa_states[qpri];
+                    return sl::stage_pages_for_segment(
+                        q0.kv_mode, q0.kv_elastic, q0.n_pages, q0.n_slots, qsa_s.page_size,
+                        seg_end, stage_lazy_on, premap_on, stage_own_env, o.prefill_head_alias);
+                };
+                // Dedicated short-prompt own scratch (STRATA_PF_SHORT_OWN): 0 lent slots, 0 refill, 0 SoA64 repack.
+                // Requires runtime 100% expert residency, empty active loans, direct-resident KV (stage_pages == 0),
+                // and no active prompt room / elastic KV / head-alias / multi-GPU.
+                const bool short_own_ready =
+                    short_own.dev != nullptr && short_own.chunk > 0 && short_own.chunk <= o.prefill_chunk &&
+                    pf_parts.size() == 1 && pf_parts[0].first >= 0 && pf_parts[0].lent.empty() &&
+                    tokens <= short_own.chunk && exact <= 0 && !mtp_room_open && !o.prefill_head_alias &&
+                    !kvg.on && stages.empty() && !multi_gpu && !peer.valid() &&
+                    stage_pages_for(pf_parts[0]) == 0 &&
+                    !host_res.empty() &&
+                    std::none_of(host_res.begin(), host_res.end(), [](int32_t r) { return r < 0; });
+                if (short_own_ready) {
+                    PfPart& p = pf_parts[0];
+                    const strata::core::OnDevice on(p.dev);
+                    const int64_t want_p = short_own.chunk;
+                    if (sl::relayout_needed(want_p, p.sp->chunk(), -1, p.first_now, -1, p.sp->layout_tail(),
+                                            0, p.sp->stage_pages_cap(), true, p.sp->no_ring_layout(),
+                                            true, p.using_short_own)) {
+                        if (!p.sp->relayout_sized(want_p, short_own.dev, short_own.bytes, e, -1, 0, true))
+                            return false;
+                        p.first_now = -1;
+                        p.using_short_own = true;
+                    }
+                    p.lent_chunk = 0;
+                    if (trace) {
+                        std::fprintf(stderr, "strata trace: short_own scratch (%lld cap, 0 lent slots) for %lld tokens in %.1f ms\n",
+                                     (long long) short_own.chunk, (long long) tokens,
+                                     std::chrono::duration<double, std::milli>(Clock::now() - t_ln).count());
+                        std::fflush(stderr);
+                    }
+                    return true;
+                }
                 // what this segment needs, capped by the configured chunk: a request lends only what its own
                 // prompt needs, so a large chunk costs a short prompt nothing
 #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
@@ -21813,14 +21928,16 @@ int main(int argc, char** argv) {
                     const int64_t want_today = loan_chunk(tokens, planned_chunk(tokens, o.prefill_chunk, pf_plan_chunk, false));
                     if (want_full != want_today && pf_parts[0].first >= 0) {
                         const int64_t floor_eq = strata::prefill::Prefill::stream_all_min_tokens();
+                        const int64_t want_stage_0 = stage_pages_for(pf_parts[0]);
                         auto tail_eq = [&](int64_t w) -> int64_t {
                             return tail_loan_on && strata::prefill::Prefill::tail_matters(w, srcp != nullptr)
                                        ? strata::prefill::loan_rules::segment_tail(tokens, w, floor_eq) : -1;
                         };
                         // after a tail-0 scan only at or below 0.1.39's chunk: today's cut above it would carve the short tail the
                         // scan did not count (fit_out_rule.hpp today_cut_ok)
-                        if (!strata::prefill::equal_cut::loan_ok(part_slots(pf_parts[0], want_full, tail_eq(want_full)),
-                                                                 part_slots(pf_parts[0], want_today, tail_eq(want_today))) &&
+                        if (!strata::prefill::equal_cut::loan_ok(
+                                part_slots_sized(pf_parts[0], want_full, tail_eq(want_full), want_stage_0, false),
+                                part_slots_sized(pf_parts[0], want_today, tail_eq(want_today), want_stage_0, false)) &&
                             strata::prefill::fit_out::today_cut_ok(pf_fit_tail, want_today, pf_fit_small))
                             want_full = want_today;
                     }
@@ -21862,11 +21979,15 @@ int main(int argc, char** argv) {
                                      !o.prefill_head_alias && o.batch <= 1;
                 for (PfPart& p : pf_parts) {
                     if (p.first < 0) continue;
+                    const int64_t want_stage_p = stage_pages_for(p);
                     if (!p.lent.empty()) {
-                        // its current loan already covers this: the chunk, and (a fused layout) the tail the segment's last
-                        // chunk needs when it is read in the loan's own chunks
-                        if (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
-                                                         : want <= p.lent_chunk) continue;
+                        // its current loan already covers this: the chunk, (a fused layout) the tail the segment's last
+                        // chunk needs, and the required KV staging pool capacity with an active ring.
+                        const bool chunk_reuse_ok =
+                            tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
+                                                         : want <= p.lent_chunk;
+                        if (chunk_reuse_ok && sl::stage_reuse_ok(want_stage_p, p.sp->stage_pages_cap(), p.sp->no_ring_layout()))
+                            continue;
                         // ONLY this participant's loan goes back: `refill` would return the other participants'
                         // loans too, and their buffers are still laid out in their caches - marking those slots
                         // resident again would hand the next window a prompt buffer in place of an expert
@@ -21892,13 +22013,13 @@ int main(int argc, char** argv) {
                             return lr::next_tail(p.sp->chunk(), p.sp->layout_tail(), w, lr::segment_tail(tokens, w, floor_t), floor_t);
                         };
                         tail_p = tail_for(want_p);
-                        int64_t need_p = part_slots(p, want_p, tail_p);
+                        int64_t need_p = part_slots_sized(p, want_p, tail_p, want_stage_p, false);
                         int64_t want_cut = want;   // the chunk this request asked for (the equal one when keep_equal took it)
 #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
                         if (pf_declined_eq > 0 && want == want_full && py_loan_cap == 0) {
                             const int64_t eq_w = loan_chunk(tokens, pf_declined_eq);
                             const int64_t eq_tail = tail_for(eq_w);
-                            const int64_t eq_need = part_slots(p, eq_w, eq_tail);
+                            const int64_t eq_need = part_slots_sized(p, eq_w, eq_tail, want_stage_p, false);
                             if (strata::prefill::equal_cut::keep_equal(need_p, eq_need, (int64_t) p.cache->slots() - (int64_t) g_lend_keep)) {
                                 std::fprintf(stderr, "strata serve: prompt chunk %lld -> %lld tokens for this request: the old cut's "
                                              "buffers do not fit the slots that can be lent, the equal cut's do\n",
@@ -21913,7 +22034,7 @@ int main(int argc, char** argv) {
                         while ((need_p <= 0 || need_p + g_lend_keep > p.cache->slots()) && want_p > 256) {
                             want_p = std::max<int64_t>(256, want_p / 2 / 256 * 256);
                             tail_p = tail_for(want_p);
-                            need_p = part_slots(p, want_p, tail_p);
+                            need_p = part_slots_sized(p, want_p, tail_p, want_stage_p, false);
                         }
                         if (need_p <= 0 || need_p + g_lend_keep > p.cache->slots()) {
                             e = "prefill: no chunk of this request fits the slots that can be lent (#2090)";
@@ -21929,10 +22050,15 @@ int main(int argc, char** argv) {
                                          (long long) need_p, (long long) (p.cache->slots() - p.first));
                         first = (int32_t) (p.cache->slots() - need_p);
                     }
-                    if (want_p != p.sp->chunk() || first != p.first_now || (tail_p >= 0 && tail_p != p.sp->layout_tail())) {
+                    if (sl::relayout_needed(want_p, p.sp->chunk(), first, p.first_now, tail_p, p.sp->layout_tail(),
+                                            want_stage_p, p.sp->stage_pages_cap(), false, p.sp->no_ring_layout(),
+                                            false, p.using_short_own)) {
                         const auto t_rl = Clock::now();
-                        if (!p.sp->relayout(want_p, p.cache->device_slot(first), part_bytes(p, first), e, tail_p)) return false;
+                        if (!p.sp->relayout_sized(want_p, p.cache->device_slot(first), part_bytes(p, first), e, tail_p,
+                                                  want_stage_p, false))
+                            return false;
                         p.first_now = first;
+                        p.using_short_own = false;
                         if (tail_p >= 0) {
                             static bool said = false;
                             if (!said) {
@@ -22989,6 +23115,15 @@ int main(int argc, char** argv) {
                 if (mt < 2) return -1;
                 return std::max(a0, n - mt);
             };
+            int64_t req_end = n - 1;
+            if (!co_set.empty() && admit_slot >= 0 && req_imgs.empty()) {
+                for (const CoReq& c : co_set) {
+                    if (c.slot < 0 || c.slot >= (int) bs.size() || c.slot == admit_slot ||
+                        bs[(size_t) c.slot].active || bs[(size_t) c.slot].partial)
+                        continue;
+                    req_end = std::max<int64_t>(req_end, (int64_t) c.ids.size() - 1);
+                }
+            }
             for (const int64_t to : cuts) {
                 if (to <= at) continue;
                 err.clear();
@@ -23001,7 +23136,7 @@ int main(int argc, char** argv) {
                 // another, and the loan decides which experts are read in place: bits)
                 const int64_t plan_lend = resume_plan.chunk > 0 && at == resume_plan_at && to == resume_plan_end
                                               ? resume_plan.lend : 0;
-                if (!win && !lend(to - at, err, plan_lend)) {
+                if (!win && !lend(to - at, err, plan_lend, std::max(to, req_end))) {
                     std::printf("ERR lending the prompt path its slots failed: %s\n", err.c_str());
                     return 1;
                 }

@@ -88,6 +88,13 @@ public:
     /// `tail` (>= 0, a fused layout only): the MMQ rows, in tokens, the layout holds for a chunk below the stream floor
     /// (loan_rules.hpp: a lent layout is sized for its segment's own short last chunk, not for floor - 1); -1: floor - 1.
     bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, int64_t tail = -1);
+    /// Sized relayout: `stage_pages` >= 0 overrides the streamed-KV staging pool capacity (0 = direct-resident VRAM
+    /// QSA without a staging pool; -1 = full session `n_pages`, legacy). `no_ring = true` omits the expert staging
+    /// ring (0 ring slots; valid only when every routed expert is resident in VRAM, e.g. `short_own` scratch).
+    bool relayout_sized(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, int64_t tail = -1,
+                        int64_t stage_pages = -1, bool no_ring = false);
+    int64_t stage_pages_cap() const;
+    bool no_ring_layout() const;
     int64_t chunk() const;
     /// The tail the layout in place was carved with (-1: the default, floor - 1), and the MMQ tokens a chunk below the
     /// floor may bring into it (a layout that is not fused takes any chunk it has: INT64_MAX).
@@ -184,6 +191,11 @@ public:
     /// ExpertSource (carve picks the fused MoE layout only then).
     static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
                                  bool src = true, int64_t tail = -1);
+    /// Same as `bytes_needed`, sized with explicit streamed-KV `stage_pages` (-1 = full `n_pages`, 0 = direct-resident)
+    /// and `no_ring` (true = omit the expert staging ring for 100%-resident short-prompt own scratch).
+    static uint64_t bytes_needed_sized(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
+                                       bool src = true, int64_t tail = -1, int64_t stage_pages = -1,
+                                       bool no_ring = false);
 
     /// The same without the streamed ring: what the chunk's own buffers cost.  The auto chunk scan sizes the chunk
     /// first and hands the ring what the chunk leaves over, so it needs the chunk priced on its own.
