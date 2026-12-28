@@ -287,7 +287,7 @@ __global__ void bench_dequant_soa16_f16(const uint8_t* __restrict__ base, int N,
     *reinterpret_cast<uint4*>(out + r * (nb * 32) + gi * 32 + 8 * piece) = *reinterpret_cast<const uint4*>(v);
 }
 
-// variant: 0 = auto launcher, 1 = 64x128, 2 = 64x64
+// variant: 0 = auto launcher, 1 = 64x128, 2 = 64x64, 3 = sgpr (SoA64 zero-LDS)
 static bool test_variant(int variant, const char* vname, bool soa16, int T, int N, int K, int64_t ldy,
                          ActMode mode, size_t scratch_cap_override = 0) {
     const auto w_blocks = make_q8_0_weights(N, K, 1001u + N + K);
@@ -320,6 +320,12 @@ static bool test_variant(int variant, const char* vname, bool soa16, int T, int 
             std::fprintf(stderr, "FAIL %s launch returned false (T=%d N=%d K=%d)\n", vname, T, N, K);
             return false;
         }
+    } else if (variant == 3) {
+        if (!strata::prefill::gfx906_q8_sgpr::launch_dense_q8_sgpr_gemm(
+                d_x, d_w, d_y, T, N, K, ldy, d_scratch, scratch_bytes, st)) {
+            std::fprintf(stderr, "FAIL %s sgpr launch returned false (T=%d N=%d K=%d)\n", vname, T, N, K);
+            return false;
+        }
     } else {
         const int n_tt = (T + 63) >> 6;
         hipLaunchKernelGGL(gfx906_quant_f16_to_q8_soa64_kernel, dim3(static_cast<unsigned>(nb), static_cast<unsigned>(n_tt)),
@@ -339,6 +345,35 @@ static bool test_variant(int variant, const char* vname, bool soa16, int T, int 
     std::vector<float> h_y(y_elems);
     HIP_CK(hipMemcpy(h_y.data(), d_y, y_elems * sizeof(float), hipMemcpyDeviceToHost));
 
+    int64_t bit_diff = 0;
+    if (variant == 3) {
+        // Verify bit-for-bit identical output vs Stage Q4-15 64x128 kernel (same sdot4/fmac K-order).
+        const int n_tt = (T + 63) >> 6;
+        uint8_t* d_ref_sc = nullptr;
+        float* d_ref_y = nullptr;
+        HIP_CK(hipMalloc(&d_ref_sc, full_scratch));
+        HIP_CK(hipMalloc(&d_ref_y, y_elems * sizeof(float)));
+        HIP_CK(hipMemset(d_ref_y, 0x5a, y_elems * sizeof(float)));
+        hipLaunchKernelGGL(gfx906_quant_f16_to_q8_soa64_kernel, dim3(static_cast<unsigned>(nb), static_cast<unsigned>(n_tt)),
+                           dim3(128), 0, st, reinterpret_cast<const __half*>(d_x), d_ref_sc, T, K);
+        const unsigned grid = static_cast<unsigned>(n_tt * ((N + 127) / 128));
+        hipLaunchKernelGGL((gfx906_dense_q8_gemm_64x128_kernel<false>), dim3(grid), dim3(256), 0, st,
+                           d_ref_sc, d_w, d_ref_y, ldy, T, N, K);
+        HIP_CK(hipDeviceSynchronize());
+        std::vector<float> h_ref(y_elems);
+        HIP_CK(hipMemcpy(h_ref.data(), d_ref_y, y_elems * sizeof(float), hipMemcpyDeviceToHost));
+        for (int t = 0; t < T; ++t) {
+            for (int c = 0; c < N; ++c) {
+                uint32_t a = 0, b = 0;
+                std::memcpy(&a, &h_y[static_cast<size_t>(t) * ldy + c], 4);
+                std::memcpy(&b, &h_ref[static_cast<size_t>(t) * ldy + c], 4);
+                if (a != b) ++bit_diff;
+            }
+        }
+        HIP_CK(hipFree(d_ref_sc));
+        HIP_CK(hipFree(d_ref_y));
+    }
+
     const ErrStats e_exact = compare_y(h_y, ldy, ref_q8, T, N);
     const ErrStats e_f16 = compare_y(h_y, ldy, ref_f16, T, N);
 
@@ -351,11 +386,11 @@ static bool test_variant(int variant, const char* vname, bool soa16, int T, int 
         }
     }
 
-    const bool ok = (e_exact.nonfinite == 0) && (pad_corrupt == 0) &&
+    const bool ok = (e_exact.nonfinite == 0) && (pad_corrupt == 0) && (bit_diff == 0) &&
                     (e_exact.rel_l2 < 5e-5) && (e_f16.rel_l2 < 1.5e-2);
-    std::printf("  [%s] %-10s %-5s T=%-4d N=%-4d K=%-4d ldy=%-4lld mode=%d | exact_l2=%.2e f16_l2=%.2e pad_bad=%lld\n",
+    std::printf("  [%s] %-10s %-5s T=%-4d N=%-4d K=%-4d ldy=%-4lld mode=%d | exact_l2=%.2e f16_l2=%.2e pad_bad=%lld bit_diff=%lld\n",
                 ok ? "PASS" : "FAIL", vname, soa16 ? "SoA16" : "SoA64", T, N, K, (long long) ldy, static_cast<int>(mode),
-                e_exact.rel_l2, e_f16.rel_l2, (long long) pad_corrupt);
+                e_exact.rel_l2, e_f16.rel_l2, (long long) pad_corrupt, (long long) bit_diff);
 
     HIP_CK(hipFree(d_x));
     HIP_CK(hipFree(d_w));
@@ -380,12 +415,12 @@ static void run_benchmarks(int T) {
         {"shexp_down",       2048,  512, true,  40},
     };
 
-    std::printf("\n=== MI50 Direct Q8_0 vs MXINT8-128 (T=%d) ===\n", T);
-    std::printf("%-18s | %-6s | %12s | %12s | %12s | %12s\n",
-                "Shape (N x K)", "Layout", "MXINT8-128", "64x128", "64x64", "Auto");
-    std::printf("------------------------------------------------------------------------------------------\n");
+    std::printf("\n=== MI50 Direct Q8_0 (SGPR vs 64x128 vs MXINT8-128, T=%d) ===\n", T);
+    std::printf("%-18s | %-6s | %12s | %12s | %12s | %12s | %12s\n",
+                "Shape (N x K)", "Layout", "MXINT8-128", "64x128", "64x64", "SGPR", "Auto");
+    std::printf("---------------------------------------------------------------------------------------------------------\n");
 
-    double tot_mx = 0, tot_128 = 0, tot_64 = 0, tot_auto = 0;
+    double tot_mx = 0, tot_128 = 0, tot_64 = 0, tot_sgpr = 0, tot_auto = 0;
     hipEvent_t e0, e1;
     HIP_CK(hipEventCreate(&e0));
     HIP_CK(hipEventCreate(&e1));
@@ -450,19 +485,25 @@ static void run_benchmarks(int T) {
             else          hipLaunchKernelGGL((gfx906_dense_q8_gemm_64x64_kernel<true>),  dim3(grid), dim3(256), 0, st, d_scratch, d_w, d_y, N, T, N, K);
         });
 
+        const double ms_sgpr = (!s.soa16) ? time_fn([&]() {
+            strata::prefill::gfx906_q8_sgpr::launch_dense_q8_sgpr_gemm(
+                d_x, d_w, d_y, T, N, K, N, d_scratch, scratch_bytes, st);
+        }) : ms_64;
+
         const double ms_auto = time_fn([&]() {
             launch_dense_q8_gemm(d_x, d_w, s.soa16, d_y, T, N, K, N, d_scratch, scratch_bytes, st);
         });
 
         auto tops = [&](double ms) { return ops / (ms * 1e9); };
-        std::printf("%-18s | %-6s | %5.2fms %4.1fT | %5.2fms %4.1fT | %5.2fms %4.1fT | %5.2fms %4.1fT\n",
+        std::printf("%-18s | %-6s | %5.2fms %4.1fT | %5.2fms %4.1fT | %5.2fms %4.1fT | %5.2fms %4.1fT | %5.2fms %4.1fT\n",
                     s.name, s.soa16 ? "SoA16" : "SoA64",
                     ms_mx, tops(ms_mx), ms_128, tops(ms_128),
-                    ms_64, tops(ms_64), ms_auto, tops(ms_auto));
+                    ms_64, tops(ms_64), ms_sgpr, tops(ms_sgpr), ms_auto, tops(ms_auto));
 
         tot_mx += ms_mx * s.layers;
         tot_128 += ms_128 * s.layers;
         tot_64 += ms_64 * s.layers;
+        tot_sgpr += ms_sgpr * s.layers;
         tot_auto += ms_auto * s.layers;
 
         HIP_CK(hipFree(d_x));
@@ -473,11 +514,12 @@ static void run_benchmarks(int T) {
     }
 
     const double scale_41k = 41447.0 / static_cast<double>(T);
-    std::printf("------------------------------------------------------------------------------------------\n");
-    std::printf("Projected 41.4K dense Q8_0 (250 mats): MXINT8=%.0fms | 64x128=%.0fms (%.2fx) | 64x64=%.0fms (%.2fx) | Auto=%.0fms (%.2fx)\n",
+    std::printf("---------------------------------------------------------------------------------------------------------\n");
+    std::printf("Projected 41.4K dense Q8_0 (250 mats): MXINT8=%.0fms | 64x128=%.0fms (%.2fx) | 64x64=%.0fms (%.2fx) | SGPR=%.0fms (%.2fx) | Auto=%.0fms (%.2fx)\n",
                 tot_mx * scale_41k,
                 tot_128 * scale_41k, tot_mx / tot_128,
                 tot_64 * scale_41k, tot_mx / tot_64,
+                tot_sgpr * scale_41k, tot_mx / tot_sgpr,
                 tot_auto * scale_41k, tot_mx / tot_auto);
 
     strata_dense_i8_free(i8buf);
@@ -523,6 +565,18 @@ int main(int argc, char** argv) {
         all_ok &= test_variant(v, vnames[v], true,  129,  512,  512,  512, kActOutlier);
         all_ok &= test_variant(v, vnames[v], true,  257,  256,  512,  272, kActNormal);
     }
+
+    // Stage Q4-22 Pillar 4B: zero-LDS SGPR SoA64 parity (incl. bit_diff==0 vs 64x128, non-256 N, padded ldy, slice cap)
+    all_ok &= test_variant(3, "sgpr",     false,   1,  256,  256,  256, kActNormal);
+    all_ok &= test_variant(3, "sgpr",     false,  17,  256,  256,  256, kActNormal);
+    all_ok &= test_variant(3, "sgpr",     false,  31,  320,  256,  331, kActOutlier);
+    all_ok &= test_variant(3, "sgpr",     false,  32,  256,  512,  259, kActEdge);
+    all_ok &= test_variant(3, "sgpr",     false,  33,  512,  256,  512, kActNormal);
+    all_ok &= test_variant(3, "sgpr",     false,  63,  192,  256,  208, kActOutlier);
+    all_ok &= test_variant(3, "sgpr",     false, 129,  384,  384,  400, kActOutlier);
+    all_ok &= test_variant(3, "sgpr",     false, 257, 2112,  256, 2128, kActNormal);
+    all_ok &= test_variant(0, "auto-sgpr",false, 257, 2048,  256, 2064, kActOutlier);
+    all_ok &= test_variant(3, "sgpr-slc", false, 130, 2048,  256, 2048, kActNormal, 32ull * (256u + 32u) + 128u);
 
     const size_t one_tile_row = (256 / 32) * kXSoaTileBytes;
     all_ok &= test_variant(0, "slice64",  false, 257, 256, 256, 256, kActNormal, one_tile_row);

@@ -1,0 +1,42 @@
+{
+ "module": {
+  "tps": 273.8,
+  "tokens": 3003,
+  "ok": "2/2",
+  "text": "61610dae90"
+ },
+ "bugfix": {
+  "tps": 458.0,
+  "tokens": 736,
+  "ok": "2/2",
+  "text": "25f61b360b"
+ },
+ "typescript": {
+  "tps": 383.1,
+  "tokens": 1142,
+  "ok": "2/2",
+  "text": "dae4e32e6a"
+ },
+ "tests": {
+  "tps": 310.6,
+  "tokens": 3998,
+  "ok": "0/2",
+  "text": "c70051724a"
+ },
+ "toolcall": {
+  "tps": 362.4,
+  "tokens": 971,
+  "ok": "2/2",
+  "text": "9211836994"
+ },
+ "sql": {
+  "tps": 290.0,
+  "tokens": 1268,
+  "ok": "2/2",
+  "text": "a63b54616d"
+ },
+ "all": {
+  "tps": 313.4,
+  "tokens": 11118
+ }
+}

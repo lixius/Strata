@@ -74,6 +74,7 @@
 #include "strata/kernels/tilecert_qsa_contract.hpp"
 #include "strata/kernels/qsa_two_pass.hpp"
 #include "strata/core/pf_alias.hpp"
+#include "strata/prefill/stage_lazy_rule.hpp"
 #include "strata/kernels/qsa_two_pass_status.hpp"
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/moe_fused.hpp"
@@ -1808,6 +1809,9 @@ struct Prefill::Impl {
     PrefillStats* stats = nullptr;
     // KV streaming: one layer's whole K/V, staged from the host copy per layer and chunk (identity layout)
     strata::kernels::KvHostPools stage;
+    int64_t stage_pages_req = -1;            // -1 = full q0.n_pages (legacy), 0 = direct-resident VRAM, >0 = lazy cap
+    int64_t stage_pages_cap = 0;             // pages carved into `stage` (0 when kv_mode != 1 or direct-resident)
+    bool no_ring = false;                    // true when carved without expert staging ring (100%-resident short_own)
     int32_t* ident_table = nullptr;
     cudaStream_t kv_copy = nullptr;
     cudaEvent_t kv_released = nullptr, kv_ready = nullptr;
@@ -1863,15 +1867,19 @@ namespace {
 // streamed run lends the prompt path exactly the slots a resident one does (a lent expert runs on the CPU, which
 // rounds differently: without this an A/B compares two expert placements as well as two KV placements)
 bool stage_own() { static const bool v = std::getenv("STRATA_KV_STAGE_OWN") != nullptr; return v; }
-void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::kernels::QsaShapes& s,
-                strata::kernels::KvHostPools& st, bool& ok) {
+int64_t take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::kernels::QsaShapes& s,
+                   strata::kernels::KvHostPools& st, bool& ok, int64_t stage_pages = -1) {
+    st = strata::kernels::KvHostPools{};
     const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
-    if (q0.kv_mode != 1) return;
-    if (stage_own() && o_borrowed.count_only) return;
+    if (q0.kv_mode != 1) return 0;
+    const int64_t eff_pages =
+        (stage_pages < 0 || stage_own()) ? q0.n_pages : std::min<int64_t>(stage_pages, q0.n_pages);
+    if (eff_pages <= 0) return 0;
+    if (stage_own() && o_borrowed.count_only) return eff_pages;
     Alloc own;
     own.owned = o_borrowed.owned;
     Alloc& o = stage_own() ? own : o_borrowed;
-    const size_t rows = (size_t) q0.n_pages * s.n_head_kv * s.page_size;
+    const size_t rows = (size_t) eff_pages * s.n_head_kv * s.page_size;
     if (q0.kv_hybrid) {   // K8V4 / K8T4: the three runs; pools_of() reads as mode 3 or 5
         const size_t vh = (size_t) (q0.kv_turbo4 ? strata::kernels::kv_turbo4_bytes_per_head((int) s.head_dim)
                                                  : strata::kernels::kv_q4_bytes_per_head((int) s.head_dim));
@@ -1892,6 +1900,71 @@ void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::k
         st.k_pool = o.take<uint16_t>(rows * s.head_dim, ok);
         st.v_pool = o.take<uint16_t>(rows * s.head_dim, ok);
     }
+    return eff_pages;
+}
+// Direct-resident streamed-KV fast path (STRATA_PF_STAGE_LAZY=1):
+// When a kv_mode==1 session's run fits inside its resident VRAM window (end_blocks <= n_slots, non-elastic,
+// STRATA_KV_IDENTITY_PREMAP!=0) and `m.stage` was omitted (`stage_pages_cap == 0`), QSA reads/writes resident VRAM
+// slots directly (`qsa_attn_pools(st)`), while `kv_append*` continues mirroring new cells to `st.host`.
+// Batches all owned QSA layers' 4-byte `ctl[1]` reads into ONE stream sync; for any layer whose hand != -1
+// (e.g. after a >kv_resident rewind or STRATA_KV_RESTORE_PREWARM=0), bulk-DMAs [0, pre_blocks) from st.host into
+// resident VRAM and re-arms reset_identity.
+bool ensure_direct_kv_resident(const core::ModelGeometry& g, core::SessionState& ss, int64_t LB, int64_t LE,
+                               int64_t pos0, int64_t end_blocks, const strata::kernels::QsaShapes& s,
+                               cudaStream_t cs, std::string& err) {
+    const int64_t layer_end = LE < 0 ? g.n_layers : LE;
+    std::vector<int64_t> qsa_ords;
+    int64_t ord = 0;
+    for (int64_t l = 0; l < layer_end; ++l) {
+        if (!core::is_qsa_layer(g, l)) continue;
+        if (l >= LB) {
+            const core::QsaState& st = ss.qsa_states[ord];
+            if (st.kv_mode == 1) {
+                if (st.kv_elastic >= 0 || end_blocks > st.n_slots) {
+                    err = "prefill: direct-resident KV layout requires non-elastic resident window >= segment end";
+                    return false;
+                }
+                if (st.map.ctl == nullptr) {
+                    err = "prefill: direct-resident KV requires valid stream map ctl";
+                    return false;
+                }
+                qsa_ords.push_back(ord);
+            }
+        }
+        ++ord;
+    }
+    if (qsa_ords.empty()) return true;
+    std::vector<int32_t> hands(qsa_ords.size(), 0);
+    for (size_t i = 0; i < qsa_ords.size(); ++i) {
+        const core::QsaState& st = ss.qsa_states[qsa_ords[i]];
+        if (cudaMemcpyAsync(&hands[i], st.map.ctl + 1, sizeof(int32_t), cudaMemcpyDeviceToHost, cs) != cudaSuccess) {
+            err = std::string("prefill: reading KV stream hand failed: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    }
+    if (cudaStreamSynchronize(cs) != cudaSuccess) {
+        err = std::string("prefill: syncing KV stream hand failed: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    const int64_t pre_blocks = pos0 > 0 ? (pos0 + s.page_size - 1) / s.page_size : 0;
+    for (size_t i = 0; i < qsa_ords.size(); ++i) {
+        if (hands[i] == -1) continue;   // identity map intact with zero evictions
+        const core::QsaState& st = ss.qsa_states[qsa_ords[i]];
+        if (pre_blocks > 0) {
+            if (!st.host.present()) {
+                err = "prefill: direct-resident KV re-warm requires host KV mirror";
+                return false;
+            }
+            strata::kernels::kv_stage_from_host(core::qsa_attn_pools(st), st.host, core::qsa_kv_format(st),
+                                                pre_blocks, s, cs);
+        }
+        strata::kernels::kv_stream_reset_identity(st.map, cs);
+    }
+    if (cudaPeekAtLastError() != cudaSuccess) {
+        err = std::string("prefill: direct-resident KV re-warm failed: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    return true;
 }
 strata::kernels::QsaAttnPools pools_of(const strata::kernels::KvHostPools& h, const int32_t* table,
                                        bool kv_turbo4 = false) {
@@ -2614,6 +2687,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
 #endif
     m.wt = &wt; m.g = &g; m.ss = &ss; m.src = src; m.cache = cache; m.host_res = host_res;
     m.T = chunk; m.cs = (cudaStream_t) stream; m.stats = &stats_;
+    m.stage_pages_req = -1; m.stage_pages_cap = 0; m.no_ring = false;
     if (g.n_embd != N || g.hc != HC || g.hc_lr != LR || g.n_expert < 1 || ss.k != K) {
         err = "prefill: geometry differs from the artifact's"; return false;
     }
@@ -2955,7 +3029,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         ss.qsa_states[ss.qsa_primary()].max_cells, s.idx_block, tilecert_qsa_tc3_on());
     {
         // one region for the attention half's and the MoE half's scratch (see gdn_set_bytes)
-        const bool fz = fused_layout(T, m.src != nullptr);
+        const bool fz = !m.no_ring && fused_layout(T, m.src != nullptr);
         m.fused_bufs = fz;
         const MoeBufs mb = moe_bufs(T, m.g->n_expert, fz, m.tail_req);
         const uint64_t region = std::max({gdn_set_bytes(T), qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch,
@@ -3060,53 +3134,65 @@ bool Prefill::carve(size_t T, void* alloc) {
         if (ids_rows == 0) ok = false;
         m.ids_identity = o.take<int32_t>(ids_rows, ok);   // OWN-I8: the identity row table of the int8 groups (no MMQ buffers in this layout)
     }
-    m.ring = ring_slots(T);
-    const int nstage = stage_slots(T);   // the staged walk may use STAGE_GRP of them
-    m.ring_rule = m.ring;    // the rule's ring: inside the region, because the loan was sized for it
-    m.ring_room = 0;         // THE PROMPT ROOM's slots on top of it (set_ring_room), the lender's own bytes
-    m.ring_room_at = nstage; // the room starts past the layout's staging buffers (stage_slots(T) of them)
-    // THE PROMPT ROOM (set_ring_room + set_ring_room_base): another device user's bytes - the MTP drafter's 512
-    // routed experts, which only the decode reads - pointed at as so many more ring slots for one prompt.  The slots
-    // ARE those bytes: nothing is allocated, nothing is owned, nothing spills, and the last layout of this path
-    // keeps them, so a prompt takes them by moving `m.ring` alone (set_ring_room_active) and the lender's own bytes
-    // are never left out of VRAM.  Never past ring_cap() (`copied`/`used` exist for i < ring_cap(), and the arrays
-    // are RING_MAX) and never past what the lender said it has (one slot is one max_blob).
-    if (ring_room_ > 0 && m.ring > STAGE && ring_room_base_ != nullptr) {
-        const int64_t cap = std::min<int64_t>((int64_t) ring_cap() - m.ring_room_at,
-                                              (int64_t) (ring_room_bytes_ / (uint64_t) MAXBLOB()));
-        const int64_t room = std::min<int64_t>((int64_t) ring_room_, cap);
-        if (room > 0) {
-            m.ring_room = (int) room;
-            if (ring_room_active_) m.ring = m.ring_room_at + (int) room;   // the room is this prompt's: the ring counts it
-        }
-    }
-    if (o.base == nullptr && nstage > 0) {
-        // OWNED buffers: the ring in ONE allocation.  384 separate 2.7 MiB cudaMallocs each round up to a 2 MiB page
-        // (~1.3 MiB a slot, ~0.5 GiB in all) that no count ever saw.  A borrowed region keeps its per-slot layout (and
-        // so its price, `bytes_needed`: the loans' slot counts do not move).
-        uint8_t* ring_base = o.take<uint8_t>((size_t) nstage * (size_t) MAXBLOB(), ok);
-        for (int i = 0; ok && i < nstage; ++i) {
-            m.stage_dev[i] = ring_base + (size_t) i * (size_t) MAXBLOB();
+    if (m.no_ring) {
+        m.ring = 0;
+        m.ring_rule = 0;
+        m.ring_room = 0;
+        m.ring_room_at = 0;
+        for (int i = 0; i < RING_MAX; ++i) {
+            m.stage_dev[i] = nullptr;
             m.stage_live[i] = false;
             m.used_of[i] = i;
         }
     } else {
-        for (int i = 0; i < nstage; ++i) {
-            m.stage_dev[i] = o.take<uint8_t>((size_t) MAXBLOB(), ok);
-            m.stage_live[i] = false;                        // a new buffer: nothing of an earlier layout to wait for
-            m.used_of[i] = i;
+        m.ring = ring_slots(T);
+        const int nstage = stage_slots(T);   // the staged walk may use STAGE_GRP of them
+        m.ring_rule = m.ring;    // the rule's ring: inside the region, because the loan was sized for it
+        m.ring_room = 0;         // THE PROMPT ROOM's slots on top of it (set_ring_room), the lender's own bytes
+        m.ring_room_at = nstage; // the room starts past the layout's staging buffers (stage_slots(T) of them)
+        // THE PROMPT ROOM (set_ring_room + set_ring_room_base): another device user's bytes - the MTP drafter's 512
+        // routed experts, which only the decode reads - pointed at as so many more ring slots for one prompt.  The slots
+        // ARE those bytes: nothing is allocated, nothing is owned, nothing spills, and the last layout of this path
+        // keeps them, so a prompt takes them by moving `m.ring` alone (set_ring_room_active) and the lender's own bytes
+        // are never left out of VRAM.  Never past ring_cap() (`copied`/`used` exist for i < ring_cap(), and the arrays
+        // are RING_MAX) and never past what the lender said it has (one slot is one max_blob).
+        if (ring_room_ > 0 && m.ring > STAGE && ring_room_base_ != nullptr) {
+            const int64_t cap = std::min<int64_t>((int64_t) ring_cap() - m.ring_room_at,
+                                                  (int64_t) (ring_room_bytes_ / (uint64_t) MAXBLOB()));
+            const int64_t room = std::min<int64_t>((int64_t) ring_room_, cap);
+            if (room > 0) {
+                m.ring_room = (int) room;
+                if (ring_room_active_) m.ring = m.ring_room_at + (int) room;   // the room is this prompt's: the ring counts it
+            }
         }
-    }
-    if (m.ring_room > 0) {   // THE PROMPT ROOM's slots: the lender's bytes, at the lender's address, taken from nobody
-        for (int i = m.ring_room_at; i < m.ring_room_at + m.ring_room; ++i) {
-            m.stage_dev[i] = (uint8_t*) ring_room_base_ + (size_t) (i - m.ring_room_at) * (size_t) MAXBLOB();
-            m.stage_live[i] = false;                        // the lender's bytes are live experts, not a staged blob
-            m.used_of[i] = i;
+        if (o.base == nullptr && nstage > 0) {
+            // OWNED buffers: the ring in ONE allocation.  384 separate 2.7 MiB cudaMallocs each round up to a 2 MiB page
+            // (~1.3 MiB a slot, ~0.5 GiB in all) that no count ever saw.  A borrowed region keeps its per-slot layout (and
+            // so its price, `bytes_needed`: the loans' slot counts do not move).
+            uint8_t* ring_base = o.take<uint8_t>((size_t) nstage * (size_t) MAXBLOB(), ok);
+            for (int i = 0; ok && i < nstage; ++i) {
+                m.stage_dev[i] = ring_base + (size_t) i * (size_t) MAXBLOB();
+                m.stage_live[i] = false;
+                m.used_of[i] = i;
+            }
+        } else {
+            for (int i = 0; i < nstage; ++i) {
+                m.stage_dev[i] = o.take<uint8_t>((size_t) MAXBLOB(), ok);
+                m.stage_live[i] = false;                        // a new buffer: nothing of an earlier layout to wait for
+                m.used_of[i] = i;
+            }
+        }
+        if (m.ring_room > 0) {   // THE PROMPT ROOM's slots: the lender's bytes, at the lender's address, taken from nobody
+            for (int i = m.ring_room_at; i < m.ring_room_at + m.ring_room; ++i) {
+                m.stage_dev[i] = (uint8_t*) ring_room_base_ + (size_t) (i - m.ring_room_at) * (size_t) MAXBLOB();
+                m.stage_live[i] = false;                        // the lender's bytes are live experts, not a staged blob
+                m.used_of[i] = i;
+            }
         }
     }
     m.ple_emb = strata::core::pf_alias_ple_enabled(strata::core::pf_alias_enabled()) ? m.bo : o.take<float>(T * N, ok);
     m.ple_norm = o.take<float>((size_t) strata::kernels::NG_HC_DIM, ok);
-    take_stage(o, ss, s, m.stage, ok);
+    m.stage_pages_cap = take_stage(o, ss, s, m.stage, ok, m.stage_pages_req);
     m.T = (int64_t) T;
     m.group_cap = pf_group_scratch() && !m.fused_bufs ? group_cap_rows(T, m.g->n_expert) : 0;
     if (m.group_cap > 0 || hcr || strata::core::pf_alias_enabled()) {   // activation evidence: once per layout (a chunk size), what the switches took
@@ -3120,8 +3206,19 @@ bool Prefill::carve(size_t T, void* alloc) {
 }
 
 bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, int64_t tail) {
+    return relayout_sized(chunk, borrow, borrow_bytes, err, tail, -1, false);
+}
+
+bool Prefill::relayout_sized(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, int64_t tail,
+                             int64_t stage_pages, bool no_ring) {
     Impl& m = *impl_;
+    if (no_ring && ring_room_active_) {
+        err = "prefill: relayout_sized no_ring cannot be used with active prompt room";
+        return false;
+    }
     m.tail_req = tail;   // read by carve (a failure leaves the layout unusable as before; the caller ends the request)
+    m.stage_pages_req = stage_pages;
+    m.no_ring = no_ring;
     if (m.borrow_spill) {
         err = "prefill: a hybrid borrowed/owned layout cannot be changed between requests";
         return false;
@@ -3159,6 +3256,8 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
     return true;
 }
 
+int64_t Prefill::stage_pages_cap() const { return impl_->stage_pages_cap; }
+bool Prefill::no_ring_layout() const { return impl_->no_ring; }
 int64_t Prefill::chunk() const { return impl_->T; }
 int64_t Prefill::layout_tail() const { return impl_->tail_req; }
 int64_t Prefill::tail_room() const {
@@ -3927,19 +4026,9 @@ int64_t Prefill::chain_experts_streamed() const {
     return sum;
 }
 
-uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk, bool src, int64_t tail) {
-    return bytes_needed_impl(g, ss, chunk, false, src, tail);
-}
-
-// What `init` really allocates when the prompt path owns its buffers (no loan): every cudaMalloc rounds up to a 2 MiB
-// page, and the ring is one allocation (carve).  `bytes_needed` stays the borrowed region's sum.
-uint64_t Prefill::bytes_needed_owned(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
-                                      bool src) {
-    return bytes_needed_impl(g, ss, chunk, true, src);
-}
-
-uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
-                                    bool owned_pages, bool src, int64_t tail) {
+namespace {
+uint64_t bytes_needed_core(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
+                           bool owned_pages, bool src, int64_t tail, int64_t stage_pages, bool no_ring) {
     // the same allocation sequence as `init` (`carve`), counted - with the MoE layout `carve` picks for the same source
     const size_t T = (size_t) chunk;
     bool ok = true;
@@ -3976,8 +4065,9 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = strata::kernels::tilecert_qsa::align_max_blocks(
         ss.qsa_states[ss.qsa_primary()].max_cells, s.idx_block, tilecert_qsa_tc3_on());
+    const bool fz = !no_ring && fused_layout(T, src);
     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
-                                       moe_set_bytes(T, g.n_expert, fused_layout(T, src), tail),
+                                       moe_set_bytes(T, g.n_expert, fz, tail),
                                        hcr ? hc_set_bytes(T, f16_io) : (uint64_t) 0}), ok);
     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(kFF2 * kEmbd, ok); o.take<uint16_t>(kEmbd * kFF, ok); }
     if (mmq_plan().any) {
@@ -3997,16 +4087,40 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
         if (ids_rows == 0) ok = false;
         o.take<int32_t>(ids_rows, ok);   // ids_identity (OWN-I8, a build without MMQ buffers)
     }
-    if (owned_pages) {
-        if (stage_slots(T) > 0) o.take<uint8_t>((size_t) stage_slots(T) * (size_t) MAXBLOB(), ok);   // one allocation
-    } else {
-        for (int i = 0; i < stage_slots(T); ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);
+    if (!no_ring) {
+        if (owned_pages) {
+            if (stage_slots(T) > 0) o.take<uint8_t>((size_t) stage_slots(T) * (size_t) MAXBLOB(), ok);   // one allocation
+        } else {
+            for (int i = 0; i < stage_slots(T); ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);
+        }
     }
     if (!strata::core::pf_alias_ple_enabled(strata::core::pf_alias_enabled())) f(T * N);
     f((size_t) strata::kernels::NG_HC_DIM);
     strata::kernels::KvHostPools stage;
-    take_stage(o, ss, s, stage, ok);
+    (void) take_stage(o, ss, s, stage, ok, stage_pages);
     return o.used + (8u << 20);   // alignment slack
+}
+}  // namespace
+
+uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk, bool src, int64_t tail) {
+    return bytes_needed_impl(g, ss, chunk, false, src, tail);
+}
+
+uint64_t Prefill::bytes_needed_sized(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
+                                     bool src, int64_t tail, int64_t stage_pages, bool no_ring) {
+    return bytes_needed_core(g, ss, chunk, false, src, tail, stage_pages, no_ring);
+}
+
+// What `init` really allocates when the prompt path owns its buffers (no loan): every cudaMalloc rounds up to a 2 MiB
+// page, and the ring is one allocation (carve).  `bytes_needed` stays the borrowed region's sum.
+uint64_t Prefill::bytes_needed_owned(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
+                                      bool src) {
+    return bytes_needed_impl(g, ss, chunk, true, src);
+}
+
+uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
+                                    bool owned_pages, bool src, int64_t tail) {
+    return bytes_needed_core(g, ss, chunk, owned_pages, src, tail, -1, false);
 }
 
 uint64_t Prefill::bytes_needed_no_ring(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
@@ -4651,6 +4765,28 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         for (size_t i = 0; i < tap_local_.size(); ++i) tap_slot[(size_t) tap_local_[i]] = (int) i;
     }
 #endif
+    // Validate streamed-KV staging capacity or prepare direct-resident VRAM QSA (STRATA_PF_STAGE_LAZY=1).
+    bool direct_kv_run = false;
+    if (g.n_qsa_layers() > 0 && ss.qsa_states != nullptr && ss.qsa_primary() >= 0 &&
+        ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
+        const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
+        const int64_t run_end_pages = (pos0 + n + s.page_size - 1) / s.page_size;
+        if (m.stage_pages_cap == 0 && !m.stage.present()) {
+            if (q0.kv_elastic >= 0 || !strata::prefill::stage_lazy::kv_identity_premap_env() ||
+                run_end_pages > q0.n_slots) {
+                err = "prefill: direct-resident KV layout cannot run segment ending at " +
+                      std::to_string((long long) (pos0 + n)) + " tokens (resident window " +
+                      std::to_string((long long) (q0.n_slots * s.page_size)) + ")";
+                return false;
+            }
+            if (!ensure_direct_kv_resident(g, ss, LB, LE, pos0, run_end_pages, s, cs, err)) return false;
+            direct_kv_run = true;
+        } else if (!m.stage.present() || run_end_pages > m.stage_pages_cap) {
+            err = "prefill: KV staging pool capacity (" + std::to_string((long long) m.stage_pages_cap) +
+                  " pages) is smaller than segment end (" + std::to_string((long long) run_end_pages) + " pages)";
+            return false;
+        }
+    }
     for (int64_t c0 = 0; c0 < n; c0 += C) {
         if (should_stop && should_stop()) { err = "cancelled"; return false; }
         // the first stage: end the run before this chunk (every chunk before it is handed on; the caller's drain
@@ -4923,7 +5059,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         for (int64_t l = 0; l < LB; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
         int64_t kv_pending = -1;
         auto kv_prefetch_after = [&](int64_t layer, int64_t ordinal) -> bool {
-            if (!kv_prefetch || p0 <= 0) return true;
+            if (!kv_prefetch || direct_kv_run || p0 <= 0) return true;
             if (kv_pending >= 0) return true;   // one staging pool: the pending prefetch has not been consumed yet
             for (int64_t l = layer; l < LE; ++l) {
                 if (!core::is_qsa_layer(g, l)) continue;
@@ -4954,14 +5090,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // k lands in ring slot k % ring); a copy is issued once the entry `ring` before it is consumed (its slot's
         // `used` event recorded), so the copy stream never waits on an event that is not queued yet
         const strata::kernels::cpu::ExpertLayout& lay0 = strata::kernels::cpu::expert_layout();
-        const bool stream_all = m.ring > STAGE && T >= stream_all_min() && m.src != nullptr;
+        const bool stream_all = !m.no_ring && m.ring > STAGE && T >= stream_all_min() && m.src != nullptr;
         // the CPU share: this chunk takes the pool if no other stage of a layer split has it now (released at the end
         // of the chunk, after the last layer's CPU thread is joined)
         struct PoolHold {
             bool held = false;
             ~PoolHold() { if (held) g_cpu_pool_busy.store(false, std::memory_order_release); }
         } pool_hold;
-        if (cpu_pool_ != nullptr && cpu_share_on() && !stream_all && !pipe_chunked &&
+        if (cpu_pool_ != nullptr && cpu_share_on() && !stream_all && !m.no_ring && !pipe_chunked &&
             !g_share_blocked.load(std::memory_order_acquire)) {
             bool expect = false;
             pool_hold.held = g_cpu_pool_busy.compare_exchange_strong(expect, true, std::memory_order_acq_rel);
@@ -5842,8 +5978,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         rope(m.Kc, T, kNKv, kHeadDim, kKvW, p0, strata::kernels::rope_scaling(), m.cs);
                     }
                     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
-                    // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
-                    const bool staged = st.kv_mode == 1;
+                    // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks.
+                    // With STRATA_PF_STAGE_LAZY=1 direct_kv_run, resident VRAM already holds [0, p0) in identity slots.
+                    const bool staged = st.kv_mode == 1 && !direct_kv_run;
                     if (staged) {
                         pt.mark(kPfKvStage, cs);
                         if (kv_pending == qsa_index) {
@@ -7662,6 +7799,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             for (size_t j = 0; j < order.size(); ++j) {
                                 const int32_t e = order[j];
                                 if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
+                                if (m.no_ring || m.ring == 0) {
+                                    err = "prefill: no-ring layout encountered non-resident expert " + std::to_string(e) +
+                                          " at layer " + std::to_string(l);
+                                    return false;
+                                }
                                 if (m.src->pinned(l, e)) continue;
                                 job_of[j] = (int) js.size();
                                 if (m.src->transient(l, e)) {   // CS-T: copied by the source
@@ -7696,6 +7838,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const int32_t e = order[j];
                             const bool resident = m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0;
                             if (resident) return true;
+                            if (m.no_ring || m.ring == 0 || m.stage_dev[0] == nullptr) {
+                                err = "prefill: no-ring layout cannot stage non-resident expert " + std::to_string(e) +
+                                      " at layer " + std::to_string(l);
+                                return false;
+                            }
                             const int sl = stage_next;
                             stage_next = (stage_next + 1) % stage_n;
                             const auto th = Clock::now();
@@ -9193,6 +9340,30 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         }
     }
 #endif
+    // Validate streamed-KV staging capacity or prepare direct-resident VRAM QSA for every segment in lm_run.
+    const bool lm_direct_kv = m.stage_pages_cap == 0 && !m.stage.present();
+    if (g.n_qsa_layers() > 0) {
+        for (size_t si = 0; si < segs.size(); ++si) {
+            core::SessionState* ssi = ss_of(si);
+            if (ssi == nullptr || ssi->qsa_states == nullptr || ssi->qsa_primary() < 0) continue;
+            const core::QsaState& q0 = ssi->qsa_states[ssi->qsa_primary()];
+            if (q0.kv_mode != 1) continue;
+            const int64_t seg_end_pages = (segs[si].pos0 + segs[si].n + s.page_size - 1) / s.page_size;
+            if (lm_direct_kv) {
+                if (q0.kv_elastic >= 0 || !strata::prefill::stage_lazy::kv_identity_premap_env() ||
+                    seg_end_pages > q0.n_slots) {
+                    err = "prefill (layer-major): direct-resident KV layout cannot run segment ending at " +
+                          std::to_string((long long) (segs[si].pos0 + segs[si].n)) + " tokens";
+                    return false;
+                }
+                if (!ensure_direct_kv_resident(g, *ssi, LB, LE, segs[si].pos0, seg_end_pages, s, cs, err)) return false;
+            } else if (!m.stage.present() || seg_end_pages > m.stage_pages_cap) {
+                err = "prefill (layer-major): KV staging pool capacity (" + std::to_string((long long) m.stage_pages_cap) +
+                      " pages) is smaller than segment end (" + std::to_string((long long) seg_end_pages) + " pages)";
+                return false;
+            }
+        }
+    }
     // the MMQ row table lives in the borrowed cache slots when the prompt path borrows: written for every prompt
     // (none without an MMQ layer: the FP16 path has no such table)
     if (m.ids_identity) mmq::iota(m.ids_identity, (int64_t) mmq_ids_rows((size_t) m.T), m.cs);
@@ -9532,6 +9703,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         auto stage_one = [&](size_t u) -> bool {
             const int32_t e = uniq[u];
             if (resident(e)) return true;
+            if (m.no_ring || m.ring == 0 || m.stage_dev[0] == nullptr) {
+                err = "prefill (layer-major): no-ring layout cannot stage non-resident expert " + std::to_string(e) +
+                      " at layer " + std::to_string(l);
+                return false;
+            }
             if (m.src == nullptr) { err = "prefill (layer-major): an expert is neither resident nor in a source"; return false; }
             const int sl = stage_next;
             stage_next = (stage_next + 1) % stage_n;
@@ -10155,7 +10331,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, cs);
                             rope(m.Kc, T, 2, 256, 512, p0, strata::kernels::rope_scaling(), cs);
                         }
-                        const bool staged = st.kv_mode == 1;
+                        const bool staged = st.kv_mode == 1 && !lm_direct_kv;
                         if (staged) {
                             pt.mark(kPfKvStage, cs);
                             strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table, st.kv_turbo4), st.host,
