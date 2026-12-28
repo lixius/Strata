@@ -20,6 +20,10 @@
 #include <cstdint>
 #include <cstdlib>
 
+#if defined(STRATA_HIP_GFX906)
+#include "gfx906_dense_i8_sgpr_gemm.cuh"
+#endif
+
 namespace strata::prefill::gfx906_q8 {
 
 // Layout constants matching native_mmvq.cu:4708-4751:
@@ -570,7 +574,7 @@ __global__ void gfx906_dense_q8_gemm_64x64_kernel(
 // ============================================================================
 inline bool dense_q8_gemm_enabled(bool dense_i8_on) {
     static const int cfg = [] {
-        if (const char* be = std::getenv("STRATA_BIT_EXACT"); be != nullptr && be[0] == '1') return 0;
+        if (const char* be = std::getenv("STRATA_BIT_EXACT"); be != nullptr && std::atoi(be) != 0) return 0;
         if (const char* e = std::getenv("STRATA_GFX906_DENSE_Q8_GEMM"); e != nullptr && e[0] != '\0') {
             return e[0] == '0' ? 0 : 2;   // 0 = force off, 2 = force on
         }
@@ -594,6 +598,15 @@ inline bool launch_dense_q8_gemm(
         (reinterpret_cast<uintptr_t>(W_soa) & 15u) != 0u ||
         (reinterpret_cast<uintptr_t>(scratch) & 15u) != 0u) return false;
     if (soa16 ? ((N & 15) != 0) : ((N & 63) != 0)) return false;
+
+#if defined(STRATA_HIP_GFX906)
+    // Stage Q4-22 Pillar 4B: zero-LDS SGPR-activation SoA64 GEMM (36.3 TOP/s vs 30.0 TOP/s on wide N >= 2048).
+    if (strata::prefill::gfx906_q8_sgpr::should_use_sgpr(T, N, K, soa16) &&
+        strata::prefill::gfx906_q8_sgpr::launch_dense_q8_sgpr_gemm(
+            X_f16, W_soa, Y, T, N, K, ldy, scratch, scratch_bytes, stream)) {
+        return true;
+    }
+#endif
 
     const int64_t nb = K >> 5;
     const size_t tile_row_bytes = static_cast<size_t>(nb) * kXSoaTileBytes;

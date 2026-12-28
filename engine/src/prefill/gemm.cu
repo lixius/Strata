@@ -1624,7 +1624,8 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                     if (!said_q8.exchange(true)) {
                         std::fprintf(stderr,
                                      "prefill gemm: gfx906 direct Q8_0 (SoA64+SoA16) W8A8 sdot4 enabled "
-                                     "(+0 B VRAM; STRATA_GFX906_DENSE_Q8_GEMM=0 disables)\n");
+                                     "(SGPR=%d, +0 B VRAM; STRATA_GFX906_DENSE_Q8_GEMM=0 / STRATA_GFX906_DENSE_Q8_SGPR=0 disables)\n",
+                                     strata::prefill::gfx906_q8_sgpr::dense_q8_sgpr_mode());
                     }
                     if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
                     return;
