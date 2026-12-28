@@ -150,6 +150,7 @@
 #include "strata/program/prefill_plan.hpp"
 #include "strata/program/draft_kv_plan.hpp"
 #include "strata/program/message_boundary.hpp"
+#include "strata/program/root_boundary.hpp"
 #include "strata/program/reply_branch.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/draft_vocab.hpp"
@@ -22916,13 +22917,14 @@ int main(int argc, char** argv) {
             // is cheaper to read again than the extra part costs (~0.3 s).
             const int64_t last_turn = turn_at;   // ckpt=0 drops the split there, the root is still looked for before it
             if (!req_ckpt) turn_at = -1;
-            int64_t root_at = -1;
-            if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && (read_from == 0 || resumed_from0))
-                for (int64_t i = 1; i < last_turn; ++i)
-                    if (ids[(size_t) i] == o.turn_token) {
-                        if (i >= o.prompt_cache_root) root_at = i;
-                        break;
-                    }
+            // STRATA_PROMPT_CACHE_MULTI_SYS=1 (default ON; =0 legacy single-turn): advance past consecutive leading
+            // system turns (e.g. Qwen4's effort+tools Turn 0 followed by the user's system prompt Turn 1+).
+            const bool root_multi_sys = strata::program::root_boundary_multi_sys_env();
+            const int64_t root_at =
+                o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && (read_from == 0 || resumed_from0)
+                    ? strata::program::root_checkpoint_boundary(ids, last_turn, o.turn_token, o.prompt_cache_root,
+                                                                root_multi_sys)
+                    : -1;
             static const bool message_checkpoint = [] {
                 const char* e = std::getenv("STRATA_CACHE_MESSAGE_BOUNDARY");
                 return e != nullptr && std::atoi(e) != 0;
@@ -23057,6 +23059,29 @@ int main(int argc, char** argv) {
                 }
                 if (to == pin_at && !pin_checkpoint(pin_at))
                     std::fprintf(stderr, "strata serve: pin=%lld: its checkpoint was not kept\n", (long long) pin_at);
+                // When root_at spans past --prompt-cache-every (e.g. 20K system prompt > 16K periodic spacing),
+                // prune unpinned mid-system periodic checkpoints once root_at lands so root_at sits at checks[0]
+                // (the slot pinned by conv_cache.hpp across arbitrarily many turns).
+                if (to == root_at && root_multi_sys &&
+                    std::any_of(checks.begin(), checks.end(),
+                                [&](const ConvCheckpoint& k) { return (int64_t) k.ids.size() == root_at; })) {
+                    const size_t before_prune = checks.size();
+                    auto pre_root = [&](const ConvCheckpoint& k) {
+                        return strata::program::should_prune_pre_root_checkpoint(
+                            (int64_t) k.ids.size(), k.pinned, root_at, root_multi_sys);
+                    };
+                    if (ckpt_pool.on())
+                        ckpt_pool.erase_if(checks, pre_root);
+                    else
+                        checks.erase(std::remove_if(checks.begin(), checks.end(), pre_root), checks.end());
+                    if (tail_ckpt_len >= 0 && tail_ckpt_len < root_at &&
+                        std::none_of(checks.begin(), checks.end(),
+                                     [&](const ConvCheckpoint& k) { return (int64_t) k.ids.size() == tail_ckpt_len; }))
+                        tail_ckpt_len = -1;
+                    if (trace && checks.size() < before_prune)
+                        std::fprintf(stderr, "strata trace: root checkpoint at %lld promoted to checks[0] (%zu pre-root periodic checkpoint(s) pruned)\n",
+                                     (long long) root_at, before_prune - checks.size());
+                }
                 if (trace && to == message_at)
                     std::fprintf(stderr, "strata serve: message boundary checkpoint: %lld tokens, %lld tail\n",
                                  (long long) message_at, (long long) (turn_at - message_at));
