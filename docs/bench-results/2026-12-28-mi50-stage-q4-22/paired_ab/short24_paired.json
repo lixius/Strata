@@ -1,0 +1,30 @@
+{
+  "suite": "short24",
+  "base": {
+    "n": 24,
+    "tok": 6144,
+    "ms": 29761,
+    "tps": 206.44,
+    "ms_rnd": 12.52,
+    "acc": 3767,
+    "att": 6516,
+    "acc_pct": 57.81,
+    "ptok": 589,
+    "pms": 1722
+  },
+  "new": {
+    "n": 24,
+    "tok": 6144,
+    "ms": 27918,
+    "tps": 220.07,
+    "ms_rnd": 11.662,
+    "acc": 3750,
+    "att": 6493,
+    "acc_pct": 57.75,
+    "ptok": 589,
+    "pms": 1644
+  },
+  "tps_delta_pct": 6.6,
+  "ms_rnd_delta_pct": -6.85,
+  "ms_rnd_delta_ms": -0.858
+}

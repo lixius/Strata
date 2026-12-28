@@ -1,0 +1,19 @@
+=== Stage Q4-22 Full CPU & GPU Parity Suite (2026-12-28, exp/q4-22 @ 343ddafde) ===
+1.  root_boundary_test          : PASS (48 checks, 0 failures) [q4_lite + flash_next]
+2.  stage_lazy_rule_test        : PASS (72 checks, 0 failures) [q4_lite + flash_next]
+3.  conv_cache_test             : PASS (0 failures)
+4.  message_boundary_test       : PASS (0 failures)
+5.  conversation_cache_test     : PASS (0 failures)
+6.  conversation_spill_test     : PASS (0 failures)
+7.  gfx906_dense_q8_gemm_parity : PASS (0 failures, bit_diff=0, pad_bad=0, up to 36.1 TOP/s) [q4_lite + flash_next]
+8.  mmvq_multi_parity           : PASS (0 failures)
+9.  native_grouped_parity       : PASS (0 failures)
+10. native_i8_parity            : PASS (0 failures)
+11. qsa_dec_fused_parity        : PASS (0 ULP bitwise exact, 0 failures)
+12. qsa_prompt_attn_parity      : PASS (FAILURES: 0)
+13. gfx906_moe_prefill_parity   : PASS (0 failures)
+14. gfx906_w4a4_prefill_parity  : PASS (TOTAL FAILURES: 0)
+STRATA_BIT_EXACT=1 greedy parity vs strata.last_good (813444c47):
+  - Decode (128/256 tok): IDENTICAL SHA256 (afbcc92546a9e82e... / 2cba880df0015f75...)
+  - Prefill (1,659 tok) : IDENTICAL SHA256 (541eada0c22ae7a2)
+TOTAL PARITY FAILURES: 0

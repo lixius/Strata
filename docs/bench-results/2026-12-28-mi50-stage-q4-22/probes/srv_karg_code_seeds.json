@@ -1,0 +1,27 @@
+{
+ "chat": {
+  "tps": 184.0,
+  "tokens": 1887,
+  "text": "20733974b3"
+ },
+ "dutch": {
+  "tps": 146.7,
+  "tokens": 1652,
+  "text": "f1037ccf4d"
+ },
+ "code": {
+  "tps": 276.7,
+  "tokens": 1996,
+  "text": "ea7c6b7d7e"
+ },
+ "edit": {
+  "tps": 468.5,
+  "tokens": 998,
+  "text": "a5b707674f"
+ },
+ "think": {
+  "tps": 181.3,
+  "tokens": 1996,
+  "text": "5844afabb8"
+ }
+}

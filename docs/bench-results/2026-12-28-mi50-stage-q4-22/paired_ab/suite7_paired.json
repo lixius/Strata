@@ -1,0 +1,30 @@
+{
+  "suite": "suite7",
+  "base": {
+    "n": 7,
+    "tok": 3306,
+    "ms": 11732,
+    "tps": 281.79,
+    "ms_rnd": 15.08,
+    "acc": 2528,
+    "att": 3627,
+    "acc_pct": 69.7,
+    "ptok": 60913,
+    "pms": 24928
+  },
+  "new": {
+    "n": 7,
+    "tok": 3306,
+    "ms": 11899,
+    "tps": 277.84,
+    "ms_rnd": 13.583,
+    "acc": 2430,
+    "att": 3608,
+    "acc_pct": 67.35,
+    "ptok": 60913,
+    "pms": 23513
+  },
+  "tps_delta_pct": -1.4,
+  "ms_rnd_delta_pct": -9.93,
+  "ms_rnd_delta_ms": -1.497
+}

@@ -1,0 +1,14 @@
+{
+  "pf_32k": {
+    "wall_s": 13.905,
+    "prompt_tokens": 41447,
+    "completion_tokens": 128,
+    "text": "The user wants a summary of the four technical mechanisms (A, B, C, D) in 4 concise bullet points.- **GPU wavefront scheduling (A):** On Vega20/gfx906, wavefront scheduling trades off vector register file occupancy against memory-level parallelism across HBM2 channels — more in-flight wavefronts hide memory latency but consume registers, so occupancy must be tuned to sustain bandwidth.\n\n- **Sparse attention with block selection (B):** Long KV histories are split into fixed-size blocks; low-dimensional indexer heads score block relevance, and only the top-k pages are attended, reducing attention"
+  },
+  "pf_150k": {
+    "wall_s": 66.209,
+    "prompt_tokens": 200341,
+    "completion_tokens": 128,
+    "text": "The user wants a summary of the four technical mechanisms (A, B, C, D) in 4 concise bullet points. The document is highly repetitive — 3197 sections cycling through 4 statements. So the answer is simple: summarize the four distinct mechanisms.\n\nLet me write 4 concise bullets.\n\nA: GPU microarchitecture — wavefront scheduling on Vega20 (gfx906) balances vector register file occupancy vs memory-level parallelism across HBM2 channels.\nB: Sparse attention — partitions long KV histories into fixed-size blocks, uses low-dimensional indexer heads to score relevance, then top-k"
+  }
+}

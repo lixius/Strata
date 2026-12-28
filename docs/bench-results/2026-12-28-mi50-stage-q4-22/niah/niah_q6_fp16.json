@@ -1,0 +1,18 @@
+[
+  {
+    "target": 32000,
+    "prompt_tokens": 43502,
+    "wall_s": 16.81,
+    "code": "ORBIT-7410-DELTA",
+    "hit": true,
+    "reply": "ORBIT-7410-DELTA"
+  },
+  {
+    "target": 128000,
+    "prompt_tokens": 177233,
+    "wall_s": 68.7,
+    "code": "ORBIT-7547-DELTA",
+    "hit": true,
+    "reply": "**ORBIT-7547-DELTA**"
+  }
+]
