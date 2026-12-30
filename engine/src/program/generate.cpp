@@ -46,6 +46,7 @@
 #include "strata/core/batch_telemetry.hpp"
 #include "strata/core/dma_batch.hpp"
 #include "strata/program/adaptive_range.hpp"
+#include "strata/program/decode_ckpt.hpp"
 #include "strata/program/idle_drain.hpp"
 #include "strata/program/kmiss_tier.hpp"
 #include "strata/program/prompt_tail.hpp"
@@ -2669,7 +2670,7 @@ public:
     }
 private:
     static void clear_marks(ConvCheckpoint& c) {
-        c.ids.clear(); c.imgs.clear(); c.used = 0; c.pinned = false; c.dev_tag = 0;
+        c.ids.clear(); c.imgs.clear(); c.used = 0; c.pinned = false; c.mid_decode = false; c.dev_tag = 0;
         for (ConvCheckpoint& part : c.stage_parts) clear_marks(part);
     }
     bool on_;
@@ -14745,6 +14746,14 @@ int main(int argc, char** argv) {
                 }
             });
         };
+        const auto decode_ckpt_cfg = strata::program::decode_ckpt::config_from_env();
+        if (decode_ckpt_cfg.enabled() && o.prompt_cache > 0)
+            std::fprintf(stderr, "strata serve: rolling mid-decode checkpoints enabled: interval=%lld tokens, keep=%d "
+                                 "(STRATA_DECODE_CKPT_INTERVAL=0 turns this off)\n",
+                         (long long) decode_ckpt_cfg.interval, decode_ckpt_cfg.keep);
+        auto recycle_ckpt = [&](ConvCheckpoint&& c) {
+            if (ckpt_pool.on()) ckpt_pool.give(std::move(c));
+        };
         pool_topup();   // the first request's checkpoints find the pool full
         auto park_source = [&](const ParkSource& src, size_t held) -> bool {
             // #2049: parking copies the outgoing conversation's running checkpoints and K/V into host memory, which
@@ -14795,6 +14804,8 @@ int main(int argc, char** argv) {
             const strata::core::QsaState* draft0 = src.draft0;   // no --mtp: no draft K/V (snapshots accept null)
             auto draft_of = [&](size_t k) -> const strata::core::QsaState* { return k + 1 == n_st ? src.draft_last : nullptr; };
             std::vector<ConvCheckpoint>& checks = src.checks;
+            strata::program::decode_ckpt::trim_mid_decode_for_total_cap(
+                checks, (size_t) std::max(o.prompt_cache, 1), recycle_ckpt);
             strata::core::ConversationCheckpointSplit cs;
             if (n_st > 0) cs = strata::core::conversation_checkpoints_split(std::move(checks), n_st);   // #752: two-phase; a bad_alloc leaves `checks` whole
             struct MergeBack {
@@ -15256,25 +15267,26 @@ int main(int argc, char** argv) {
                 tail_ckpt_len = -1;   // the flagged tail was dropped and a normal checkpoint takes its length
             }
             checks.push_back(std::move(c));
+            strata::program::decode_ckpt::retire_superseded_mid_decode(checks, recycle_ckpt);
             const Clock::time_point te0 = Clock::now();
             const size_t before_evict = checks.size();
-            while ((int) checks.size() > o.prompt_cache) {
+            while ((int) strata::program::decode_ckpt::count_normal(checks) > o.prompt_cache) {
                 std::vector<uint64_t> stamps;
                 std::vector<char> is_tail;
                 stamps.reserve(checks.size());
                 for (const ConvCheckpoint& k : checks) {
                     stamps.push_back(k.used);
-                    is_tail.push_back(tail_ckpt_len >= 0 && (int64_t) k.ids.size() == tail_ckpt_len);
+                    is_tail.push_back(!k.mid_decode && tail_ckpt_len >= 0 && (int64_t) k.ids.size() == tail_ckpt_len);
                 }
                 // the tail checkpoint serves only a branch of the last request: it leaves before a periodic one
                 std::unique_ptr<bool[]> tail_flags(new bool[is_tail.size()]);
                 for (size_t i = 0; i < is_tail.size(); ++i) tail_flags[i] = is_tail[i] != 0;
-                // the pin=N prefix is never the victim (flags only when one is pinned: nothing changes without)
+                // the pin=N prefix and active mid-decode anchors (managed in their own rolling cap) are never the victim
                 std::unique_ptr<bool[]> pin_flags;
                 for (const ConvCheckpoint& k : checks)
-                    if (k.pinned) {
+                    if (k.pinned || k.mid_decode) {
                         pin_flags.reset(new bool[checks.size()]);
-                        for (size_t i = 0; i < checks.size(); ++i) pin_flags[i] = checks[i].pinned;
+                        for (size_t i = 0; i < checks.size(); ++i) pin_flags[i] = checks[i].pinned || checks[i].mid_decode;
                         break;
                     }
                 std::vector<int64_t> lens;
@@ -15284,6 +15296,7 @@ int main(int argc, char** argv) {
                                                                  o.prompt_cache, tail_flags.get(), pin_flags.get())
                     : strata::program::conv_cache::eviction_victim(stamps.data(), stamps.size(), o.prompt_cache,
                                                                    tail_flags.get(), pin_flags.get());
+                if (victim >= checks.size() || checks[victim].pinned || checks[victim].mid_decode) break;
                 ckpt_pool.give(std::move(checks[victim]));   // (STRATA_CKPT_POOL; else nothing)
                 checks.erase(checks.begin() + (std::ptrdiff_t) victim);
             }
@@ -17447,6 +17460,7 @@ int main(int argc, char** argv) {
             uint64_t caps = 0;             ///< Verifier::graphs_made() then (a round across a capture is not timed)
             int64_t p = 0;                 ///< its position
             int64_t produced = 0, max_new = 0;
+            int64_t last_decode_ckpt_prod = 0;   ///< `produced` at last rolling mid-decode checkpoint save
             int64_t drafts_off = 0, drafts_acc = 0;   ///< --batch-mtp: the proposals its windows checked / kept since the admission (BDONE's drafts=, #5890)
             strata::core::SlotHold hold;   ///< GEN / BGEN hold=N:ID (the server's thinking budget): the slot ends with BDONE "hold" after N emitted tokens unless ID came first
             Clock::time_point t0;
@@ -18465,6 +18479,57 @@ int main(int argc, char** argv) {
                 bt_adapt_swaps += (int64_t) pending.size();
                 apply_pending(true);   // the copies land and the tables follow (the next window plans from them)
                 bt_adapt_wait += msd(wa, Clock::now());
+            }
+            if (decode_ckpt_cfg.enabled() && o.prompt_cache > 0) {
+                for (int t = 0; t < A; ++t) {
+                    const int b = active[t];
+                    BSlot& sl = bs[(size_t) b];
+                    if (!sl.active || sl.rd_on || (sl.img && !slot_img_cache)) continue;
+                    if (!strata::program::decode_ckpt::should_save(decode_ckpt_cfg, true, o.prompt_cache,
+                                                                   sl.produced, sl.last_decode_ckpt_prod))
+                        continue;
+                    const Clock::time_point tck0 = Clock::now();
+                    ConvCheckpoint c = ckpt_pool.take();
+                    if (!c.gdn.empty()) ++ck_from_pool; else ++ck_fresh;
+                    c.ids = sl.ids;
+                    c.imgs = slot_img_cache ? imgs_below(sl.imgs, (int64_t) sl.ids.size()) : std::vector<ImgKey>{};
+                    c.pinned = false;
+                    c.mid_decode = true;
+                    c.plan = {};
+                    c.stage_parts.clear();
+                    bool ok = true;
+                    for (size_t k = 0; k < bslot_ss.size() && ok; ++k) {
+                        const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                        if (cudaDeviceSynchronize() != cudaSuccess) { ok = false; break; }
+                        if (k == 0) {
+                            ok = checkpoint_save(c, *bslot_ss[0][(size_t) b], g);
+                        } else {
+                            ConvCheckpoint part;
+                            part.ids = c.ids;
+                            ok = checkpoint_save(part, *bslot_ss[k][(size_t) b], g);
+                            if (ok) c.stage_parts.push_back(std::move(part));
+                        }
+                    }
+                    sl.last_decode_ckpt_prod = sl.produced;
+                    if (!ok) {
+                        if (!checkpoint_failure_is_survivable()) {
+                            std::printf("ERR fatal GPU error while saving mid-decode slot checkpoint\n");
+                            return false;
+                        }
+                        std::fprintf(stderr, "strata batch: slot %d: mid-decode checkpoint at %zu tokens skipped\n",
+                                     b, sl.ids.size());
+                        continue;
+                    }
+                    c.used = ++check_clock;
+                    const int64_t saved_len = (int64_t) c.ids.size();
+                    sl.checks.push_back(std::move(c));
+                    strata::program::decode_ckpt::enforce_mid_decode_cap(sl.checks, decode_ckpt_cfg.keep, recycle_ckpt);
+                    if (decode_ckpt_cfg.log || trace)
+                        std::fprintf(stderr, "strata batch: slot %d saved mid-decode checkpoint at %lld tokens "
+                                             "(+%lld decoded, %.1f ms)\n",
+                                     b, (long long) saved_len, (long long) sl.produced,
+                                     std::chrono::duration<double, std::milli>(Clock::now() - tck0).count());
+                }
             }
             strata::core::progress().busy.store(was_busy);
             report_batch_window(S, A, !batch_on(), w0);
@@ -19773,7 +19838,7 @@ int main(int argc, char** argv) {
                         };
                         if (!strata::core::conversation_session_read_limits(
                                 limits, ss, g, session_draft, (uint64_t) o.max_context,
-                                (uint64_t) std::max(o.prompt_cache, 1), err)) {
+                                (uint64_t) (std::max(o.prompt_cache, 1) + (decode_ckpt_cfg.enabled() ? decode_ckpt_cfg.keep : 0)), err)) {
                             refuse(err, strata::core::SessionError::io);
                             continue;
                         }
@@ -20655,7 +20720,8 @@ int main(int argc, char** argv) {
                             return false;
                         };
                         if (strata::core::conversation_session_read_limits(limits, active_ss(0), g, use_mtp ? &mtp.kv_state() : nullptr,
-                                (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why) &&
+                                (uint64_t) o.max_context,
+                                (uint64_t) (std::max(o.prompt_cache, 1) + (decode_ckpt_cfg.enabled() ? decode_ckpt_cfg.keep : 0)), why) &&
                             spill.take_serial(sp.serial, *spill_id, limits, image, why))
                             from_ssd = true;
                         else
@@ -20783,7 +20849,9 @@ int main(int argc, char** argv) {
                 for (const ImgKey& k : live_imgs) live_pictures.push_back((int64_t) k.start);
                 for (const ConvCheckpoint& c : checks)
                     if ((int64_t) c.ids.size() == resume && starts_with(c.ids, c.imgs) &&
-                        strata::program::live_tail_is_replaced_reply(live, ids, resume, o.turn_token, live_pictures)) {
+                        (strata::program::live_tail_is_replaced_reply(live, ids, resume, o.turn_token, live_pictures) ||
+                         (c.mid_decode && strata::program::decode_ckpt::is_mid_decode_replaced_tail(
+                                              live, ids, resume, o.turn_token, live_pictures)))) {
                         reply_replaced = true;
                         break;
                     }
@@ -20851,6 +20919,8 @@ int main(int argc, char** argv) {
                     ~SwapStage() { strata::core::progress_at("request"); strata::core::progress_beat(); }
                 } swap_stage;
                 try {
+                    strata::program::decode_ckpt::trim_mid_decode_for_total_cap(
+                        checks, (size_t) std::max(o.prompt_cache, 1), recycle_ckpt);
                     const strata::core::ConversationView view{live, live_imgs, checks, cvec_cached};
                     strata::core::ConversationSwapPlan plan;
                     if (strata::core::conversation_snapshot_swap_prepare(plan, *incoming, view, ss, g,
@@ -20986,12 +21056,15 @@ int main(int argc, char** argv) {
                             std::vector<int64_t> slot_pictures;
                             for (const ImgKey& k : dsl_out.imgs) slot_pictures.push_back((int64_t) k.start);
                             if (starts_with(slot_ck->ids, slot_ck->imgs) &&
-                                strata::program::live_tail_is_replaced_reply(dsl_out.ids, ids, slot_tokens,
-                                                                             o.turn_token, slot_pictures)) {
+                                (strata::program::live_tail_is_replaced_reply(dsl_out.ids, ids, slot_tokens,
+                                                                              o.turn_token, slot_pictures) ||
+                                 (slot_ck->mid_decode && strata::program::decode_ckpt::is_mid_decode_replaced_tail(
+                                                             dsl_out.ids, ids, slot_tokens, o.turn_token, slot_pictures)))) {
                                 slot_reply_rep = true;
                                 std::fprintf(stderr, "strata serve: conversation cache: the reply this request replaces is not parked (%lld "
-                                                     "tokens past the turn checkpoint at %lld)\n",
+                                                     "tokens past the %s checkpoint at %lld)\n",
                                              (long long) ((int64_t) dsl_out.ids.size() - slot_tokens),
+                                             slot_ck->mid_decode ? "mid-decode" : "turn",
                                              (long long) slot_tokens);
                             }
                         }
@@ -21179,7 +21252,8 @@ int main(int argc, char** argv) {
                         from_live = true;
                         std::fprintf(stderr, "strata batch: direct slot transfer %d -> %d (%lld tokens, %s) in %.1f ms\n",
                                      slot_source, direct_slot, (long long) slot_tokens,
-                                     slot_ck != nullptr ? "turn checkpoint" : "live state",
+                                     slot_ck != nullptr ? (slot_ck->mid_decode ? "mid-decode checkpoint" : "turn checkpoint")
+                                                        : "live state",
                                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
                     }
                     slot_source = -1;
@@ -21285,7 +21359,8 @@ int main(int argc, char** argv) {
                     from_live = true;
                     std::fprintf(stderr, "strata batch: slot %d gave back %lld tokens of this conversation (%s) in "
                                  "%.1f ms\n", slot_source, (long long) slot_tokens,
-                                 slot_ck != nullptr ? "its turn checkpoint" : "all it holds",
+                                 slot_ck != nullptr ? (slot_ck->mid_decode ? "its mid-decode checkpoint" : "its turn checkpoint")
+                                                    : "all it holds",
                                  std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
                 }
             }
@@ -24500,6 +24575,7 @@ int main(int argc, char** argv) {
                     return 1;
                 }
             }
+            int64_t last_decode_ckpt_prod = 0;
             while (!pl_ran && !cancelled && produced_n < cap_now()) {
                 int T = 1;
                 policy.set_context(p);
@@ -25161,6 +25237,51 @@ int main(int argc, char** argv) {
                 else if (timed_round && !eos)   // a chained window: its MTP part, its chain, its cost
                     policy.observe_chain(T_mtp, chain_n, a, cm,
                                          std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+                if (!eos && !stop_req.load() && produced_n < cap_now() &&
+                    strata::program::decode_ckpt::should_save(decode_ckpt_cfg, req_ckpt != 0, o.prompt_cache,
+                                                              produced_n, last_decode_ckpt_prod)) {
+                    const Clock::time_point tck0 = Clock::now();
+                    if (!(batch_direct_slot ? ver.commit_slot_prefixes_wait(err) : ver.wait_commit(err))) {
+                        exit_if_gpu_fatal(err);
+                        std::printf("ERR %s\n", err.c_str());
+                        return 1;
+                    }
+                    ConvCheckpoint c = ckpt_pool.take();
+                    if (!c.gdn.empty()) ++ck_from_pool; else ++ck_fresh;
+                    c.ids = consumed;
+                    c.imgs = imgs_below(req_imgs, (int64_t) consumed.size());
+                    c.pinned = false;
+                    c.mid_decode = true;
+                    c.plan = {};
+                    c.stage_parts.clear();
+                    bool ck_ok = cudaDeviceSynchronize() == cudaSuccess && checkpoint_save(c, active_ss(0), g);
+                    for (size_t si = 0; ck_ok && si < stages.size(); ++si) {
+                        const strata::core::OnDevice on_st(stages[si]->dev);
+                        ConvCheckpoint part;
+                        part.ids = c.ids;
+                        ck_ok = cudaDeviceSynchronize() == cudaSuccess && checkpoint_save(part, active_ss(si + 1), g);
+                        if (ck_ok) c.stage_parts.push_back(std::move(part));
+                    }
+                    last_decode_ckpt_prod = produced_n;
+                    if (!ck_ok) {
+                        if (!checkpoint_failure_is_survivable()) {
+                            std::printf("ERR fatal GPU error while saving mid-decode checkpoint\n");
+                            return 1;
+                        }
+                        std::fprintf(stderr, "strata serve: mid-decode checkpoint at %zu tokens skipped\n",
+                                     consumed.size());
+                    } else {
+                        c.used = ++check_clock;
+                        const int64_t saved_len = (int64_t) c.ids.size();
+                        checks.push_back(std::move(c));
+                        strata::program::decode_ckpt::enforce_mid_decode_cap(checks, decode_ckpt_cfg.keep, recycle_ckpt);
+                        if (decode_ckpt_cfg.log || ckpt_trace)
+                            std::fprintf(stderr, "strata serve: mid-decode checkpoint saved at %lld tokens "
+                                                 "(+%lld decoded, %.1f ms)\n",
+                                         (long long) saved_len, (long long) produced_n,
+                                         std::chrono::duration<double, std::milli>(Clock::now() - tck0).count());
+                    }
+                }
                 if (eos) { finish = "stop"; break; }
                 if (stop_req.load()) { finish = "cancel"; break; }
                 x = outv[(size_t) a];

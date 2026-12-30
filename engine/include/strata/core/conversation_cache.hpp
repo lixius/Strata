@@ -56,6 +56,10 @@ struct ConversationCheckpoint {
     // from, so retention never evicts it (conv_cache.hpp) and a parked conversation holding it stays parked.  A run-time
     // mark only: it is not in the session file, a request that pins the same prefix again sets it.
     bool pinned = false;
+    // Rolling mid-decode anchor (STRATA_DECODE_CKPT_INTERVAL): managed in a separate bounded ring so mid-reply
+    // checkpoints never evict root_at, periodic prompt checkpoints, or turn_at, and retire once superseded by a
+    // subsequent turn's normal checkpoint.
+    bool mid_decode = false;
     // --prefill-pipe on a layer split: the plan a prompt segment [from, to) is read in - its chunk (0: none), the loan
     // its buffers were laid out for (which experts the prompt reads in place and which it streams: that sets bits
     // too), the pipe value it was planned with, whether it is one chunk and whether the plan changed the buffers'
@@ -155,6 +159,7 @@ inline ConversationCheckpointSplit conversation_checkpoints_split(std::vector<Co
         for (size_t k = 0; k < stages; ++k) {
             ConversationCheckpoint part;
             part.ids = c.ids; part.imgs = c.imgs; part.used = c.used; part.pinned = c.pinned;
+            part.mid_decode = c.mid_decode;
             out.parts[k].push_back(std::move(part));
         }
     }
