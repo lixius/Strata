@@ -4634,10 +4634,15 @@ class Service:
         # and BPE re-encoding can merge sampled token boundaries, any 1-token difference of which forces GDN to rewind to the
         # turn checkpoint and re-read the entire generated reply.
         self.exact_reply_cache = os.environ.get("STRATA_EXACT_REPLY_CACHE", "1").strip().lower() not in ("0", "off", "false", "no")
+        self.byte_prefix_align = os.environ.get("STRATA_BYTE_PREFIX_ALIGN", "1").strip().lower() not in ("0", "off", "false", "no")
         self._reply_cache_lock = threading.Lock()
         self._reply_cache: collections.OrderedDict = collections.OrderedDict()
         self._prepared_prompts: collections.OrderedDict = collections.OrderedDict()
         self._reply_cache_keep = max(64, (conversation_slots(engine) or 8) * 4, (getattr(engine, "batch", 0) or 0) * 8)
+        self._byte_prefix_cache = None
+        if hasattr(tokenizer, "encode") and hasattr(tokenizer, "decode"):
+            from serve.byte_prefix_align import BytePrefixCache
+            self._byte_prefix_cache = BytePrefixCache(tokenizer, keep=self._reply_cache_keep)
         im_end_toks = tokenizer.encode(IM_END, parse_special=True) if hasattr(tokenizer, "encode") else ()
         self._im_end_id = im_end_toks[0] if len(im_end_toks) == 1 else None
         vs_toks = tokenizer.encode(VISION_START, parse_special=True) if hasattr(tokenizer, "encode") else ()
@@ -5830,7 +5835,7 @@ class Service:
         return (n, int(ids[0]), int(ids[-1]), hash(tuple(ids)))
 
     def _note_prepared_prompt(self, run_ids: list[int], prompt: str, plain, encoded_ids: list[int]) -> None:
-        if not self.exact_reply_cache or not run_ids:
+        if not (self.exact_reply_cache or self.byte_prefix_align) or not run_ids:
             return
         k = self._ids_key(run_ids)
         with self._reply_cache_lock:
@@ -5840,7 +5845,7 @@ class Service:
                 self._prepared_prompts.popitem(last=False)
 
     def _alias_prepared_prompt(self, expanded_ids: list[int], encoded_ids: list[int]) -> None:
-        if not self.exact_reply_cache or not expanded_ids or expanded_ids is encoded_ids:
+        if not (self.exact_reply_cache or self.byte_prefix_align) or not expanded_ids or expanded_ids is encoded_ids:
             return
         src_k = self._ids_key(encoded_ids)
         with self._reply_cache_lock:
@@ -5849,6 +5854,27 @@ class Service:
                 return
             _, prompt, plain, orig_enc = rec
         self._note_prepared_prompt(expanded_ids, prompt, plain, orig_enc)
+
+    def _remember_byte_prefix(self, run_ids: list[int], raw_ids: list[int]) -> None:
+        if not self.byte_prefix_align or self._byte_prefix_cache is None or not self._is_qwen_family or not raw_ids:
+            return
+        valid_raw = raw_ids
+        vp = self._vision_pair
+        if vp is not None:
+            s_id, p_id = vp
+            for j in range(1, len(raw_ids)):
+                if raw_ids[j] == p_id and raw_ids[j - 1] == s_id:
+                    valid_raw = raw_ids[:j - 1]
+                    break
+        if not valid_raw:
+            return
+        k = self._ids_key(run_ids)
+        with self._reply_cache_lock:
+            rec = self._prepared_prompts.get(k)
+            if rec is None or rec[0] != run_ids:
+                return
+            _, _, _, encoded_ids = rec
+        self._byte_prefix_cache.remember(encoded_ids + list(valid_raw))
 
     def _remember_exact_reply(self, run_ids: list[int], raw_ids: list[int], ev_r: list[str], ev_c: list[str], ev_calls: list) -> None:
         if not self.exact_reply_cache or self._im_end_id is None or not raw_ids or raw_ids[-1] != self._im_end_id:
@@ -5938,13 +5964,19 @@ class Service:
         if changed:
             prompt, plain = unmark_think_literals(prompt, self.literals)
         res = self._encode_with_exact_reply(messages, tools, kwargs, prompt, plain, store)
+        if res is None and self.byte_prefix_align and self._byte_prefix_cache is not None and self._is_qwen_family:
+            aligned = self._byte_prefix_cache.align_and_encode(prompt, plain, store=store)
+            if aligned is not None:
+                res, cut_pos = aligned
+                if self.prompts is not None and store:
+                    self.prompts.last_reused = cut_pos
         if res is None:
             if self.prompts is not None:            # #567: only what follows the last special shared with a recent prompt
                 res = self.prompts.encode(prompt, plain, store)
             else:
                 res = self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
                     self.tok.encode(prompt, parse_special=True)
-        if store and self.exact_reply_cache:
+        if store and (self.exact_reply_cache or self.byte_prefix_align):
             self._note_prepared_prompt(res, prompt, plain, res)
         return res
 
@@ -6512,6 +6544,7 @@ class Service:
                 elif kind == "done":
                     if raw_box:
                         self._remember_exact_reply(raw_box[0][0], raw_box[0][1], ev_r, ev_c, ev_calls)
+                        self._remember_byte_prefix(raw_box[0][0], raw_box[0][1])
                     self._remember_reasoning(ids, thinking, "".join(ev_c), ev_calls, "".join(ev_r).strip())
                 yield kind, x
         finally:
@@ -7344,8 +7377,8 @@ class Service:
                 # hears that the call was cut (chars 0: it is not in the text); the server's own retry (finish "stop", no call started)
                 # never ran for it, and a cut by max tokens would only meet the same cap again.
                 done["unread_tool_markup"] = {"reason": "cut_off", "chars": 0}
-        if (self.exact_reply_cache and _raw_box is not None and self._is_qwen_family
-                and finish == "stop" and not cancel.is_set() and not repeated and not looped
+        if ((self.exact_reply_cache or self.byte_prefix_align) and _raw_box is not None and self._is_qwen_family
+                and finish in ("stop", "length") and not nonfinite and not cancel.is_set() and not repeated and not looped
                 and markup_retried is None and recovery_count == 0 and (stops is None or stops.hit is None) and raw_ids):
             _raw_box.append((ids, list(raw_ids)))
         yield "done", done

@@ -91,10 +91,27 @@ class DeadMarkupTail(unittest.TestCase):
 
     def test_not_an_end(self):
         for text in ["plain answer", call("x", a=1) + "\n\nDone: the file is fixed.",
-                     "Write `<tool_call>` to call a tool.", "```\n<tool_call>\n<function=x>\n```",
+                     "Write `<tool_call>` to call a tool.", "Use `<tool_call>`",
+                     "The tag <tool_call> opens a tool block in XML.",
+                     "```\n<tool_call>\n<function=x>\n```",
                      "```xml\n" + call("x", a=1), "see <function=x> in the doc"]:
             with self.subTest(text=text):
                 self.assertIsNone(dead_markup_tail(text))
+
+    def test_qwen4_midline_tool_call_detected(self):
+        alma_text = (
+            "The page loaded successfully, so I'll capture the canvas with `toDataURL`, save it to disk, and check it."
+            "<tool_call> <function=Edit> <parameter=file_path> /tmp/index.html </parameter> "
+            "<parameter=old_text> /* lights */ </parameter> <parameter=old_string> /* lights */ </parameter> "
+            "</function> </tool_call>"
+        )
+        got = dead_markup_tail(alma_text)
+        self.assertIsNotNone(got)
+        self.assertEqual(got[1], "unreadable")
+        self.assertTrue(alma_text[got[0]:].startswith("<tool_call> <function=Edit>"))
+        cut_midline = "I'll check it now.<tool_call>"
+        got_cut = dead_markup_tail(cut_midline)
+        self.assertEqual(got_cut, (len("I'll check it now."), "cut_off"))
 
     def test_a_run_of_blocks_starts_at_the_first(self):
         text = "Two tries.\n" + call("a", q=1) + "\n" + call("b", q=2) + "\n"
@@ -288,6 +305,33 @@ class ServerRetry(unittest.TestCase):
         raw = self.chat(stream=True)
         self.assertNotIn("Bash", raw)
         self.assertIn('"pwsh"', raw)
+
+    def test_qwen4_midline_undeclared_edit_is_held_and_retried_without_leaking_xml(self):
+        bad_midline = (
+            "</think>The page loaded successfully, so I'll capture with `toDataURL`, save it, and check it."
+            "<tool_call> <function=Edit> <parameter=file_path> /tmp/index.html </parameter> "
+            "<parameter=old_text> /* lights */ </parameter> <parameter=old_string> /* lights */ </parameter> "
+            "</function> </tool_call>"
+        )
+        good_write = call("write", file_path="/tmp/index.html", content="<html>fixed</html>")
+        self.start([bad_midline, good_write])
+        raw = self.chat(stream=True)
+        chunks = [json.loads(x[6:]) for x in raw.splitlines() if x.startswith("data: {")]
+        text = "".join(c["choices"][0]["delta"].get("content") or "" for c in chunks if c["choices"])
+        self.assertNotIn("<function=Edit>", raw)
+        self.assertNotIn("<tool_call>", raw)
+        self.assertNotIn("<tool_call>", text)
+        self.assertIn('"write"', raw)
+        self.assertIn("`toDataURL`", text)
+        self.assertTrue(text.endswith("save it, and check it."), text)
+        self.assertEqual(len(self.engine.prompts), 2)
+
+    def test_midline_prose_mentioning_tool_call_tag_streams_without_false_retry(self):
+        prose = "In Qwen's XML format, <tool_call> opens a tool block and another tag closes it."
+        out, hold = run_hold(prose, step=1)
+        self.assertFalse(hold.held)
+        self.assertIsNone(dead_markup_tail(prose))
+        self.assertEqual("".join(e.text for e in out if e.kind == "content"), prose)
 
     def test_messages_and_responses_carry_the_marker(self):
         dead = "<tool_call>\n<=>\n</function>\n</tool_call>"

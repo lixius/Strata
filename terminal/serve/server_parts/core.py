@@ -223,16 +223,43 @@ def _line_start(s: str, i: int) -> bool:
     return not head or head.endswith("\n")
 
 
+def _outside_inline_ticks(s: str, i: int) -> bool:
+    ls = s.rfind("\n", 0, i) + 1
+    return s.count("`", ls, i) % 2 == 0
+
+
+def _inline_call_follower(after_tag: str) -> bool:
+    """Mid-line `<tool_call>` (e.g. Qwen4 `check it.<tool_call> <function=Edit>`) counts as tool-call markup when it is
+    at the very end (cut off) or followed by tag/call syntax rather than ordinary prose (`The tag <tool_call> opens...`)."""
+    after = after_tag.lstrip()
+    if not after:
+        return True
+    if after.startswith(("<", "{", "```")):
+        return True
+    low = after.lower()
+    return "function=".startswith(low) or low.startswith(("function=", "function "))
+
+
 def dead_markup_tail(text: str) -> tuple[int, str] | None:
     """The tool-call markup a reply's text ends in: (where the run of blocks at the end starts, "cut_off" | "unreadable"),
-    or None when the text does not end in one.  A block opens with `<tool_call>` (or a bare `<function=`) at a line
-    start, outside a ``` fence; "cut_off": the last block has no closer (`</tool_call>`, or `</function>` for a bare one),
-    "unreadable": it closed (the parser read it as no call).  Text after a block's closer means the reply went on: None."""
+    or None when the text does not end in one.  A block opens with `<tool_call>` outside code (at a line start, or
+    mid-line when followed by call markup / cut-off, matching Qwen4's no-newline template) or a bare `<function=` at a
+    line start, outside a ``` fence; "cut_off": the last block has no closer (`</tool_call>`, or `</function>` for a
+    bare one), "unreadable": it closed (the parser read it as no call).  Text after a block's closer means the reply
+    went on: None."""
     s = text.rstrip()
     start, reason, end = None, None, len(s)
     while True:
         part = s[:end]
-        iw = max((m.start() for m in re.finditer(re.escape(CALL_START), part) if _line_start(part, m.start())), default=-1)
+        iw = max(
+            (
+                m.start()
+                for m in re.finditer(re.escape(CALL_START), part)
+                if _outside_inline_ticks(part, m.start())
+                and (_line_start(part, m.start()) or _inline_call_follower(part[m.end():]))
+            ),
+            default=-1,
+        )
         ib = max((m.start() for m in re.finditer(re.escape(FUNC_START), part) if _line_start(part, m.start())), default=-1)
         bare = ib > iw and (iw < 0 or CALL_END in part[iw:ib])
         i = ib if bare else iw
@@ -273,7 +300,7 @@ def tool_retry_note(reason: str, names: list[str], declared: list[str], near: st
 
 
 class ToolMarkupHold:
-    """(a) The answer's text from a tool-call opener at a line start is held back until the reply goes on past the block
+    """(a) The answer's text from a tool-call opener outside code is held back until the reply goes on past the block
     (then it is sent as it is) or ends in it (then the server may write the reply's end again, once, in place of it).
     Unarmed it holds nothing; it always keeps the text it sent, for strata_unread_tool_markup."""
 
@@ -282,8 +309,10 @@ class ToolMarkupHold:
         self.held: list[Event] = []
         self.text = ""
         self.closed = False                             # a closer (`</tool_call>` / `</function>`) is in the held text
+        self.inline_call = False                        # held block started mid-line with `<tool_call>`
         self.sent: list[str] = []
         self.prev = ""                                  # the last characters sent (a line start at the reply's start)
+        self.line_tail = ""                             # current line sent since the last `\n` (for backtick parity)
         self.fences = 0                                 # ``` marks sent so far
         self.calls = False                              # a tool call came out: the reply does not end in dead markup
         self.started: set = set()                       # the ids of calls announced (tool_start) ...
@@ -293,15 +322,30 @@ class ToolMarkupHold:
         if ev.text:
             self.sent.append(ev.text)
             self.prev = (self.prev + ev.text)[-16:]
+            nl = ev.text.rfind("\n")
+            if nl >= 0:
+                self.line_tail = ev.text[nl + 1:]
+            else:
+                self.line_tail += ev.text
+                if len(self.line_tail) > 4096:
+                    head, tail = self.line_tail[:-1024], self.line_tail[-1024:]
+                    self.line_tail = ("`" if head.count("`") % 2 else "") + ("x" if head.strip(" \t") else "") + tail
             self.fences += ev.text.count("```")
         return ev
 
-    def _opener(self, text: str) -> int:
+    def _opener(self, text: str) -> tuple[int, bool]:
         for m in _MARKUP_OPENER.finditer(text):
-            seen = self.prev + text[:m.start()]
-            if _line_start(seen, len(seen)) and (self.fences + text[:m.start()].count("```")) % 2 == 0:
-                return m.start()
-        return -1
+            if (self.fences + text[:m.start()].count("```")) % 2 != 0:
+                continue
+            line_seen = self.line_tail + text[:m.start()]
+            if not _outside_inline_ticks(line_seen, len(line_seen)):
+                continue
+            at_start = _line_start(line_seen, len(line_seen))
+            if at_start:
+                return m.start(), False
+            if m.group(0) == CALL_START and _inline_call_follower(text[m.end():]):
+                return m.start(), True
+        return -1, False
 
     def push(self, evs: list) -> list:
         out = []
@@ -315,15 +359,21 @@ class ToolMarkupHold:
                 continue
             text = ev.text or ""
             if not self.held:
-                p = self._opener(text) if self.armed and text else -1
+                p, inline = self._opener(text) if self.armed and text else (-1, False)
                 if p < 0:
                     out.append(self._send(ev))
                     continue
                 if p:
                     out.append(self._send(Event("content", text[:p])))
                 ev, text = Event("content", text[p:]), text[p:]
+                self.inline_call = inline
             self.held.append(ev)
             self.text += text
+            if self.inline_call and len(self.text) > len(CALL_START):
+                after = self.text[len(CALL_START):]
+                if after.strip() and not _inline_call_follower(after):
+                    out += self.release()               # mid-line `<tool_call>` followed by plain prose: not a call
+                    continue
             if not self.closed:                         # (until a closer arrives the block is open: held, no scan)
                 near = self.text[-(len(text) + len(CALL_END)):]
                 self.closed = CALL_END in near or FUNC_END in near
@@ -332,11 +382,11 @@ class ToolMarkupHold:
         return out
 
     def release(self) -> list:
-        evs, self.held, self.text, self.closed = self.held, [], "", False
+        evs, self.held, self.text, self.closed, self.inline_call = self.held, [], "", False, False
         return [self._send(ev) for ev in evs]
 
     def drop(self) -> str:
-        text, self.held, self.text, self.closed = self.text, [], "", False
+        text, self.held, self.text, self.closed, self.inline_call = self.text, [], "", False, False
         return text
 
     def reply_text(self) -> str:
