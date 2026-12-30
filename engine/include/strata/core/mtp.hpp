@@ -187,6 +187,8 @@ public:
     void set_draft_history(const int32_t* tail, int64_t n_tail, int32_t next);
     void set_ple_session(SessionState* s) { ple_ss_ = s; }
     SessionState* ple_session() const { return ple_ss_ ? ple_ss_ : ss_; }
+    void set_mrope_cell_offset(int64_t off) { mrope_cell_offset_ = off; }
+    int64_t mrope_cell_offset() const { return mrope_cell_offset_; }
     std::function<bool(int, float)> chain_rule_;
     bool coupled() const { return coupled_active_; }
     /// PROBABILISTIC DRAFT ACCEPTANCE (core/spec_prob.hpp, STRATA_SPEC_PROB=1): this request's drafts are SAMPLED from
@@ -388,6 +390,7 @@ private:
     bool floor_on_ = false;     // enable_cell_floor: the attention goes through window_ids_floor
     int32_t *h_floor_ = nullptr, *m_floor_ = nullptr;   // the floor, mapped: the kernel reads it when it runs
     int64_t prompt_len_ = 0;
+    int64_t mrope_cell_offset_ = 0;
     const int32_t* rr_res_ = nullptr;
     float rr_margin_ = 0.0f;
     int rr_lo_ = 6, rr_hi_ = 9;

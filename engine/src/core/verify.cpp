@@ -2638,6 +2638,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         idx_grp.first[idx_grp.n] = first - tb;
                         idx_grp.ntok[idx_grp.n] = t - first;
                         idx_grp.max_cells[idx_grp.n] = (int) sx.max_cells;
+                        idx_grp.mtab_off[idx_grp.n] = (batch_rec_ && mrope_slot_stride_ > 0)
+                            ? (uint32_t) ((int64_t) (brow_[first] + 1) * mrope_slot_stride_ * 3)
+                            : 0u;
                         ++idx_grp.n;
                     }
                 }
@@ -2667,14 +2670,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             t = run_end(first, te, slot_runs && !g_no_batch_kv);
                             const QsaState& sx = slot_ss(first).qsa_states[qi];
                             const QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
+                            const int64_t mtab_off = (batch_rec_ && mrope_slot_stride_ > 0)
+                                ? (int64_t) (brow_[first] + 1) * mrope_slot_stride_ * 3
+                                : 0;
                             if (t - first > 1)   // a slot's rows: one launch (slot_runs)
                                 native_qsa_indexer_append_steps(idx_raw + first * ID, step_ + first * kStepCount + kStepPos,
                                                                 kStepCount, t - first, 0, (const float*) wikn->data, EPS,
-                                                                ib, s, sx.max_cells, rope_scaling(), ns);
+                                                                ib, s, sx.max_cells, rope_scaling(), ns, mtab_off);
                             else
                                 native_qsa_indexer_append(idx_raw + first * ID, step_ + first * kStepCount + kStepPos, 0,
                                                           (const float*) wikn->data, EPS, ib, s, sx.max_cells,
-                                                          rope_scaling(), ns);
+                                                          rope_scaling(), ns, mtab_off);
                         }
                     }
                 };
@@ -5958,6 +5964,9 @@ bool Verifier::record_commit_batch_graph(const int* rows, int S, int hbase, cuda
                     qcg.first[qcg.n] = first;
                     qcg.ntok[qcg.n] = t - first;
                     qcg.max_cells[qcg.n] = (int) st.max_cells;
+                    qcg.mtab_off[qcg.n] = mrope_slot_stride_ > 0
+                        ? (uint32_t) ((int64_t) (rows[first] + 1) * mrope_slot_stride_ * 3)
+                        : 0u;
                     ++qcg.n;
                 }
                 if (qcg_ok && qcg.n > 0) {
@@ -5971,11 +5980,14 @@ bool Verifier::record_commit_batch_graph(const int* rows, int S, int hbase, cuda
                         copy_from_mapped(st.idx_tail, tail_snap_b_ + ((size_t) rows[first] * nQ + qsa_index) * TS,
                                          TS, cs_);
                         const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                        const int64_t mtab_off = mrope_slot_stride_ > 0
+                            ? (int64_t) (rows[first] + 1) * mrope_slot_stride_ * 3
+                            : 0;
                         for (int u = first; u < t; ++u)
                             native_qsa_indexer_append(idx_raw_L_ + (size_t) (qsa_index * MT + u) * ID,
                                                       commitb_ + (size_t) rows[first] * CB + 2 + (u - first),
                                                       0, (const float*) wikn->data, EPS, ib, s, st.max_cells,
-                                                      rope_scaling(), cs_);
+                                                      rope_scaling(), cs_, mtab_off);
                     }
                 }
                 ++qsa_index;
@@ -6186,11 +6198,14 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                         const QsaState& st = slots_[(size_t) rows[first]]->qsa_states[qsa_index];
                         copy_from_mapped(st.idx_tail, tail_snap_b_ + ((size_t) rows[first] * nQ + qsa_index) * TS, TS, cs_);
                         const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                        const int64_t mtab_off = mrope_slot_stride_ > 0
+                            ? (int64_t) (rows[first] + 1) * mrope_slot_stride_ * 3
+                            : 0;
                         for (int u = first; u < t; ++u)
                             native_qsa_indexer_append(dc_idx_ + (size_t) (qsa_index * R + hbase + u) * ID,
                                                       commitd_ + (size_t) rows[first] * CB + 2 + (u - first), 0,
                                                       (const float*) wikn->data, EPS, ib, s, st.max_cells,
-                                                      rope_scaling(), cs_);
+                                                      rope_scaling(), cs_, mtab_off);
                     }
                     ++qsa_index;
                 }
@@ -6607,11 +6622,12 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     for (int t = 0; t < S; ++t) {
         h_tok_[t] = tokens[t];
         qsa_step_fill(h_step_ + t * kStepCount, pos[t], s);
-        for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = (int32_t) pos[t];
+        const int32_t rpos = (int32_t) (strata::program::batch_direct_slot::mrope_slot_cell_offset(rows[t], mrope_slot_stride_) + pos[t]);
+        for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = rpos;
         int32_t* pk = h_pos_ + (size_t) max_t_ * g.n_head;
         int32_t* pi = pk + (size_t) max_t_ * g.n_head_kv;
-        for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = (int32_t) pos[t];
-        for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = (int32_t) pos[t];
+        for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = rpos;
+        for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = rpos;
     }
     if (ss_->ple.ready() && ple_stage()) {
         uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];   // (not `rows`: that is the slots of the window's rows)

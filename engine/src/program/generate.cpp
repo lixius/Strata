@@ -6236,16 +6236,28 @@ int main(int argc, char** argv) {
     strata::kernels::native_rope_set_enabled(o.native_rope);
     // The vision path: every rope kernel reads a cell's (t, h, w) from this table (strata/kernels/mrope.hpp).  It is
     // the identity until an image request, and it is set here, before any CUDA graph captures a rope kernel.
+    // STRATA_SLOT_MROPE (default ON): with --serve --batch >= 2, allocate (1 + batch) contiguous slices so slice 0
+    // serves prompt prefill while each batch slot b owns slice (b + 1) with zero active-slot drain.
+    const bool slot_mrope_cfg =
+        strata::program::batch_direct_slot::slot_mrope_enabled(std::getenv("STRATA_SLOT_MROPE"));
+    int64_t mrope_cells = 0;
+    int mrope_alloc_slices = 1;
     int32_t* d_mrope = nullptr;
     std::vector<int32_t> mrope_host;
     if (o.vision) {
         const int64_t cells = o.max_context + 64;
+        mrope_cells = cells;
+        if (slot_mrope_cfg && o.serve && o.batch >= 2)
+            mrope_alloc_slices = 1 + std::min(o.batch, (int) strata::kernels::kVerifyMaxT);
         mrope_host.resize((size_t) cells * 3);
         for (int64_t c = 0; c < cells; ++c)
             mrope_host[(size_t) c * 3] = mrope_host[(size_t) c * 3 + 1] = mrope_host[(size_t) c * 3 + 2] = (int32_t) c;
-        if (cudaMalloc(&d_mrope, mrope_host.size() * sizeof(int32_t)) != cudaSuccess ||
-            cudaMemcpy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) !=
-                cudaSuccess) {
+        const size_t slice_bytes = mrope_host.size() * sizeof(int32_t);
+        bool mrope_ok = cudaMalloc(&d_mrope, (size_t) mrope_alloc_slices * slice_bytes) == cudaSuccess;
+        for (int sl = 0; mrope_ok && sl < mrope_alloc_slices; ++sl)
+            mrope_ok = cudaMemcpy(d_mrope + (size_t) sl * mrope_host.size(), mrope_host.data(), slice_bytes,
+                                  cudaMemcpyHostToDevice) == cudaSuccess;
+        if (!mrope_ok) {
             std::fprintf(stderr, "strata generate: cannot allocate the image position table\n");
             return 1;
         }
@@ -6812,9 +6824,12 @@ int main(int argc, char** argv) {
         // --vision: this device's image-position table (the identity until a picture request), read by every rope
         // kernel its stage runs - set before any of its graphs is captured
         if (o.vision) {
-            if (cudaMalloc(&st.mrope, mrope_host.size() * sizeof(int32_t)) != cudaSuccess ||
-                cudaMemcpy(st.mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) !=
-                    cudaSuccess) {
+            const size_t slice_bytes = mrope_host.size() * sizeof(int32_t);
+            bool mrope_ok = cudaMalloc(&st.mrope, (size_t) mrope_alloc_slices * slice_bytes) == cudaSuccess;
+            for (int sl = 0; mrope_ok && sl < mrope_alloc_slices; ++sl)
+                mrope_ok = cudaMemcpy(st.mrope + (size_t) sl * mrope_host.size(), mrope_host.data(), slice_bytes,
+                                      cudaMemcpyHostToDevice) == cudaSuccess;
+            if (!mrope_ok) {
                 std::fprintf(stderr, "strata generate: layer split, CUDA%d: the image position table failed\n", st.dev);
                 return 1;
             }
@@ -14072,6 +14087,7 @@ int main(int argc, char** argv) {
 #endif
         const bool draft_on = use_mtp || use_df2;   // some drafter proposes (--draft-fallback none: DFlash2 alone, use_mtp false)
         if (pipe) mtp.set_source_R(ver.final_R_all());   // the serial decode's rows (the last stage's even verifier)
+        const bool slot_mrope = o.vision && slot_mrope_cfg && o.batch >= 2 && mrope_alloc_slices >= 1 + o.batch;
         auto free_slot_mtp_rows = [](float* p) { if (p != nullptr) (void) cudaFree(p); };
         std::vector<std::unique_ptr<float, decltype(free_slot_mtp_rows)>> slot_mtp_rows;
         if (batch_mtp && !batch_df2) {
@@ -14079,6 +14095,8 @@ int main(int argc, char** argv) {
             // buffers on the drafter's device (the last stage's GPU with a layer split)
             const strata::core::OnDevice on_slot_mtp(mtp.device());
             for (int b = 0; b < o.batch; ++b) {
+                slot_mtp[(size_t) b]->set_mrope_cell_offset(
+                    slot_mrope ? strata::program::batch_direct_slot::mrope_slot_cell_offset(b, mrope_cells) : 0);
                 float* r = nullptr;
                 const size_t bytes = (size_t) pm_drafter_rows() * (size_t) g.hc * (size_t) g.n_embd * sizeof(float);
                 if (cudaMalloc((void**) &r, bytes) != cudaSuccess) {
@@ -14103,6 +14121,7 @@ int main(int argc, char** argv) {
                 for (auto& u : bslot_ss[k]) ptrs.push_back(u.get());
                 strata::core::Verifier& vk = k == 0 ? ver : stages[k - 1]->ver;
                 const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                vk.set_mrope_slot_stride(slot_mrope ? mrope_cells : 0);
                 if (!vk.init_slots(ptrs, err)) {
                     std::fprintf(stderr, "strata serve: --batch, stage %zu: %s\n", k + 1, err.c_str());
                     return 1;
@@ -17183,6 +17202,24 @@ int main(int argc, char** argv) {
         // h = p + y, w = p + x, and the text after the image continues at p + max(nx, ny).
         constexpr int64_t kImagePad = 248056;   // qwen4exp.ple.image_token_id: the PLE hash reads it for image cells
         bool mrope_identity = true;
+        std::vector<uint8_t> slot_mrope_identity((size_t) std::max(o.batch, 0), 1);
+        auto sync_slot_mrope = [&](int b, std::string& e) -> bool {
+            if (!slot_mrope || b < 0 || b >= (int) slot_mrope_identity.size()) return true;
+            if (mrope_identity && slot_mrope_identity[(size_t) b] != 0) return true;
+            const size_t bytes = mrope_host.size() * sizeof(int32_t);
+            const size_t dst_off = (size_t) (b + 1) * mrope_host.size();
+            bool ok = cudaMemcpy(d_mrope + dst_off, d_mrope, bytes, cudaMemcpyDeviceToDevice) == cudaSuccess;
+            for (auto& st : stages) {
+                const strata::core::OnDevice on(st->dev);
+                ok = ok && cudaMemcpy(st->mrope + dst_off, st->mrope, bytes, cudaMemcpyDeviceToDevice) == cudaSuccess;
+            }
+            if (!ok) {
+                e = "batch slot M-RoPE table sync failed";
+                return false;
+            }
+            slot_mrope_identity[(size_t) b] = mrope_identity ? 1 : 0;
+            return true;
+        };
         std::vector<float> img_rows;
         std::vector<const float*> row_ptr;
         // ---- #533: VRAM <reserve_mib>, between requests, only with --vram-elastic.  It shrinks the expert cache
@@ -17604,6 +17641,7 @@ int main(int argc, char** argv) {
             // the running state and the K/V of the Metal window, not the session's device buffers
             return strata::metal_engine::window_slot_copy_main(true, b, upto, false, e);
 #endif
+            if (!sync_slot_mrope(b, e)) return false;
             if (!skip_session_copy) {
                 if (slot_copy_direct) {
                     if (!direct_slot_copy(true, b, ids, e)) return false;
@@ -17756,6 +17794,7 @@ int main(int argc, char** argv) {
                 e = "batch slot transfer: source token prefix shorter than transfer length";
                 return false;
             }
+            if (!sync_slot_mrope(dst_b, e)) return false;
             if (!slot_img_cache || conversations.reuse_slot() == dst_b)
                 conversations.take_reuse();
             if (at != nullptr && at->stage_parts.size() != stages.size()) { e = "a checkpoint without its stage parts"; return false; }
@@ -20006,11 +20045,11 @@ int main(int argc, char** argv) {
                             (long long) max_new, (long long) o.max_context);
                 continue;
             }
-            // CUDA/HIP shares one per-device M-RoPE table `d_mrope` across batch rows.
-            // If any slot is actively decoding while either this request carries images (`geni`), `d_mrope`
-            // holds a non-identity image table (`!mrope_identity`), or an active slot holds images, finish
-            // the in-flight batch decode before rewriting `d_mrope` so no active slot's rotary positions shift.
-            if (slot_img_cache && (batch_on() || (piped && pipe_inflight()))) {
+            // When STRATA_SLOT_MROPE=0 disables per-slot M-RoPE slices, CUDA/HIP shares one per-device
+            // M-RoPE table `d_mrope` across batch rows and drains in-flight decode before rewriting it.
+            // With STRATA_SLOT_MROPE=1 (default), each batch slot b reads its own slice (b + 1) while
+            // prefill reads slice 0, so active decoding slots continue concurrently with zero drain.
+            if (slot_img_cache && !slot_mrope && (batch_on() || (piped && pipe_inflight()))) {
                 bool active_has_img = false;
                 for (const BSlot& sl : bs)
                     if (sl.active && sl.img) { active_has_img = true; break; }
@@ -20588,7 +20627,7 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                 }
-                if (!rebind_direct_slot(direct_slot, err)) {
+                if (!rebind_direct_slot(direct_slot, err) || !sync_slot_mrope(direct_slot, err)) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }

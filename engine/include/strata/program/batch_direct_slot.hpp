@@ -26,6 +26,17 @@ inline bool slot_image_cache_enabled(const char* value) noexcept {
     return !(value != nullptr && value[0] == '0' && value[1] == '\0');
 }
 
+/// Opt-out parser for STRATA_SLOT_MROPE (default ON; only exact "0" restores single-table M-RoPE active-slot draining).
+inline bool slot_mrope_enabled(const char* value) noexcept {
+    return !(value != nullptr && value[0] == '0' && value[1] == '\0');
+}
+
+/// Per-slot M-RoPE cell offset inside a contiguous [1 + batch_slots][max_cells][3] device table:
+/// slice 0 is reserved for prompt prefill / solo non-batch decode; slot b >= 0 owns slice (b + 1).
+inline int64_t mrope_slot_cell_offset(int slot, int64_t slot_stride_cells) noexcept {
+    return (slot >= 0 && slot_stride_cells > 0) ? (int64_t) (slot + 1) * slot_stride_cells : 0;
+}
+
 /// Startup configuration evaluated before main SessionState allocation.
 struct Config {
     bool env_on = false;                  ///< STRATA_BATCH_DIRECT_SLOT=1

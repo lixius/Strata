@@ -192,9 +192,10 @@ __global__ void append_groups(const float* __restrict__ raw, const int32_t* __re
         __syncthreads();
     }
     const std::size_t f = (std::size_t) grp.first[gi];
+    const int32_t* grp_mtab = mtab != nullptr ? (mtab + (std::size_t) grp.mtab_off[gi]) : nullptr;
     append_body<TAB>(raw + f * D, pos_dev + f * (std::size_t) pos_stride, pos_stride, grp.ntok[gi], pos_base, gamma,
                      epsilon, grp.tail[gi], grp.dead[gi], grp.pooled[gi], grp.block_pos[gi], grp.max_cells[gi],
-                     theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
+                     theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, grp_mtab, rt);
 }
 template <bool TAB>
 __global__ void commit_groups(const float* __restrict__ raw, int pos_base, const float* __restrict__ gamma,
@@ -214,9 +215,10 @@ __global__ void commit_groups(const float* __restrict__ raw, int pos_base, const
         __syncthreads();
     }
     const std::size_t f = (std::size_t) grp.first[gi];
+    const int32_t* grp_mtab = mtab != nullptr ? (mtab + (std::size_t) grp.mtab_off[gi]) : nullptr;
     append_body<TAB>(raw + f * D, grp.pos_dev[gi], 1, grp.ntok[gi], pos_base, gamma,
                      epsilon, grp.tail[gi], grp.dead[gi], grp.pooled[gi], grp.block_pos[gi], grp.max_cells[gi],
-                     theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
+                     theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, grp_mtab, rt);
 }
 // engine-latency: the commit's appends of several QSA layers in one launch, one block per layer (blockIdx.x); each block
 // first restores its layer's tail from the window's snapshot (the commit's copy_from_mapped), then runs append's body
@@ -269,10 +271,11 @@ __global__ void append_groups_e12(const float* __restrict__ raw, const int32_t* 
         __syncthreads();
     }
     const std::size_t f = (std::size_t) grp.first[gi];
+    const int32_t* grp_mtab = mtab != nullptr ? (mtab + (std::size_t) grp.mtab_off[gi]) : nullptr;
     append_body<TAB, E12_MODE>(raw + f * D, pos_dev + f * (std::size_t) pos_stride, pos_stride, grp.ntok[gi], pos_base,
                                gamma, epsilon, grp.tail[gi], grp.dead[gi], grp.pooled[gi], grp.block_pos[gi],
                                grp.max_cells[gi], theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale,
-                               mtab, rt, gsh.q8[gi], gsh.meta[gi]);
+                               grp_mtab, rt, gsh.q8[gi], gsh.meta[gi]);
 }
 template <bool TAB, int E12_MODE>
 __global__ void commit_groups_e12(const float* __restrict__ raw, int pos_base, const float* __restrict__ gamma,
@@ -292,9 +295,10 @@ __global__ void commit_groups_e12(const float* __restrict__ raw, int pos_base, c
         __syncthreads();
     }
     const std::size_t f = (std::size_t) grp.first[gi];
+    const int32_t* grp_mtab = mtab != nullptr ? (mtab + (std::size_t) grp.mtab_off[gi]) : nullptr;
     append_body<TAB, E12_MODE>(raw + f * D, grp.pos_dev[gi], 1, grp.ntok[gi], pos_base, gamma, epsilon, grp.tail[gi],
                                grp.dead[gi], grp.pooled[gi], grp.block_pos[gi], grp.max_cells[gi], theta_scale,
-                               freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt, gsh.q8[gi], gsh.meta[gi]);
+                               freq_scale, corr_low, corr_high, ext_factor, mscale, grp_mtab, rt, gsh.q8[gi], gsh.meta[gi]);
 }
 template <bool TAB, int E12_MODE>
 __global__ void append_layers_e12(const float* __restrict__ raw0, long long raw_stride,
@@ -476,7 +480,8 @@ bool native_qsa_indexer_enabled() { return enabled.load(std::memory_order_relaxe
 void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_pos_device,
                                      int pos_stride, int n_steps, int32_t pos_base,
                                      const float* gamma, float epsilon, const QsaIndexerBuffers& b,
-                                     const QsaShapes& s, int64_t max_cells, const RopeScaling& scaling, void* stream) {
+                                     const QsaShapes& s, int64_t max_cells, const RopeScaling& scaling, void* stream,
+                                     int64_t mtab_off) {
     if (n_steps <= 0) return;
     if (!stream || s.idx_dim != D || s.idx_block != R || s.n_rot != ROT ||
         max_cells < 1 || max_cells > INT32_MAX || pos_base < 0 || pos_base % R ||
@@ -492,6 +497,8 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
     const RopeKernelArgs k = scaling.kernel_args(ROT);   // none: the identity constants
     const RopeTab rt = rope_table_for(scaling);
+    const int32_t* mtab = mrope_table();
+    if (mtab != nullptr && mtab_off > 0) mtab += mtab_off;
 #if defined(STRATA_HIP_GFX906)
     E12PooledShadow sh{};
     const int e12_mode = e12_decode::e12_decode_mode();
@@ -501,31 +508,31 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
             if (rt.cos != nullptr)
                 append_e12<true, e12_decode::kE12ModeFp16><<<1,THREADS,0,cs>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
                     b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
-                    k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt,sh.q8,sh.meta);
+                    k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mtab,rt,sh.q8,sh.meta);
             else
                 append_e12<false, e12_decode::kE12ModeFp16><<<1,THREADS,0,cs>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
                     b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
-                    k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt,sh.q8,sh.meta);
+                    k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mtab,rt,sh.q8,sh.meta);
         } else {
             if (rt.cos != nullptr)
                 append_e12<true, e12_decode::kE12ModeInt8><<<1,THREADS,0,cs>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
                     b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
-                    k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt,sh.q8,sh.meta);
+                    k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mtab,rt,sh.q8,sh.meta);
             else
                 append_e12<false, e12_decode::kE12ModeInt8><<<1,THREADS,0,cs>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
                     b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
-                    k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt,sh.q8,sh.meta);
+                    k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mtab,rt,sh.q8,sh.meta);
         }
     } else
 #endif
     if (rt.cos != nullptr)
         append<true><<<1,THREADS,0,static_cast<cudaStream_t>(stream)>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
             b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
-            k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
+            k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mtab,rt);
     else
         append<false><<<1,THREADS,0,static_cast<cudaStream_t>(stream)>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
             b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
-            k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
+            k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mtab,rt);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
@@ -728,8 +735,9 @@ void native_qsa_indexer_commit_groups(const float* raw, int32_t pos_base, const 
 
 void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_device, int32_t pos_base,
                                const float* gamma, float epsilon, const QsaIndexerBuffers& b,
-                               const QsaShapes& s, int64_t max_cells, const RopeScaling& scaling, void* stream) {
-    native_qsa_indexer_append_steps(raw, relative_pos_device, 0, 1, pos_base, gamma, epsilon, b, s, max_cells, scaling, stream);
+                               const QsaShapes& s, int64_t max_cells, const RopeScaling& scaling, void* stream,
+                               int64_t mtab_off) {
+    native_qsa_indexer_append_steps(raw, relative_pos_device, 0, 1, pos_base, gamma, epsilon, b, s, max_cells, scaling, stream, mtab_off);
 }
 void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, int32_t pos_base, const float* gamma,
                                      float epsilon, const QsaIndexerBuffers& b, const QsaShapes& s, int64_t max_cells,

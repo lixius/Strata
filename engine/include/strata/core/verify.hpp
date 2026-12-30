@@ -269,6 +269,11 @@ public:
     /// STRATA_BATCH_DIRECT_SLOT=1: reuse O(1) single-slot batch graphs keyed by (S, hbase, ar_off)
     /// via cudaGraphExecUpdate across slots instead of retaining O(B) per-slot executables.
     void set_single_slot_graph_reuse(bool on) { single_slot_reuse_ = on; }
+    /// Per-slot M-RoPE slice stride in cells (0 = single shared table; >0 = slot b reads slice b + 1 at offset (b + 1) * stride).
+    void set_mrope_slot_stride(int64_t stride_cells) {
+        mrope_slot_stride_ = stride_cells;
+        if (next_) next_->set_mrope_slot_stride(stride_cells);
+    }
     /// How many graphs every verifier of the process has instantiated so far (a window, a commit, a batch layout: each on
     /// its first use, and again after an eviction).  A round timed across a change of this number held a capture, tens
     /// of milliseconds that are not the round's cost: the pipelined slot groups' draft policy leaves such times out.
@@ -858,6 +863,7 @@ private:
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
     float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
+    int64_t mrope_slot_stride_ = 0;
 };
 
 }  // namespace strata::core

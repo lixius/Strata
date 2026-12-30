@@ -1,0 +1,48 @@
+{
+  "url": "http://127.0.0.1:8089",
+  "checks": [
+    {
+      "name": "zero_wait_bgeni_while_other_slot_long_decodes",
+      "passed": true,
+      "saw_other_slot_decoding": true,
+      "bgeni_ttft_ms": 543.4,
+      "bgeni_wall_ms": 1296.0,
+      "long_decode_wall_ms": 7549.9,
+      "finished_early_by_ms": 4790.1,
+      "finished_before_long_decode": true,
+      "answer": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12"
+    },
+    {
+      "name": "multimodal_turn2_inplace_reuse_during_concurrent_decode",
+      "passed": true,
+      "t1_prompt": 2917,
+      "t2_prompt": 3082,
+      "t2_cached": 3049,
+      "t2_ttft_ms": 352.4,
+      "t2_wall_ms": 724.1,
+      "long2_wall_ms": 6256.3,
+      "finished_early_by_ms": 5154.2,
+      "finished_before_long_decode": true,
+      "answer": "ZETA-9042"
+    },
+    {
+      "name": "concurrent_dual_multimodal_distinct_aspect_ratios_parity",
+      "passed": true,
+      "wide_336x112_match": true,
+      "square_224x224_match": true,
+      "got_wide": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12",
+      "ref_wide": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12",
+      "got_sq": "1, 1, 2, 3, 5, 8, 13, 21, 34, 55",
+      "ref_sq": "1, 1, 2, 3, 5, 8, 13, 21, 34, 55"
+    },
+    {
+      "name": "slot_mrope_reset_to_identity_on_subsequent_text_chat",
+      "passed": true,
+      "slot_a_text_match": true,
+      "slot_b_text_match": true,
+      "got_a": "2, 3, 5, 7, 11, 13, 17, 19, 23, 29",
+      "ref": "2, 3, 5, 7, 11, 13, 17, 19, 23, 29"
+    }
+  ],
+  "all_passed": true
+}

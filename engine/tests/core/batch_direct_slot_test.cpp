@@ -62,6 +62,23 @@ void test_env_parser() {
     CHECK(!bds::env_enabled("-1"));
     // Positive control: exact "1" only.
     CHECK(bds::env_enabled("1"));
+
+    // Opt-out STRATA_SLOT_IMG_CACHE & STRATA_SLOT_MROPE: default ON, only exact "0" disables.
+    CHECK(bds::slot_image_cache_enabled(nullptr));
+    CHECK(bds::slot_image_cache_enabled(""));
+    CHECK(bds::slot_image_cache_enabled("1"));
+    CHECK(!bds::slot_image_cache_enabled("0"));
+    CHECK(bds::slot_image_cache_enabled("00"));
+
+    CHECK(bds::slot_mrope_enabled(nullptr));
+    CHECK(bds::slot_mrope_enabled(""));
+    CHECK(bds::slot_mrope_enabled("1"));
+    CHECK(!bds::slot_mrope_enabled("0"));
+    CHECK(bds::slot_mrope_enabled("00"));
+    CHECK(bds::mrope_slot_cell_offset(0, 524352) == 524352);
+    CHECK(bds::mrope_slot_cell_offset(1, 524352) == 1048704);
+    CHECK(bds::mrope_slot_cell_offset(-1, 524352) == 0);
+    CHECK(bds::mrope_slot_cell_offset(0, 0) == 0);
 }
 
 bds::Config make_eligible_cfg() {
