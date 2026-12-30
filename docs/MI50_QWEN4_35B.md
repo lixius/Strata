@@ -737,6 +737,30 @@
 
 - **归档目录**：[`docs/bench-results/2026-12-30-mi50-stage-q4-23/`](bench-results/2026-12-30-mi50-stage-q4-23/SUMMARY.md)。
 
+### 3.19 Stage Q4-24：按槽独立 M-RoPE 显存切片（`STRATA_SLOT_MROPE=1`）——消除双路超长思考下的图文排空队头阻塞，实现真正零等待 `P=2` 图文并发（`mi50-stage-q4-24`，双几何 `50/50` 组 `0 B` spill，`12/12` 并发图文+多模态回归全过）
+
+针对线上双路（`P=2`）实战中“当 Slot 1 进入 `66,000+` token（`6+` 分钟）超长 `<think>` 解码时，Slot 0 带图对话（`BGENI`）因等待单张全局 `d_mrope` 排空而被队头阻塞”的问题，本轮将 CUDA/HIP 的 M-RoPE 位置表升级为 **按槽独立连续切片 `[1 + batch_slots][max_cells][3]`**（`STRATA_SLOT_MROPE=1` 默认开启，`=0` 可回退至单表排空），彻底消除活跃槽排空等待：
+
+#### 3.19.1 核心设计与零寄存器/零重捕图实现
+
+| 模块 | 核心实现 | 主要文件 | 资源与门禁表现 |
+| :--- | :--- | :--- | :--- |
+| **`[1 + P]` 连续 M-RoPE 显存切片 (`STRATA_SLOT_MROPE=1`)** | 第 `0` 片专供 `Prefill` 与非批量单路；每个 batch 槽 `b` 独占第 `b + 1` 片（偏移 `(b + 1) * (max_context + 64)`）；物理状态数组 `slot_mrope_identity[b]` 独立于 `BSlot` 之外防 `BSlot{}` 重置，纯文本槽零拷贝、图文/回退经 HBM2 `cudaMemcpyDeviceToDevice` 仅耗时 `~7 us` | `batch_direct_slot.hpp`, `generate.cpp`, `strata-qwen4-35b.sh` | `P=2, 512K` 仅增 **`12 MiB`** VRAM；`q6-p2-512k` 建图后余 `1,257 MiB`（保住 `1,536` tok `short_own` 后余 **`841 MiB >= 800 MiB`**） |
+| **`Verifier` / `QSA Indexer` / `MtpDrafter` 零 VGPR 槽偏移寻址** | `Verifier::stage_batch` 将 `h_pos_`（`pos_q/k/i`）偏移至 `(rows[t] + 1) * stride + pos[t]`（`h_step_` 与 `h_commitb_` 保持原序列 cell 索引），现有 `mrope_pos` 零指令改动直读对应槽切片；`QsaIndexerGroups` / `QsaIndexerCommitGroups` 增加标量 `mtab_off[kWindowMaxT]`，`MtpDrafter` 增加 `mrope_cell_offset_` | `verify.{hpp,cpp}`, `native_qsa_indexer.{hpp,cu}`, `mtp.{hpp,cpp}` | **双几何 `50/50` 组 `0 B` spill PASS**（`+0` VGPR）；`batch_direct_slot_test` **`853/853 PASS`**；`mmvq_multi_parity` & `native_grouped_parity` **`0` fail** |
+
+#### 3.19.2 隔离 `:8089` 双路长解码并发图文实测与配对回归基准（`q6-p2-512k` BF16，`CONV_SPILL_MIB=0`）
+
+| 测试项 / 套件 | Stage Q4-23 (`mrope_base`, 单表排空) | **Stage Q4-24 (`mrope_new`, 按槽切片)** | 实测提升 / 结论 |
+| :--- | :---: | :---: | :---: |
+| **`verify_slot_mrope_concurrent.py` + Q4-23 回归** | `2 / 4` 通过 | **`4 / 4` + `8 / 8`（`12/12` 100% PASS）** | **彻底消除队头阻塞** |
+| **另一槽 1,024-tok 长解码中插入 `BGENI` 首轮** | TTFT `3,063.3 ms`（总 `3,715.5 ms`） | **TTFT `543.4 ms`（总 `1,296.0 ms`，比长解码早 `4.79 s` 完成）** | **TTFT `5.64×` 提速**（66K 长思考场景由 `385+ s` 降至 `~0.5 s`） |
+| **另一槽长解码中插入 `BGENI` 第 2 轮（复用 `3,049 / 3,082` tok）** | TTFT `2,896.9 ms`（总 `3,232.0 ms`） | **TTFT `352.4 ms`（总 `724.1 ms`，比长解码早 `5.15 s` 完成）** | **TTFT `8.22×` / 总耗时 `4.46×` 提速** |
+| **双槽同时跑不同长宽比图片（`336×112` + `224×224`）贪心一致性** | `true / true` | **`true / true`** | **双槽独立 M-RoPE 逐字精确** |
+| **图文槽切回双路纯文本恒等表重置一致性** | `true / true` | **`true / true`** | **恒等表恢复逐字精确** |
+| **配对 `short24` / `long8` / `suite7`** | `11.82` / `13.34` / `14.18 ms/r`（`suite7 287.78 tok/s`） | **`11.83` (`+0.09%`) / `13.23` (`-0.85%`) / `14.42 ms/r`（`suite7 286.21 tok/s`, `pp 2,719.3`, `keys=T/T/T`）** | **零解码/预填充性能回归** |
+
+- **归档目录**：[`docs/bench-results/2026-12-30-mi50-stage-q4-24/`](bench-results/2026-12-30-mi50-stage-q4-24/SUMMARY.md)。
+
 ---
 
 ## 4. 端到端 HTTP Server 终极性能总表（`bench_qwen4.py` 实测）
@@ -1064,6 +1088,11 @@ API_KEY="your-secret" ./deploy/mi50/strata-qwen4-35b.sh -H 0.0.0.0 -p 8082 -d
     - **⚠️ 同网格尺寸不同图片的 `<|image_pad|>` token ID 完全相同**：所有 KV 复用路径（含 `BSlot`、`ConversationCache`、`ConversationSpill` 及主机保留页 `ConversationKvReuse`）必须同时校验 `(ids, imgs)` 的图像哈希与偏移并在首个哈希分叉点之前截断，绝不能仅凭 token ID 前缀复用图后 KV；且 CUDA/HIP 修改单卡全局 `d_mrope` 前必须确认无其它活跃解码槽正在运行。
     - **⚠️ `dev-mi50.sh bench` 切换双臂时需等待锁页缓存完全释放**：`30K+` 长对话测试后，`strata`（或 `strata.last_good`）释放 `8 GiB` `hipHostMalloc` 锁页会话缓存 + `41 GiB` BF16 Engram 页表需 `3–6 s`；仅 `pkill` 父进程加 `sleep 2` 会导致下一臂 `serve.server` 撞上 `:8089` `Address already in use` 静默退出。现已改为 `stop_bench_arm` 轮询确认 `serve.server` / `strata(.last_good)` / `strata-vision` 全部退出并记录 `${tag}.server.log`。
     - **归档目录**：[`docs/bench-results/2026-12-30-mi50-stage-q4-23/`](bench-results/2026-12-30-mi50-stage-q4-23/SUMMARY.md)。
+
+21. **Stage Q4-24 按槽独立 M-RoPE 并发工程要点（避免重复踩坑）**：
+    - **⚠️ 单表 M-RoPE 活跃槽排空在 `60K+` 超长思考下会引发分钟级队头阻塞**：单卡共享一张 `d_mrope` 时，带图请求（`BGENI`）必须等另一路解码结束才能安全改写位置表；一旦另一路开启 `128K` 输出预算并连续思考数万 token，带图槽会被阻塞数分钟。按槽分配 `[1 + batch_slots][max_cells][3]` 连续切片（`P=2, 512K` 仅 `+12 MiB` VRAM）后，`Prefill` 读第 `0` 片、各解码槽读第 `b + 1` 片，无需重捕图、零 VGPR 增量即可实现 `100%` 无等待并发。
+    - **⚠️ 物理 VRAM 切片的恒等状态标记绝不可放进 `struct BSlot`**：`generate.cpp` 多处通过 `sl = BSlot{}` 重置槽元数据；若把 `mrope_identity` 放在 `BSlot` 内，`sl = BSlot{}` 会将其重置为 `true`，导致物理显存第 `b + 1` 片仍残留上一轮图片 M-RoPE 表时被下一条纯文本请求误判为恒等表而跳过重置！必须以独立于 `BSlot` 生命周期的 `slot_mrope_identity[b]` 数组追踪物理显存切片状态，且跨槽拷贝（`copy_slot_to_slot`）目标槽应始终同步当前请求所在的第 `0` 片（包含本轮新图位置），切勿用源槽上一轮旧表覆盖本轮新表。
+    - **归档目录**：[`docs/bench-results/2026-12-30-mi50-stage-q4-24/`](bench-results/2026-12-30-mi50-stage-q4-24/SUMMARY.md)。
 
 ### 8.2 后续优化空间与外部参考评估（`jwyjohn/qwen4-35b-a3b-mi50` 拆解）
 

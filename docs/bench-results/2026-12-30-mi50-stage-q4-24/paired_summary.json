@@ -1,0 +1,100 @@
+{
+  "stage": "mi50-stage-q4-24",
+  "date": "2026-12-30",
+  "preset": "q6-p2-512k",
+  "model": "SC117/Qwen4-35B-A3B-abliterated-UD-Q6_K_XL",
+  "ple_mode": "bf16",
+  "isolated_port": 8089,
+  "conv_spill_mib": 0,
+  "vram_budget": {
+    "vram_free_loaded_mib": 1257,
+    "vram_delta_vs_q4_23_mib": -12,
+    "short_own_tokens": 1536,
+    "short_own_mib": 415,
+    "vram_free_after_short_own_mib": 841
+  },
+  "elf_audit": {
+    "q4_lite": "50/50 groups 0 B spill PASS",
+    "flash_next": "50/50 groups 0 B spill PASS"
+  },
+  "parity_and_unit_tests": {
+    "batch_direct_slot_test": "853 passed, 0 failed",
+    "mmvq_multi_parity": "0 diff PASS",
+    "native_grouped_parity": "0 failures PASS"
+  },
+  "slot_mrope_concurrent_verify": {
+    "last_good_passed": "2/4",
+    "candidate_passed": "4/4",
+    "q4_23_regression_passed": "8/8",
+    "check1_bgeni_during_1024tok_decode": {
+      "last_good_ttft_ms": 3063.3,
+      "candidate_ttft_ms": 543.4,
+      "ttft_speedup_x": 5.64,
+      "last_good_wall_ms": 3715.5,
+      "candidate_wall_ms": 1296.0,
+      "long_decode_wall_ms": 7549.9,
+      "candidate_finished_early_by_ms": 4790.1
+    },
+    "check2_bgeni_turn2_reuse_during_1024tok_decode": {
+      "reused_tokens": 3049,
+      "prompt_tokens": 3082,
+      "last_good_ttft_ms": 2896.9,
+      "candidate_ttft_ms": 352.4,
+      "ttft_speedup_x": 8.22,
+      "last_good_wall_ms": 3232.0,
+      "candidate_wall_ms": 724.1,
+      "long_decode_wall_ms": 6256.3,
+      "candidate_finished_early_by_ms": 5154.2
+    },
+    "check3_concurrent_dual_multimodal_336x112_and_224x224_parity": true,
+    "check4_subsequent_pure_text_identity_reset_parity": true
+  },
+  "paired_benchmarks": {
+    "short24": {
+      "last_good": {
+        "tok_s": 218.09,
+        "ms_per_round": 11.82,
+        "accept_pct": 57.15
+      },
+      "candidate": {
+        "tok_s": 214.83,
+        "ms_per_round": 11.83,
+        "accept_pct": 55.90
+      },
+      "delta_tok_s_pct": -1.50,
+      "delta_ms_per_round_pct": 0.09
+    },
+    "long8": {
+      "last_good": {
+        "tok_s": 219.95,
+        "ms_per_round": 13.34,
+        "accept_pct": 65.12
+      },
+      "candidate": {
+        "tok_s": 200.84,
+        "ms_per_round": 13.23,
+        "accept_pct": 57.63
+      },
+      "delta_tok_s_pct": -8.69,
+      "delta_ms_per_round_pct": -0.85
+    },
+    "suite7": {
+      "last_good": {
+        "tok_s": 287.78,
+        "ms_per_round": 14.18,
+        "accept_pct": 70.35,
+        "agent_30k_pp_tps": 2717.9,
+        "agent_keys": "True/True/True"
+      },
+      "candidate": {
+        "tok_s": 286.21,
+        "ms_per_round": 14.42,
+        "accept_pct": 68.88,
+        "agent_30k_pp_tps": 2719.3,
+        "agent_keys": "True/True/True"
+      },
+      "delta_tok_s_pct": -0.55,
+      "delta_ms_per_round_pct": 1.68
+    }
+  }
+}

@@ -1837,7 +1837,8 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             h_step_[t * 4 + 1] = (int32_t) (cell + 1);
             h_step_[t * 4 + 2] = (int32_t) ((cell + 1) / 4);
             h_step_[t * 4 + 3] = (int32_t) (cell + 1);
-            for (int64_t h = 0; h < g_->n_head; ++h) h_pos_[t * g_->n_head + h] = (int32_t) cell;
+            const int32_t rpos = (int32_t) (mrope_cell_offset_ + cell);
+            for (int64_t h = 0; h < g_->n_head; ++h) h_pos_[t * g_->n_head + h] = rpos;
         }
         if (cudaMemcpyAsync(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cudaMemcpyDeviceToDevice,
                             cs_) != cudaSuccess ||
@@ -1923,7 +1924,8 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         h_step_[row * 4 + 1] = (int32_t) (cell + 1);
         h_step_[row * 4 + 2] = (int32_t) ((cell + 1) / 4);
         h_step_[row * 4 + 3] = (int32_t) (cell + 1);
-        for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) cell;
+        const int32_t rpos = (int32_t) (mrope_cell_offset_ + cell);
+        for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = rpos;
     };
     for (int t = 0; t < T; ++t) {
         h_tok_[t] = tokens[t];
@@ -2150,7 +2152,8 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
         h_step_[row * 4 + 1] = (int32_t) (cell + 1);
         h_step_[row * 4 + 2] = (int32_t) ((cell + 1) / 4);
         h_step_[row * 4 + 3] = (int32_t) (cell + 1);
-        for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) cell;
+        const int32_t rpos = (int32_t) (mrope_cell_offset_ + cell);
+        for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = rpos;
     };
     for (int t = 0; t < T; ++t) {
         h_tok_[t] = tokens[t];
@@ -2776,12 +2779,13 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
     const int64_t NH = g_->n_head;
     const int64_t HCN = g_->hc * g_->n_embd;
     const int M = bm_max_t_;
-    auto put_step = [&](int row, int64_t cell) {
+    auto put_step = [&](int row, int64_t cell, int64_t slot_off) {
         h_bm_step_[row * 4 + 0] = (int32_t) cell;
         h_bm_step_[row * 4 + 1] = (int32_t) (cell + 1);
         h_bm_step_[row * 4 + 2] = (int32_t) ((cell + 1) / 4);
         h_bm_step_[row * 4 + 3] = (int32_t) (cell + 1);
-        for (int64_t h = 0; h < NH; ++h) h_bm_pos_[row * NH + h] = (int32_t) cell;
+        const int32_t rpos = (int32_t) (slot_off + cell);
+        for (int64_t h = 0; h < NH; ++h) h_bm_pos_[row * NH + h] = rpos;
     };
 
     for (int base = 0; base < n_items; base += M) {
@@ -2814,13 +2818,13 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
         for (int c = 0; c < n_cu; ++c) {
             const BatchSlotDraft& it = items[cu_items[c]];
             h_bm_tok_[c] = it.tokens[0];
-            put_step(c, it.pos0);
+            put_step(c, it.pos0, it.slot ? it.slot->mrope_cell_offset() : 0);
         }
         for (int i = 0; i < chunk; ++i) {
             const BatchSlotDraft& it = items[order[(size_t) (base + i)]];
             const int a = it.keep - 1;
             h_bm_tok_[M + i] = it.tokens[a];
-            put_step(M + i, it.pos0 + a);
+            put_step(M + i, it.pos0 + a, it.slot ? it.slot->mrope_cell_offset() : 0);
         }
         std::atomic_thread_fence(std::memory_order_seq_cst);
 
