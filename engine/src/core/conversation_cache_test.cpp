@@ -1342,6 +1342,29 @@ int main() {
         check(rcache.drop_superseded(rewritten, {}, new_checks, true) == 1 && rcache.size() == 0,
               "drop_superseded drops rewritten-tail snapshot");
 
+        // Sibling conversation sharing a long (>75%) system-prompt root checkpoint must NOT drop an existing chat
+        // whose deepest turn checkpoint lies past the divergence point!
+        SavedConversation chat_a = image({1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16, 21,22, 31,32});
+        ConversationCheckpoint root_ck;
+        root_ck.ids = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+        root_ck.gdn.resize(64, 1);
+        ConversationCheckpoint turn_ck;
+        turn_ck.ids = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16, 21,22};
+        turn_ck.gdn.resize(64, 2);
+        chat_a.checkpoints = {root_ck, turn_ck};
+        // Sibling Chat B shares all 16 system-prompt tokens (`n - l = 4 <= 20/4 = 5`), holds `root_ck`, but diverges at token 16 (< turn_ck=18).
+        std::vector<int32_t> chat_b_ids = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16, 77,78};
+        ConversationCheckpoint turn_b_ck;
+        turn_b_ck.ids = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16, 77};
+        turn_b_ck.gdn.resize(64, 3);
+        std::vector<ConversationCheckpoint> chat_b_checks = {root_ck, turn_b_ck};
+        check(!strata::core::conversation_rewritten_tail_held(chat_a, chat_b_ids, {}, chat_b_checks),
+              "sibling chat sharing >=75% system-prompt root must NOT match rewritten_tail_held");
+        ConversationCache sib_cache(chat_a.bytes() * 4, 4);
+        check(sib_cache.put(std::move(chat_a)) && sib_cache.size() == 1, "parked chat_a with root + turn checkpoints");
+        check(sib_cache.drop_superseded(chat_b_ids, {}, chat_b_checks, true) == 0 && sib_cache.size() == 1,
+              "parking sibling chat_b preserves chat_a in ConversationCache");
+
         // #2255: two pinned entries -> older pin can be evicted while newest pin stays
         auto make_pin = [&](std::initializer_list<int32_t> ids) {
             auto s = image(ids);
@@ -1376,6 +1399,38 @@ int main() {
         check(!strata::core::hip_kv_trim_keep_mapped(true, false, "0"), "STRATA_Q4_ELASTIC_KEEP=0 restores hand-back");
         check(!strata::core::hip_kv_trim_keep_mapped(true, true, nullptr), "Windows HIP unchanged");
         check(!strata::core::hip_kv_trim_keep_mapped(false, false, nullptr), "CUDA unchanged");
+
+        // Stage Q4-23: ConversationKvReuse multimodal image-hash clamping & per-slot isolation
+        {
+            auto kv = [](size_t n) {
+                std::vector<ConversationKv> v(1);
+                v[0].k.resize(n, 1);
+                return v;
+            };
+            ConversationCache icache(1 << 20, 4);
+            // System prompt [10, 11, 12, 13], then image pad [99, 99, 99, 99] at start=4, then text [20, 21]
+            const std::vector<int32_t> conv_img_a = {10, 11, 12, 13, 99, 99, 99, 99, 20, 21};
+            const std::vector<int32_t> conv_img_a_ext = {10, 11, 12, 13, 99, 99, 99, 99, 20, 21, 22, 23};
+            const std::vector<ConversationImageKey> imgs_a = {{4, 0xAAAA1111ULL}};
+            const std::vector<ConversationImageKey> imgs_b = {{4, 0xBBBB2222ULL}};
+
+            // Same image hash + same direct slot (slot=1): full 10-token KV prefix reused; other slot (slot=0) untouched.
+            icache.retain(kv(512), 10, {}, conv_img_a, imgs_a, 1);
+            check(icache.reuse_slot() == 1, "reuse_slot reports owning direct slot");
+            icache.limit_reuse(2, 0);   // write on slot 0 must NOT dirty slot 1's retained KV
+            check(icache.retained_tokens() == 10, "limit_reuse on another slot leaves retained KV intact");
+            check(icache.take_reuse_for(conv_img_a_ext, imgs_a, 0).kv.empty(),
+                  "take_reuse_for refuses retained KV from another slot");
+            auto hit_a = icache.take_reuse_for(conv_img_a_ext, imgs_a, 1);
+            check(hit_a.unchanged_tokens == 10 && !hit_a.kv.empty(),
+                  "same image hash and same slot reuses full multimodal KV prefix");
+
+            // Different image hash with IDENTICAL `<|image_pad|>` token IDs: must clamp reuse strictly to start=4!
+            icache.retain(kv(512), 10, {}, conv_img_a, imgs_a, 1);
+            auto clamp_b = icache.take_reuse_for(conv_img_a_ext, imgs_b, 1);
+            check(clamp_b.unchanged_tokens == 4 && !clamp_b.kv.empty(),
+                  "different image hash with equal pad count clamps KV reuse before image start");
+        }
     }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }

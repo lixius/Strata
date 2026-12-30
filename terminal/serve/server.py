@@ -1355,8 +1355,8 @@ class StrataEngine:
         if len(f) >= 16:                                  # #588 (engine 0.1.39+): routed experts read over PCIe
             self.last.update(offloaded=int(f[15]))
         for tok in f[16:]:                                # key=value fields after the positional ones (the prompt's
-            key, eq, value = tok.partition("=")           # first chunk and its streamed expert blobs)
-            if eq and key in ("chunk", "experts_streamed"):
+            key, eq, value = tok.partition("=")           # first chunk, its streamed expert blobs, and direct-slot index)
+            if eq and key in ("chunk", "experts_streamed", "slot"):
                 try:
                     self.last[key] = int(value)
                 except ValueError:
@@ -2204,6 +2204,7 @@ class StrataEngine:
         admission_pending, admission_before = False, None   # the admission's DONE is partial until BADM 0 or BDONE
         yields, solo_again, refused = 0, 0, 0
         solo_leg = None     # Inkling: (the solo leg's prompt, where its tokens begin in `out`, the engine process): slot 0 holds it when this ends
+        direct_solo_leg = None  # STRATA_BATCH_DIRECT_SLOT=1: (prompt, out_start, gen, ckpt_zero) for syncing slot_held on solo GEN/GENI
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
@@ -2231,6 +2232,8 @@ class StrataEngine:
                         if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and prompt[:len(self.slot_prompt[0])] == self.slot_prompt[0]):
                             self.slot_prompt[0] = list(prompt)   # (a later pass, ckpt=0, keeps the first pass's checkpoint: so does this record, #7226)
                         solo_leg = (list(prompt), len(out), self.gen)
+                    elif self.batch:
+                        direct_solo_leg = (list(prompt), len(out), self.gen, " ckpt=0" in keys0)
                     pf = self.pen_from_key(orig_len, len(prompt))
                     head = f"GENI {left}{leg_keys()}{pf} {embeddings}" if embeddings else f"GEN {left}{leg_keys()}{pf}"
                     self._last_done = None                  # (#879: this request's DONE decides below)
@@ -2275,6 +2278,17 @@ class StrataEngine:
                         t = pending.pop(0)
                         out.append(t)
                         yield t
+                    if direct_solo_leg is not None and direct_solo_leg[2] == self.gen:
+                        dslot = (self.last or {}).get("slot") if isinstance(self.last, dict) else None
+                        if isinstance(dslot, int) and 0 <= dslot < len(self.slot_held) and self._yielded is None:
+                            if self._done_finish() == "nonfinite" or direct_solo_leg[3]:
+                                self.slot_held[dslot] = []
+                            elif len(out) > direct_solo_leg[1]:
+                                self.slot_held[dslot] = direct_solo_leg[0] + out[direct_solo_leg[1]:-1]
+                            else:
+                                self.slot_held[dslot] = []
+                            self.slot_used[dslot] = time.time()
+                        direct_solo_leg = None
                     if self._done_finish() == "nonfinite":    # #879 (never promoted to a slot)
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
                     if self._yielded is not None and reserved is not None and self._yielded[0] == reserved:
@@ -2591,6 +2605,16 @@ class StrataEngine:
                 # this generator at its last yield.
                 held[0] = (solo_leg[0] + out[solo_leg[1]:-1]) if len(out) > solo_leg[1] else []
                 used[0] = time.time()
+            if direct_solo_leg is not None and same and direct_solo_leg[2] == self.gen and undrained != "DONE":
+                dslot = (self.last or {}).get("slot") if isinstance(self.last, dict) else None
+                if isinstance(dslot, int) and 0 <= dslot < len(held) and slot != dslot:
+                    if self._done_finish() == "nonfinite" or direct_solo_leg[3]:
+                        held[dslot] = []
+                    elif len(out) > direct_solo_leg[1]:
+                        held[dslot] = direct_solo_leg[0] + out[direct_solo_leg[1]:-1]
+                    else:
+                        held[dslot] = []
+                    used[dslot] = time.time()
             if reserved is not None and same and reserved < len(busy):
                 with self.slot_cv:
                     busy[reserved] = False
@@ -6391,7 +6415,21 @@ class Service:
         key = self._answer_key(content, calls)
         if not key or not reasoning:
             return
-        ctx_tail = self.tok.decode(ids[-160:])
+        # Strip expanded `<|image_pad|>` tokens first so an image attached at the end of a user turn (1K-4K pad tokens)
+        # never pushes the preceding user text out of the 160-token context tail window.
+        pad_id = self._vision_pair[1] if self._vision_pair is not None else None
+        if pad_id is not None:
+            tail_ids = []
+            for tok_id in reversed(ids):
+                if tok_id == pad_id:
+                    continue
+                tail_ids.append(tok_id)
+                if len(tail_ids) >= 160:
+                    break
+            tail_ids.reverse()
+        else:
+            tail_ids = ids[-160:]
+        ctx_tail = self.tok.decode(tail_ids)
         with self._reasoning_lock:
             written = self.recent_reasoning.setdefault(key, [])
             written.append((ctx_tail, reasoning))
@@ -6406,15 +6444,20 @@ class Service:
         with the message this turn follows (#10018)."""
         if not written or before is None:
             return None
-        text = before.get("content")
-        if isinstance(text, list):
-            text = "".join(p.get("text", "") for p in text if isinstance(p, dict) and p.get("type") == "text")
+        raw_content = before.get("content")
+        text = raw_content
+        has_image = False
+        if isinstance(raw_content, list):
+            text = "".join(p.get("text", "") for p in raw_content if isinstance(p, dict) and p.get("type") == "text")
+            has_image = any(isinstance(p, dict) and p.get("type") in ("image", "image_url") for p in raw_content)
         tail = text.strip()[-48:] if isinstance(text, str) else ""
         if not tail:
-            return None
-        for ctx, r in reversed(written):   # only the template's turn markers may follow it
+            if not has_image:
+                return None
+            tail = "<|vision_end|>"
+        for ctx, r in reversed(written):   # only the template's turn markers (and optional vision tags) may follow it
             at = ctx.rfind(tail)
-            if at >= 0 and len(ctx) - at - len(tail) <= 80:
+            if at >= 0 and len(ctx) - at - len(tail) <= (120 if has_image else 80):
                 return r
         return None
 

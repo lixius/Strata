@@ -179,10 +179,30 @@ cmd_bench() {
     OUT_DIR='$REMOTE_ROOT/run/bench_auto'
     mkdir -p \"\$OUT_DIR\"
 
+    stop_bench_arm() {
+      docker exec '$CTR_NAME' pkill -TERM -f '[t]mp_auto_bench\.cfg\.json' 2>/dev/null || true
+      for _ in \$(seq 1 40); do
+        if ! docker exec '$CTR_NAME' pgrep -f '([t]mp_auto_bench\.cfg\.json|build-(714|q4lite-mi50)/[s]trata(\.last_good)?[[:space:]]+--serve|build-vision/bin/[s]trata-vision)' >/dev/null 2>&1; then
+          return 0
+        fi
+        sleep 0.5
+      done
+      docker exec '$CTR_NAME' pkill -TERM -f '(build-(714|q4lite-mi50)/[s]trata(\.last_good)?[[:space:]]+--serve|build-vision/bin/[s]trata-vision)' 2>/dev/null || true
+      for _ in \$(seq 1 10); do
+        if ! docker exec '$CTR_NAME' pgrep -f '([t]mp_auto_bench\.cfg\.json|build-(714|q4lite-mi50)/[s]trata(\.last_good)?[[:space:]]+--serve|build-vision/bin/[s]trata-vision)' >/dev/null 2>&1; then
+          return 0
+        fi
+        sleep 0.5
+      done
+      docker exec '$CTR_NAME' pkill -KILL -f '([t]mp_auto_bench\.cfg\.json|build-(714|q4lite-mi50)/[s]trata(\.last_good)?[[:space:]]+--serve|build-vision/bin/[s]trata-vision)' 2>/dev/null || true
+      sleep 1
+    }
+
     run_one_arm() {
       local tag=\"\$1\"
       local exe=\"\$2\"
       local script=\"\$3\"
+      stop_bench_arm
       python3 - << PY
 import json
 cfg = json.load(open('$REMOTE_ROOT/run/qwen4-35b-prod.cfg.json'))
@@ -205,20 +225,28 @@ cfg.get('env', {}).pop('STRATA_SPILL_POOL_ROOT', None)
 cfg.get('env', {}).pop('STRATA_SPILL_SHARED_POOL', None)
 json.dump(cfg, open('$REMOTE_ROOT/run/tmp_auto_bench.cfg.json', 'w'), indent=2)
 PY
-      rm -f \"\$OUT_DIR/\${tag}.engine.log\"
+      rm -f \"\$OUT_DIR/\${tag}.engine.log\" \"\$OUT_DIR/\${tag}.server.log\"
       docker exec -d -u 1000:1000 -e HOME=/tmp -e PYTHONPATH='$CTR_REPO/terminal' -w '$CTR_REPO' '$CTR_NAME' \
-        /work/Strata/.venv-714/bin/python -m serve.server --engine strata --config /work/run/tmp_auto_bench.cfg.json --host 127.0.0.1 --port 8089 --parallel 1
-      for _ in \$(seq 1 90); do
+        bash -lc '/work/Strata/.venv-714/bin/python -m serve.server --engine strata --config /work/run/tmp_auto_bench.cfg.json --host 127.0.0.1 --port 8089 --parallel 1 > /work/run/bench_auto/'\"\$tag\"'.server.log 2>&1'
+      for _ in \$(seq 1 180); do
         if curl -fsS http://127.0.0.1:8089/health >/dev/null 2>&1; then break; fi
+        if ! docker exec '$CTR_NAME' pgrep -f 'tmp_auto_bench\.cfg\.json' >/dev/null 2>&1; then
+          echo \"[ERR] \${tag} serve.server exited before /health became ready:\" >&2
+          tail -n 40 \"\$OUT_DIR/\${tag}.server.log\" \"\$OUT_DIR/\${tag}.engine.log\" 2>/dev/null >&2 || true
+          exit 1
+        fi
         sleep 1
       done
+      if ! curl -fsS http://127.0.0.1:8089/health >/dev/null; then
+        tail -n 40 \"\$OUT_DIR/\${tag}.server.log\" \"\$OUT_DIR/\${tag}.engine.log\" 2>/dev/null >&2 || true
+        exit 1
+      fi
       if [[ \"\$script\" == *bench_mtp1207_vs_df2.py ]]; then
         python3 \"\$script\" --url http://127.0.0.1:8089 --tag \"\$tag\" --out \"\$OUT_DIR/\${tag}.json\"
       else
         python3 \"\$script\" --url http://127.0.0.1:8089 --tag \"\$tag\"
       fi
-      docker exec '$CTR_NAME' pkill -f 'tmp_auto_bench.cfg.json' || true
-      sleep 2
+      stop_bench_arm
     }
 
     run_pair() {

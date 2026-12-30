@@ -110,9 +110,12 @@ struct ConversationKvReuse {
     // The conversation the image was captured from (the first stage's only): a park reuses it only for the prefix it
     // shares with the conversation then in the main session (a batch slot may have replaced that session's K/V since).
     std::vector<int32_t> ids;
+    // Multimodal image identities of the captured conversation + owning slot (-1 = main session, >= 0 = direct batch slot).
+    std::vector<ConversationImageKey> imgs{};
+    int slot = -1;
     size_t bytes() const {
         size_t n = kv.capacity() * sizeof(ConversationKv) + stages.capacity() * sizeof(ConversationKvReuse) +
-                   ids.capacity() * sizeof(int32_t);
+                   ids.capacity() * sizeof(int32_t) + imgs.capacity() * sizeof(ConversationImageKey);
         for (const auto& layer : kv) n += layer.bytes();
         for (const auto& s : stages) n += s.bytes();
         return n;
@@ -311,11 +314,19 @@ bool conversation_rewritten_tail_held(const E& e, const std::vector<int32_t>& id
                                       const std::vector<ConversationCheckpoint>& checks) {
     const size_t n = e.live.ids.size();
     if (n == 0) return false;
-    for (const auto& c : e.checkpoints) if (c.pinned) return false;
+    size_t deepest_len = 0;
+    for (const auto& c : e.checkpoints) {
+        if (c.pinned) return false;
+        deepest_len = std::max(deepest_len, c.ids.size());
+    }
+    if (deepest_len == 0) return false;
     const size_t lim = std::min(n, ids.size());
     size_t l = 0;
     while (l < lim && e.live.ids[l] == ids[l]) ++l;
-    if (n - l > n / 4) return false;
+    // `ids` must agree through `e`'s deepest checkpoint (`turn_at`), diverging only inside the reply generated after it.
+    // A sibling conversation that merely shares a long system-prompt root checkpoint (`l < deepest_len`, e.g. 16K system
+    // prompt + 2K chat where `n - l <= n / 4`) branches before `e`'s turn boundary and must never drop `e` as superseded.
+    if (l < deepest_len || n - l > n / 4) return false;
     const ConversationCheckpoint* p = nullptr;
     for (const auto& c : e.checkpoints) {
         if (c.ids.empty() || c.ids.size() > l || (p && c.ids.size() <= p->ids.size())) continue;
@@ -381,27 +392,44 @@ public:
     // `stage_kv`: with a layer split, the later stages' restored K/V (one per stage), retained with the first's.
     // `ids`: the conversation the K/V belongs to (take_reuse_for refuses it for any other; none: never reused).
     void retain(std::vector<ConversationKv>&& kv, int64_t tokens,
-                std::vector<std::vector<ConversationKv>>&& stage_kv = {}, std::vector<int32_t> ids = {}) {
+                std::vector<std::vector<ConversationKv>>&& stage_kv = {}, std::vector<int32_t> ids = {},
+                std::vector<ConversationImageKey> imgs = {}, int slot = -1) {
         reuse_ = {};
-        ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, std::move(ids)};
+        ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, std::move(ids), std::move(imgs), slot};
         for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}, {}});
         if (enabled() && candidate.bytes() <= budget_ - bytes_) reuse_ = std::move(candidate);
     }
-    void limit_reuse(int64_t first_dirty) {
+    int reuse_slot() const { return reuse_.kv.empty() ? -2 : reuse_.slot; }
+    void limit_reuse(int64_t first_dirty, int slot = -1) {
+        if (reuse_.kv.empty() || reuse_.slot != slot) return;
         reuse_.unchanged_tokens = std::min(reuse_.unchanged_tokens, first_dirty);
         for (auto& s : reuse_.stages) s.unchanged_tokens = std::min(s.unchanged_tokens, first_dirty);
         if (reuse_.unchanged_tokens <= 0) reuse_ = {};
     }
     ConversationKvReuse take_reuse() { return std::exchange(reuse_, {}); }
     // The retained K/V for parking `live`: limited to the prefix `live` shares with the conversation it was captured
-    // from, and nothing when they share none.  Without this a park after a batch slot gave its conversation back to the
-    // main session wrote the RESTORED conversation's K/V into the new one's image (#1503, a cross-conversation leak).
+    // from (both token IDs and multimodal image keys), and nothing when they share none or belong to another slot.
+    // Without this a park after a batch slot gave its conversation back to the main session wrote the RESTORED
+    // conversation's K/V into the new one's image (#1503, a cross-conversation leak).
     template<class Token>
-    ConversationKvReuse take_reuse_for(const std::vector<Token>& live) {
+    ConversationKvReuse take_reuse_for(const std::vector<Token>& live,
+                                       const std::vector<ConversationImageKey>& live_imgs = {},
+                                       int slot = -1) {
+        if (reuse_.slot != slot) return {};
         ConversationKvReuse r = std::exchange(reuse_, {});
         const int64_t n = std::min<int64_t>((int64_t) r.ids.size(), (int64_t) live.size());
         int64_t same = 0;
         while (same < n && (int64_t) r.ids[(size_t) same] == (int64_t) live[(size_t) same]) ++same;
+        size_t ir = 0, il = 0;
+        while (true) {
+            const bool hr = ir < r.imgs.size() && r.imgs[ir].start < same;
+            const bool hl = il < live_imgs.size() && live_imgs[il].start < same;
+            if (!hr && !hl) break;
+            if (hr && hl && r.imgs[ir] == live_imgs[il]) { ++ir; ++il; continue; }
+            const int64_t cut = std::min(hr ? r.imgs[ir].start : same, hl ? live_imgs[il].start : same);
+            same = std::min(same, std::max<int64_t>(0, cut));
+            break;
+        }
         r.unchanged_tokens = std::min(r.unchanged_tokens, same);
         for (auto& st : r.stages) st.unchanged_tokens = std::min(st.unchanged_tokens, same);
         if (r.unchanged_tokens <= 0) return {};
@@ -409,11 +437,18 @@ public:
     }
     size_t retained_bytes() const { return reuse_.bytes(); }
     int64_t retained_tokens() const { return reuse_.kv.empty() ? 0 : reuse_.unchanged_tokens; }
-    // take_reuse_for can use a positive prefix exactly when the first tokens match.
+    // take_reuse_for can use a positive prefix exactly when the owning slot and first tokens/images match.
     template<class Token>
-    bool has_reuse_for(const std::vector<Token>& live) const {
-        return retained_tokens() > 0 && !reuse_.ids.empty() && !live.empty() &&
-               (int64_t) reuse_.ids.front() == (int64_t) live.front();
+    bool has_reuse_for(const std::vector<Token>& live,
+                       const std::vector<ConversationImageKey>& live_imgs = {},
+                       int slot = -1) const {
+        if (retained_tokens() <= 0 || reuse_.slot != slot || reuse_.ids.empty() || live.empty() ||
+            (int64_t) reuse_.ids.front() != (int64_t) live.front())
+            return false;
+        const bool r0 = !reuse_.imgs.empty() && reuse_.imgs.front().start == 0;
+        const bool l0 = !live_imgs.empty() && live_imgs.front().start == 0;
+        if (r0 || l0) return r0 && l0 && reuse_.imgs.front() == live_imgs.front();
+        return true;
     }
     bool can_fit(size_t incoming, size_t held = 0) const {
         return enabled() && held <= budget_ && incoming <= budget_ - held &&

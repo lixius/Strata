@@ -14669,8 +14669,9 @@ int main(int argc, char** argv) {
             std::vector<strata::core::SessionState*> stage_sessions;   ///< the later stages', in stage order (stages[k]->dev)
             const strata::core::QsaState* draft0;         ///< the draft layer's K/V saved with stage 0's image (or none)
             const strata::core::QsaState* draft_last;     ///< ... with the last stage's image (a split: the drafter's GPU)
-            bool with_reuse;                              ///< the retained K/V describes this source (the main session's)
+            bool with_reuse;                              ///< the retained K/V describes this source (the main session's or direct slot's)
             std::string what;                             ///< the log's words after the token count ("", " from slot 1")
+            int slot = -1;                                ///< owning slot index for retained K/V matching (-1 = main session)
 #if defined(STRATA_HAVE_DFLASH2)
             strata::core::Dflash2Drafter* df2_src = nullptr;   ///< DFlash2 drafter to export compact ring tail from (or none)
 #endif
@@ -14783,9 +14784,9 @@ int main(int argc, char** argv) {
             } merge_back{cs, checks, n_st > 0};
             const strata::core::ConversationView view{src.ids, src.imgs, n_st > 0 ? cs.stage0 : checks, src.cvec};
             const int64_t retained_n = src.with_reuse ? conversations.retained_tokens() : 0;
-            // a batch slot's image carries no retained K/V (it describes the main session's conversation), and the
+            // a batch slot's image carries retained K/V only when it owns that retained snapshot (`src.slot`), and the
             // main session's stays retained for its own park
-            auto reuse = src.with_reuse ? conversations.take_reuse_for(src.ids)   // never another conversation's K/V
+            auto reuse = src.with_reuse ? conversations.take_reuse_for(src.ids, src.imgs, src.slot)   // never another conversation's K/V
                                         : strata::core::ConversationKvReuse{};
             if (retained_n > 0 && reuse.unchanged_tokens < retained_n)
                 std::fprintf(stderr, "strata serve: conversation cache: retained K/V reused for %lld of its %lld tokens "
@@ -14934,7 +14935,7 @@ int main(int argc, char** argv) {
                         storage.push_back(std::move(c));
                     }
                 std::vector<ConvCheckpoint> moved;   // STRATA_PARK_ASYNC: the ones this request drops (view: the rest)
-                if (park_drops && n_st == 0 && src.with_reuse) {   // (the main session's checkpoints only, not an idle slot's)
+                if (park_drops && n_st == 0 && src.with_reuse && src.slot < 0) {   // (the main session's checkpoints only, not an idle slot's)
                     size_t w = 0;
                     for (size_t i = 0; i < checks.size(); ++i) {
                         if (park_drops(static_cast<const ConvCheckpoint&>(checks[i]))) { moved.push_back(std::move(checks[i])); continue; }
@@ -17418,9 +17419,10 @@ int main(int argc, char** argv) {
             std::vector<int32_t> ids;
             int64_t reply0 = 0;            ///< the index in `ids` where its penalty window starts (the last prompt token; 0 with STRATA_PENALTY_PROMPT=1)
             int pen_n = 0;                 ///< its request's penalty window (penalty_last_n) when it has a repeat / frequency / presence penalty, else 0
-            bool cached = false;           ///< idle, and its sessions still hold `ids`
+            bool cached = false;           ///< idle, and its sessions still hold `ids` (or `checks` after a mid-read cancel)
             bool cvec = true;              ///< the control vector setting `ids` were read with
-            bool img = false;              ///< the conversation has pictures (never reused from the slot)
+            bool img = false;              ///< the conversation has pictures
+            std::vector<ImgKey> imgs;      ///< image keys (#2228) below `ids.size()` when `STRATA_SLOT_IMG_CACHE` is on
             // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's
             // header): a client's next turn renders the history again WITHOUT this reply's thinking, so it matches
             // the slot's tokens only up to there - the slot's K/V up to it plus this state continue from it
@@ -17449,6 +17451,11 @@ int main(int argc, char** argv) {
             double rd_ms = 0.0;
         };
         std::vector<BSlot> bs((size_t) std::max(o.batch, 0));
+        const bool slot_img_cache = strata::program::batch_direct_slot::slot_image_cache_enabled(
+            std::getenv("STRATA_SLOT_IMG_CACHE"));
+        auto slot_cacheable = [&](const BSlot& sl) {
+            return o.prompt_cache > 0 && !sl.tainted && (slot_img_cache || !sl.img);
+        };
         // STRATA_BATCH_DF2_DEFER=0: every round drafts for every slot, spare rows or not (the first measurement's behaviour, for the A/B)
         // STRATA_BATCH_DF2_FIXED=1 (default on gfx906): keep a fixed per-slot draft count per active slot set (disables per-window confidence truncation & tail shrinking so 1 HIP graph serves steady-state)
         // STRATA_BATCH_DF2_CONF=P (default: 0 when FIXED=1, else --draft-conf / 0.35): stop a slot's draft rows where cumulative selector probability falls below P
@@ -17749,7 +17756,8 @@ int main(int argc, char** argv) {
                 e = "batch slot transfer: source token prefix shorter than transfer length";
                 return false;
             }
-            conversations.take_reuse();
+            if (!slot_img_cache || conversations.reuse_slot() == dst_b)
+                conversations.take_reuse();
             if (at != nullptr && at->stage_parts.size() != stages.size()) { e = "a checkpoint without its stage parts"; return false; }
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
                 strata::core::SessionState& from = *bslot_ss[k][(size_t) src_b];
@@ -17843,7 +17851,7 @@ int main(int argc, char** argv) {
             BSlot& sl = bs[(size_t) b];
 #if defined(STRATA_HAVE_DFLASH2)
             // Always preserve the idle slot's DFlash2 ring log in df2's stash before any early return or overwrite.
-            if (batch_df2 && !sl.active && sl.cached && !sl.img && !sl.ids.empty()) {
+            if (batch_df2 && !sl.active && sl.cached && (slot_img_cache || !sl.img) && !sl.ids.empty()) {
                 auto& sd = *slot_df2[(size_t) b];
                 if (sd.has_deferred()) {
                     std::string df2_ign;
@@ -17853,14 +17861,16 @@ int main(int argc, char** argv) {
                 df2.stash_lineage_from(sd);
             }
 #endif
-            if (!conversations.enabled() || sl.active || !sl.cached || sl.img || sl.ids.empty()) return;
+            if (!conversations.enabled() || sl.active || !sl.cached || (!slot_img_cache && sl.img) || sl.ids.empty()) return;
+            static const std::vector<ImgKey> no_imgs;
+            const std::vector<ImgKey>& sl_imgs = slot_img_cache ? sl.imgs : no_imgs;
             auto prefix_of = [&](const std::vector<int32_t>& whole) {
                 return whole.size() >= sl.ids.size() && std::equal(sl.ids.begin(), sl.ids.end(), whole.begin());
             };
             const bool in_main = live_ok && cvec_cached == sl.cvec && prefix_of(live) &&
-                                 imgs_below(live_imgs, (int64_t) sl.ids.size()).empty();
-            if (in_main || conversations.holds(sl.ids, {}, sl.cvec)) return;
-            if (conversations.supersedes_richer(sl.ids, {}, sl.checks, sl.cvec)) {
+                                 imgs_below(live_imgs, (int64_t) sl.ids.size()) == sl_imgs;
+            if (in_main || conversations.holds(sl.ids, sl_imgs, sl.cvec)) return;
+            if (conversations.supersedes_richer(sl.ids, sl_imgs, sl.checks, sl.cvec)) {
                 // its park would drop (as superseded) the main session's copy of this conversation, and with it the checkpoints the slot
                 // does not hold - an agent's system-prompt root that the next requests borrow (#4420, as 0.2.6 did: the slot is overwritten)
                 std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (a parked copy of its "
@@ -17894,11 +17904,11 @@ int main(int argc, char** argv) {
                 return;
             }
             const size_t n_st = stages.size();
-            static const std::vector<ImgKey> no_imgs;
-            ParkSource src{sl.ids, no_imgs, sl.checks, sl.cvec, *bslot_ss[0][(size_t) b], {},
+            const bool use_slot_reuse = slot_img_cache && batch_direct_slot && conversations.reuse_slot() == b;
+            ParkSource src{sl.ids, sl_imgs, sl.checks, sl.cvec, *bslot_ss[0][(size_t) b], {},
                            (n_st > 0 && !mtp_first) || !batch_mtp || batch_df2 ? nullptr : &slot_mtp[(size_t) b]->kv_state(),
-                           batch_mtp && !batch_df2 && !mtp_first && n_st > 0 ? &slot_mtp[(size_t) b]->kv_state() : nullptr, false,
-                           " from slot " + std::to_string(b)};
+                           batch_mtp && !batch_df2 && !mtp_first && n_st > 0 ? &slot_mtp[(size_t) b]->kv_state() : nullptr,
+                           use_slot_reuse, " from slot " + std::to_string(b), b};
 #if defined(STRATA_HAVE_DFLASH2)
             src.df2_src = batch_df2 ? slot_df2[(size_t) b].get() : nullptr;
 #endif
@@ -18180,7 +18190,7 @@ int main(int argc, char** argv) {
                                          (long long) sl.df2_bypass.total_probe_hits, (long long) sl.df2_bypass.total_entries,
                                          (long long) sl.produced);
                         sl.active = false;
-                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        sl.cached = slot_cacheable(sl);
                         break;
                     }
                     sl.x = y;
@@ -18831,7 +18841,7 @@ int main(int argc, char** argv) {
                     sl.draft_ready = false;
                     // a cache again (#857), as on the pipelined path without drafts: final once its commits have run
                     // (pmtp_settle, before anything reads the slot's sessions)
-                    sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                    sl.cached = slot_cacheable(sl);
                     blk.ended = true;
                 };
                 if (blk.rd) {
@@ -19057,7 +19067,7 @@ int main(int argc, char** argv) {
                         // a pipelined slot is a cache again (#857: a request left alone in its slot goes back to the solo path with its
                         // drafts): its state is final once its last window has left the last stage.  A later group window whose pad
                         // row writes this slot clears the flag (below, where the group starts), so a stale state is never reused
-                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        sl.cached = slot_cacheable(sl);
                     } else {
                         sl.x = y;
                         sl.p += 1;
@@ -19996,6 +20006,20 @@ int main(int argc, char** argv) {
                             (long long) max_new, (long long) o.max_context);
                 continue;
             }
+            // CUDA/HIP shares one per-device M-RoPE table `d_mrope` across batch rows.
+            // If any slot is actively decoding while either this request carries images (`geni`), `d_mrope`
+            // holds a non-identity image table (`!mrope_identity`), or an active slot holds images, finish
+            // the in-flight batch decode before rewriting `d_mrope` so no active slot's rotary positions shift.
+            if (slot_img_cache && (batch_on() || (piped && pipe_inflight()))) {
+                bool active_has_img = false;
+                for (const BSlot& sl : bs)
+                    if (sl.active && sl.img) { active_has_img = true; break; }
+                if (geni || !mrope_identity || active_has_img) {
+                    while (batch_on() || (piped && pipe_inflight())) {
+                        if (!(piped ? pump(true) : batch_step())) return 1;
+                    }
+                }
+            }
             if (geni || !mrope_identity) {
                 // positions for every cell this request can reach; the identity again for a text request
                 std::string ve;
@@ -20249,6 +20273,8 @@ int main(int argc, char** argv) {
                     } else if (sl.cached) {
                         sl.cached = false;
                         sl.partial = false;
+                        sl.img = false;
+                        sl.imgs.clear();
                         sl.checks.clear();
                         ++n_slots;
                     }
@@ -20299,7 +20325,7 @@ int main(int argc, char** argv) {
             ConvCheckpoint::PromptPlan resume_plan;
             int64_t resume_plan_at = -1, resume_plan_end = -1;   // where it goes on, and the segment end it needs
             const ConvCheckpoint* slot_ck = nullptr;   // the slot's checkpoint the prompt continues from (else its end)
-            if (o.prompt_cache > 0 && req_imgs.empty())
+            if (o.prompt_cache > 0 && (slot_img_cache || req_imgs.empty()))
                 for (int b = 0; b < (int) bs.size(); ++b) {
                     const BSlot& sl = bs[(size_t) b];
                     const bool idle_source = !sl.active && sl.cached;
@@ -20308,7 +20334,9 @@ int main(int argc, char** argv) {
                     const bool active_source = sl.active && !sl.tainted && slot_ckpt_move_env() &&
                                                (!use_mtp || batch_mtp || admit_slot >= 0);
                     if (sl.cvec != want_cvec || !(idle_source || active_source)) continue;
-                    if (idle_source && (int64_t) sl.ids.size() > std::max(resume, slot_tokens) && starts_with(sl.ids, {})) {
+                    static const std::vector<ImgKey> no_slot_imgs;
+                    const std::vector<ImgKey>& sl_imgs = slot_img_cache ? sl.imgs : no_slot_imgs;
+                    if (idle_source && (int64_t) sl.ids.size() > std::max(resume, slot_tokens) && starts_with(sl.ids, sl_imgs)) {
                         slot_source = b;
                         slot_tokens = (int64_t) sl.ids.size();
                         slot_ck = nullptr;
@@ -20344,6 +20372,14 @@ int main(int argc, char** argv) {
                 };
                 if (live_ok) consider(live, live_imgs);
                 for (const ConvCheckpoint& c : checks) consider(c.ids, c.imgs);
+                if (slot_img_cache) {
+                    for (const BSlot& sl : bs) {
+                        if (!sl.active && sl.cached && sl.cvec == want_cvec) {
+                            consider(sl.ids, sl.imgs);
+                            for (const ConvCheckpoint& c : sl.checks) consider(c.ids, c.imgs);
+                        }
+                    }
+                }
                 if (deep_imgs != nullptr) {
                     const std::vector<ImgKey> now = imgs_below(req_imgs, deep);
                     size_t k = 0;
@@ -20899,18 +20935,64 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 if (iplan.park_target_before_write) {
-                    if (borrow) conversations.guard(parked.serial);
-                    park_slot(direct_slot);
-                    if (borrow) {
-                        const bool blocked = conversations.guard_blocked();
-                        conversations.unguard();
-                        if (blocked) {
-                            std::fprintf(stderr, "strata serve: conversation cache: no room beside the parked conversation "
-                                                 "this request starts with; taking it instead of borrowing\n");
-                            borrow = false;
-                            if (const size_t at = conversations.index_of(parked.serial); at != SIZE_MAX)
-                                incoming.emplace(conversations.take(at));
-                            park_slot(direct_slot);
+                    bool do_park_slot = true;
+                    if (slot_img_cache &&
+                        iplan.action == strata::program::batch_direct_slot::IngressAction::CheckpointSlotInPlace &&
+                        slot_ck != nullptr) {
+                        const BSlot& dsl_out = bs[(size_t) direct_slot];
+                        const bool slot_pin_sib = req_pin > 0 && req_ckpt && o.prompt_cache >= 3 &&
+                                                  slot_tokens == req_pin && slot_ck->pinned;
+                        bool slot_reply_rep = false;
+                        if (!slot_pin_sib && slot_tokens > 0 && !dsl_out.ids.empty()) {
+                            std::vector<int64_t> slot_pictures;
+                            for (const ImgKey& k : dsl_out.imgs) slot_pictures.push_back((int64_t) k.start);
+                            if (starts_with(slot_ck->ids, slot_ck->imgs) &&
+                                strata::program::live_tail_is_replaced_reply(dsl_out.ids, ids, slot_tokens,
+                                                                             o.turn_token, slot_pictures)) {
+                                slot_reply_rep = true;
+                                std::fprintf(stderr, "strata serve: conversation cache: the reply this request replaces is not parked (%lld "
+                                                     "tokens past the turn checkpoint at %lld)\n",
+                                             (long long) ((int64_t) dsl_out.ids.size() - slot_tokens),
+                                             (long long) slot_tokens);
+                            }
+                        }
+                        const bool slot_rewind_skip =
+                            !slot_pin_sib && !slot_reply_rep && o.conversation_cache_rewind_keep > 0 &&
+                            slot_tokens > 0 && !dsl_out.ids.empty() && req_imgs.empty() &&
+                            strata::program::conv_cache::rewind_keep(dsl_out.ids.data(), (int64_t) dsl_out.ids.size(),
+                                                                     ids.data(), slot_tokens,
+                                                                     o.conversation_cache_rewind_keep);
+                        if (slot_rewind_skip)
+                            std::fprintf(stderr,
+                                         "strata serve: conversation cache: park not needed (the rewind keeps %lld of %lld tokens "
+                                         "live; %lld past the resume point are not kept)\n",
+                                         (long long) slot_tokens, (long long) dsl_out.ids.size(),
+                                         (long long) (dsl_out.ids.size() - (size_t) slot_tokens));
+                        const size_t slot_park_held =
+                            (o.conversation_cache_park_gain > 0 && !dsl_out.ids.empty())
+                                ? conversations.parked_prefix_tokens(dsl_out.ids, dsl_out.imgs, dsl_out.checks,
+                                                                     dsl_out.cvec)
+                                : 0;
+                        const bool slot_park_worth =
+                            o.conversation_cache_park_gain <= 0 || slot_park_held == 0 ||
+                            (int64_t) dsl_out.ids.size() >= (int64_t) slot_park_held + o.conversation_cache_park_gain;
+                        if (slot_pin_sib || slot_reply_rep || slot_rewind_skip || !slot_park_worth)
+                            do_park_slot = false;
+                    }
+                    if (do_park_slot) {
+                        if (borrow) conversations.guard(parked.serial);
+                        park_slot(direct_slot);
+                        if (borrow) {
+                            const bool blocked = conversations.guard_blocked();
+                            conversations.unguard();
+                            if (blocked) {
+                                std::fprintf(stderr, "strata serve: conversation cache: no room beside the parked conversation "
+                                                     "this request starts with; taking it instead of borrowing\n");
+                                borrow = false;
+                                if (const size_t at = conversations.index_of(parked.serial); at != SIZE_MAX)
+                                    incoming.emplace(conversations.take(at));
+                                park_slot(direct_slot);
+                            }
                         }
                     }
                 }
@@ -20957,7 +21039,9 @@ int main(int argc, char** argv) {
                     checks = std::move(dsl.checks);
                     dsl.checks.clear();
                     live = dsl.ids;
-                    live_imgs.clear();
+                    live_imgs = slot_img_cache ? std::move(dsl.imgs) : std::vector<ImgKey>{};
+                    dsl.imgs.clear();
+                    dsl.img = false;
                     cvec_cached = dsl.cvec;
                     dsl.cached = false;
                     resume = slot_tokens;
@@ -20970,6 +21054,7 @@ int main(int argc, char** argv) {
                     BSlot& dsl = bs[(size_t) direct_slot];
                     const int64_t ck_len = (int64_t) slot_ck->ids.size();
                     const std::vector<int32_t> copied_back = slot_ck->ids;
+                    const std::vector<ImgKey> copied_imgs = slot_img_cache ? slot_ck->imgs : std::vector<ImgKey>{};
 #if defined(STRATA_HAVE_DFLASH2)
                     if (batch_df2) {
                         auto& sd = *slot_df2[(size_t) direct_slot];
@@ -20988,7 +21073,9 @@ int main(int argc, char** argv) {
 #endif
                     checks.clear();
                     for (ConvCheckpoint& c : dsl.checks) {
-                        if (c.imgs.empty() && c.ids.size() <= copied_back.size() &&
+                        const bool ck_img_ok = slot_img_cache ? (imgs_below(copied_imgs, (int64_t) c.ids.size()) == c.imgs)
+                                                              : c.imgs.empty();
+                        if (ck_img_ok && c.ids.size() <= copied_back.size() &&
                             std::equal(c.ids.begin(), c.ids.end(), copied_back.begin())) {
                             checks.push_back(std::move(c));
                         } else if (ckpt_pool.on()) {
@@ -20996,10 +21083,12 @@ int main(int argc, char** argv) {
                         }
                     }
                     dsl.checks.clear();
+                    dsl.imgs.clear();
+                    dsl.img = false;
                     cvec_cached = dsl.cvec;
                     dsl.cached = false;
                     live = copied_back;
-                    live_imgs.clear();
+                    live_imgs = copied_imgs;
                     resume = ck_len;
                     from_live = false;   // checkpoint_restore below mounts the checkpoint into active_ss(k)
                     slot_source = -1;
@@ -21007,6 +21096,8 @@ int main(int argc, char** argv) {
                                  direct_slot, (long long) ck_len);
                 } else if (iplan.action == IA::CopyFromOtherSlot) {
                     bs[(size_t) direct_slot].cached = false;
+                    bs[(size_t) direct_slot].imgs.clear();
+                    bs[(size_t) direct_slot].img = false;
                     if (ckpt_pool.on())
                         for (ConvCheckpoint& c : bs[(size_t) direct_slot].checks) ckpt_pool.give(std::move(c));
                     bs[(size_t) direct_slot].checks.clear();
@@ -21023,17 +21114,27 @@ int main(int argc, char** argv) {
                     } else {
                         checks.clear();
                         const std::vector<int32_t> copied_back = slot_ck != nullptr ? slot_ck->ids : bs[(size_t) slot_source].ids;
-                        if (slot_ck != nullptr) checks.push_back(*slot_ck);
+                        const std::vector<ImgKey> copied_imgs =
+                            slot_img_cache ? (slot_ck != nullptr ? slot_ck->imgs : bs[(size_t) slot_source].imgs)
+                                           : std::vector<ImgKey>{};
+                        if (slot_ck != nullptr) {
+                            checks.push_back(*slot_ck);
+                            checks.back().used = ++check_clock;
+                        }
                         try {
-                            for (const ConvCheckpoint& c : bs[(size_t) slot_source].checks)
-                                if (&c != slot_ck && c.imgs.empty() && c.ids.size() <= copied_back.size() &&
+                            for (const ConvCheckpoint& c : bs[(size_t) slot_source].checks) {
+                                const bool ck_img_ok = slot_img_cache
+                                    ? (imgs_below(copied_imgs, (int64_t) c.ids.size()) == c.imgs)
+                                    : c.imgs.empty();
+                                if (&c != slot_ck && ck_img_ok && c.ids.size() <= copied_back.size() &&
                                     std::equal(c.ids.begin(), c.ids.end(), copied_back.begin()))
                                     checks.push_back(c);
+                            }
                         } catch (const std::bad_alloc&) {
                             std::fprintf(stderr, "strata batch: slot %d: shorter checkpoints skipped (out of memory)\n", slot_source);
                         }
                         live = copied_back;
-                        live_imgs.clear();
+                        live_imgs = copied_imgs;
                         cvec_cached = bs[(size_t) slot_source].cvec;
                         resume = slot_tokens;
                         from_live = true;
@@ -21046,6 +21147,8 @@ int main(int argc, char** argv) {
                 } else {
                     // RestoreParked, BorrowParked, or ZeroFresh: invalidate outgoing slot cache before writing.
                     bs[(size_t) direct_slot].cached = false;
+                    bs[(size_t) direct_slot].imgs.clear();
+                    bs[(size_t) direct_slot].img = false;
                     if (ckpt_pool.on())
                         for (ConvCheckpoint& c : bs[(size_t) direct_slot].checks) ckpt_pool.give(std::move(c));
                     bs[(size_t) direct_slot].checks.clear();
@@ -21088,8 +21191,14 @@ int main(int argc, char** argv) {
                     // a shorter checkpoint comes along only when it is a prefix of the tokens copied back (text only):
                     // its cells are then the ones the main session holds
                     const std::vector<int32_t> copied_back = slot_ck != nullptr ? slot_ck->ids : bs[(size_t) slot_source].ids;
+                    const std::vector<ImgKey> copied_imgs =
+                        slot_img_cache ? (slot_ck != nullptr ? slot_ck->imgs : bs[(size_t) slot_source].imgs)
+                                       : std::vector<ImgKey>{};
                     auto prefix_of_copied = [&](const ConvCheckpoint& c) {
-                        return c.imgs.empty() && c.ids.size() <= copied_back.size() &&
+                        const bool ck_img_ok = slot_img_cache
+                            ? (imgs_below(copied_imgs, (int64_t) c.ids.size()) == c.imgs)
+                            : c.imgs.empty();
+                        return ck_img_ok && c.ids.size() <= copied_back.size() &&
                                std::equal(c.ids.begin(), c.ids.end(), copied_back.begin());
                     };
                     // the one continued from first, exactly as before this change (its copy is the one the request needs)
@@ -21131,7 +21240,8 @@ int main(int argc, char** argv) {
                     } else {
                         live = bs[(size_t) slot_source].ids;
                     }
-                    live_imgs.clear();
+                    live_imgs = copied_imgs;
+                    cvec_cached = bs[(size_t) slot_source].cvec;
                     resume = slot_tokens;
                     from_live = true;
                     std::fprintf(stderr, "strata batch: slot %d gave back %lld tokens of this conversation (%s) in "
@@ -21244,7 +21354,8 @@ int main(int argc, char** argv) {
                 if (!swapped_parked && std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
                     std::vector<std::vector<strata::core::ConversationKv>> stage_kv;   // every stage's, for its next park
                     for (auto& si : incoming->stage_images) stage_kv.push_back(std::move(si.kv));
-                    conversations.retain(std::move(incoming->kv), int64_t(live.size()), std::move(stage_kv), live);
+                    conversations.retain(std::move(incoming->kv), int64_t(live.size()), std::move(stage_kv), live,
+                                         live_imgs, batch_direct_slot ? direct_slot : -1);
                 }
                 if (!incoming->df2_ring.empty()) {
                     restored_df2_ring = std::move(incoming->df2_ring);
@@ -21423,7 +21534,7 @@ int main(int argc, char** argv) {
                                  std::chrono::duration<double, std::milli>(Clock::now() - room_t0).count());
                 }
             }
-            conversations.limit_reuse(read_from);
+            conversations.limit_reuse(read_from, batch_direct_slot ? direct_slot : -1);
             pp_total = n;
             pp_from = read_from;
             pp_reached = read_from;
@@ -25403,22 +25514,26 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata follow: %lld rows on the forced text, %lld of their picks were the forced token (%.2f%%)\n",
                              (long long) fol_rows, (long long) fol_same, 100.0 * (double) fol_same / (double) fol_rows);
             if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
+            char direct_slot_txt[32] = "";
+            if (batch_direct_slot && direct_slot >= 0 && admit_slot < 0)
+                std::snprintf(direct_slot_txt, sizeof(direct_slot_txt), " slot=%d", direct_slot);
             std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
-                        "experts_streamed=%lld\n",
+                        "experts_streamed=%lld%s\n",
                         (long long) produced_n,
                         (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
                         (long long) resume, (long long) req_hits, (long long) req_look,
                         (long long) (src.ram_reads() - ram0), (long long) (src.file_reads() - files0),
                         (double) (src.file_read_bytes() - file_bytes0) / 1e6, (long long) read_n,
                         (long long) req_offload, chain_txt, (long long) req_chunk,
-                        (long long) (sp.chain_experts_streamed() - streamed0));
+                        (long long) (sp.chain_experts_streamed() - streamed0), direct_slot_txt);
             std::fflush(stdout);
+            size_t logged_checks_n = checks.size();
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;
                 const auto eplan = strata::program::batch_direct_slot::plan_egress(
                     batch_direct_slot, true, cont, cancelled, nf_hit, o.prompt_cache > 0, req_ckpt != 0,
-                    !live_imgs.empty());
+                    !live_imgs.empty(), slot_img_cache);
                 const auto tc0 = Clock::now();
                 if (cont && !eplan.skip_park_slot) park_slot(admit_slot);   // the conversation the slot holds, before this one overwrites it
                 // Under batch_direct_slot, copy_to_slot skips the SessionState copy (0 copy) while still syncing
@@ -25508,13 +25623,20 @@ int main(int argc, char** argv) {
                         sl.rounds = 0;
                     }
                     sl.cvec = cvec_cached;
-                    sl.img = !live_imgs.empty();   // pictures: not matched again by tokens alone, so not cached
+                    sl.img = !live_imgs.empty();
+                    if (slot_img_cache) sl.imgs = live_imgs;
+                    const bool carry_slot_cks = slot_img_cache || !sl.img;
+                    auto ck_prefixes_live = [&](const ConvCheckpoint& c) {
+                        if (c.ids.size() >= live.size() || !std::equal(c.ids.begin(), c.ids.end(), live.begin()))
+                            return false;
+                        return slot_img_cache ? (imgs_below(live_imgs, (int64_t) c.ids.size()) == c.imgs)
+                                              : c.imgs.empty();
+                    };
                     ConvCheckpoint* best = nullptr;
                     size_t best_at = 0;   // its place in `checks` (STRATA_SLOT_CKPT_MOVE)
                     for (size_t i = 0; i < checks.size(); ++i) {
                         ConvCheckpoint& c = checks[i];
-                        if (c.ids.size() < live.size() && (best == nullptr || c.ids.size() > best->ids.size()) &&
-                            std::equal(c.ids.begin(), c.ids.end(), live.begin())) {
+                        if ((best == nullptr || c.ids.size() > best->ids.size()) && ck_prefixes_live(c)) {
                             best = &c;
                             best_at = i;
                         }
@@ -25523,14 +25645,13 @@ int main(int argc, char** argv) {
                     // STRATA_SLOT_CKPT_MOVE: the checkpoint this request mounted from another slot (that slot keeps it)
                     if (lent_slot >= 0 && lent_slot != admit_slot && (best == nullptr || (int64_t) best->ids.size() < resume))
                         for (ConvCheckpoint& c : bs[(size_t) lent_slot].checks)
-                            if ((int64_t) c.ids.size() == resume && c.ids.size() < live.size() &&
-                                std::equal(c.ids.begin(), c.ids.end(), live.begin())) {
+                            if ((int64_t) c.ids.size() == resume && ck_prefixes_live(c)) {
                                 best = &c;
                                 best_lent = true;
                             }
                     // STRATA_SLOT_CKPT_MOVE: this request's own turn checkpoint (or the one it moved out of this slot)
                     // moves into the slot; a pinned prefix, a root and any other the chain shares are copied as before
-                    const bool move_best = slot_ckpt_move_env() && best != nullptr && !best_lent && !sl.img &&
+                    const bool move_best = slot_ckpt_move_env() && best != nullptr && !best_lent && carry_slot_cks &&
                                            !best->pinned && ((turn_at > 0 && (int64_t) best->ids.size() == turn_at) ||
                                             (int64_t) best->ids.size() == moved_in);
                     const auto tc3 = Clock::now();
@@ -25559,7 +25680,7 @@ int main(int argc, char** argv) {
                             sl.checks.push_back(src_c);
                         }
                     };
-                    if (!sl.img) {
+                    if (carry_slot_cks) {
                         // #6533: carry every checkpoint that prefixes this conversation (not only the longest) so a
                         // branching follow-up that diverges before the final turn can still resume from an earlier
                         // message-boundary or root checkpoint held by the slot.
@@ -25567,7 +25688,7 @@ int main(int argc, char** argv) {
                             if (best != nullptr && !best_lent && i == best_at) continue;
                             ConvCheckpoint& c = checks[i];
                             if (best != nullptr && c.ids.size() == best->ids.size()) continue;
-                            if (c.ids.size() < live.size() && std::equal(c.ids.begin(), c.ids.end(), live.begin()))
+                            if (ck_prefixes_live(c))
                                 push_ckpt_copy(c);
                         }
                         if (move_best) {
@@ -25605,24 +25726,47 @@ int main(int argc, char** argv) {
                         dsl.checks.clear();
                         dsl.active = false;
                         dsl.partial = false;
-                        if (eplan.keep_cached_on_end && !live.empty()) {
+                        const bool keep_cancelled =
+                            cancelled && !nf_hit && pp_exact && pp_reached > 0 && o.prompt_cache > 0 &&
+                            req_ckpt && (slot_img_cache || live_imgs.empty()) && !live.empty();
+                        if ((eplan.keep_cached_on_end || keep_cancelled) && !live.empty()) {
                             dsl.ids = live;
+                            dsl.imgs = slot_img_cache ? live_imgs : std::vector<ImgKey>{};
                             dsl.cached = true;
                             dsl.cvec = cvec_cached;
-                            dsl.img = false;
-                            for (ConvCheckpoint& c : checks)
-                                if (c.ids.size() < dsl.ids.size() && std::equal(c.ids.begin(), c.ids.end(), dsl.ids.begin()))
+                            dsl.img = !dsl.imgs.empty();
+                            for (ConvCheckpoint& c : checks) {
+                                const bool ck_img_ok = slot_img_cache
+                                    ? (imgs_below(dsl.imgs, (int64_t) c.ids.size()) == c.imgs)
+                                    : c.imgs.empty();
+                                if (ck_img_ok && c.ids.size() < dsl.ids.size() &&
+                                    std::equal(c.ids.begin(), c.ids.end(), dsl.ids.begin()))
                                     dsl.checks.push_back(std::move(c));
+                            }
 #if defined(STRATA_HAVE_DFLASH2)
                             if (batch_df2) {
                                 std::string df2_e;
                                 (void) slot_df2[(size_t) admit_slot]->copy_state_from(df2, df2_e);
                             }
 #endif
+                        } else if (slot_img_cache && cancelled && !nf_hit && !checks.empty() &&
+                                   o.prompt_cache > 0 && req_ckpt) {
+                            dsl.ids.clear();
+                            dsl.imgs.clear();
+                            dsl.cached = true;
+                            dsl.cvec = cvec_cached;
+                            dsl.img = false;
+                            for (ConvCheckpoint& c : checks)
+                                if (!c.ids.empty()) dsl.checks.push_back(std::move(c));
                         } else {
                             dsl.cached = false;
                             dsl.ids.clear();
+                            dsl.imgs.clear();
+                            dsl.img = false;
                         }
+                        logged_checks_n = dsl.checks.size();
+                    } else if (cont) {
+                        logged_checks_n = bs[(size_t) admit_slot].checks.size();
                     }
                     // Direct-slot mode has no separate main session: all live state and checkpoints live in bs[].
                     live_ok = false;
@@ -25646,32 +25790,54 @@ int main(int argc, char** argv) {
                 BSlot& dsl = bs[(size_t) direct_slot];
                 if (!(yielded_at >= 0 && yielded_slot == direct_slot)) {
                     const auto eplan = strata::program::batch_direct_slot::plan_egress(
-                        true, false, false, cancelled, nf_hit, o.prompt_cache > 0, req_ckpt != 0, !live_imgs.empty());
+                        true, false, false, cancelled, nf_hit, o.prompt_cache > 0, req_ckpt != 0,
+                        !live_imgs.empty(), slot_img_cache);
                     if (ckpt_pool.on())
                         for (ConvCheckpoint& c : dsl.checks) ckpt_pool.give(std::move(c));
                     dsl.checks.clear();
                     dsl.active = false;
                     dsl.partial = false;
-                    const bool keep_cancelled = cancelled && !nf_hit && pp_exact && pp_reached > 0 && o.prompt_cache > 0 &&
-                                                req_ckpt && live_imgs.empty() && !live.empty();
+                    const bool keep_cancelled =
+                        cancelled && !nf_hit && pp_exact && pp_reached > 0 && o.prompt_cache > 0 &&
+                        req_ckpt && (slot_img_cache || live_imgs.empty()) && !live.empty();
                     if ((eplan.keep_cached_on_end || keep_cancelled) && !live.empty()) {
                         dsl.ids = live;
+                        dsl.imgs = slot_img_cache ? live_imgs : std::vector<ImgKey>{};
                         dsl.cached = true;
                         dsl.cvec = cvec_cached;
-                        dsl.img = false;
-                        for (ConvCheckpoint& c : checks)
-                            if (c.ids.size() < dsl.ids.size() && std::equal(c.ids.begin(), c.ids.end(), dsl.ids.begin()))
+                        dsl.img = !dsl.imgs.empty();
+                        for (ConvCheckpoint& c : checks) {
+                            const bool ck_img_ok = slot_img_cache
+                                ? (imgs_below(dsl.imgs, (int64_t) c.ids.size()) == c.imgs)
+                                : c.imgs.empty();
+                            if (ck_img_ok && c.ids.size() < dsl.ids.size() &&
+                                std::equal(c.ids.begin(), c.ids.end(), dsl.ids.begin()))
                                 dsl.checks.push_back(std::move(c));
+                        }
 #if defined(STRATA_HAVE_DFLASH2)
                         if (batch_df2) {
                             std::string df2_e;
                             (void) slot_df2[(size_t) direct_slot]->copy_state_from(df2, df2_e);
                         }
 #endif
+                    } else if (slot_img_cache && cancelled && !nf_hit && !checks.empty() &&
+                               o.prompt_cache > 0 && req_ckpt) {
+                        dsl.ids.clear();
+                        dsl.imgs.clear();
+                        dsl.cached = true;
+                        dsl.cvec = cvec_cached;
+                        dsl.img = false;
+                        for (ConvCheckpoint& c : checks)
+                            if (!c.ids.empty()) dsl.checks.push_back(std::move(c));
                     } else {
                         dsl.cached = false;
                         dsl.ids.clear();
+                        dsl.imgs.clear();
+                        dsl.img = false;
                     }
+                    logged_checks_n = dsl.checks.size();
+                } else {
+                    logged_checks_n = dsl.checks.size();
                 }
                 live_ok = false;
                 live.clear();
@@ -25694,7 +25860,8 @@ int main(int argc, char** argv) {
                          (long long) n, (long long) resume, read_txt, prompt_ms,
                          prompt_ms > 0 ? 1000.0 * read_n / prompt_ms : 0.0, (long long) produced_n, decode_ms,
                          decode_ms > 0 ? 1000.0 * produced_n / decode_ms : 0.0, (long long) draft_accepted,
-                         (long long) draft_offered, checks.size(), cancelled ? " (cancelled)" : "");
+                         (long long) draft_offered, batch_direct_slot ? logged_checks_n : checks.size(),
+                         cancelled ? " (cancelled)" : "");
             if (ck_from_pool + ck_fresh > 0)
                 std::fprintf(stderr, "strata serve: checkpoint pool: this request took %zu checkpoint%s ready from the pool and allocated %zu fresh\n",
                              ck_from_pool, ck_from_pool == 1 ? "" : "s", ck_fresh);
