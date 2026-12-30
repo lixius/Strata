@@ -1,0 +1,212 @@
+[strata] starting the engine: reading the model's weights ...
+[strata] loading the experts the GPU does not hold into RAM (of about 30 GB) and locking part of them for the GPU.
+         YOUR PC CAN BE SLOW OR STOP RESPONDING FOR 1-3 MINUTES NOW - this is normal.
+         Please wait and don't close this window; the server says when it is ready.
+[strata] filling the GPU's expert cache (10240 experts, 24.61 GiB of VRAM) ...
+[strata] almost ready ...
+[strata] starting the engine: reading the model's weights ...
+[strata] loading the experts the GPU does not hold into RAM (of about 30 GB) and locking part of them for the GPU.
+         YOUR PC CAN BE SLOW OR STOP RESPONDING FOR 1-3 MINUTES NOW - this is normal.
+         Please wait and don't close this window; the server says when it is ready.
+[strata] filling the GPU's expert cache (10240 experts, 24.61 GiB of VRAM) ...
+[strata] almost ready ...
+{
+  "fast_prod": {
+    "prompt_tokens": 12694,
+    "picked_id": 5917,
+    "picked_token": "run",
+    "top": [
+      {
+        "id": 5917,
+        "token": "run",
+        "logprob": -0.062543
+      },
+      {
+        "id": 5917,
+        "token": "run",
+        "logprob": -0.062543
+      },
+      {
+        "id": 7734,
+        "token": "Write",
+        "logprob": -3.380012
+      },
+      {
+        "id": 6516,
+        "token": "Run",
+        "logprob": -4.042989
+      },
+      {
+        "id": 4274,
+        "token": "Read",
+        "logprob": -5.597289
+      },
+      {
+        "id": 6450,
+        "token": "call",
+        "logprob": -6.280307
+      },
+      {
+        "id": 21731,
+        "token": "invoke",
+        "logprob": -6.436384
+      },
+      {
+        "id": 5793,
+        "token": "Web",
+        "logprob": -7.997782
+      },
+      {
+        "id": 1542,
+        "token": " run",
+        "logprob": -8.61414
+      },
+      {
+        "id": 13605,
+        "token": "_run",
+        "logprob": -8.651526
+      },
+      {
+        "id": 3468,
+        "token": "edit",
+        "logprob": -8.754128
+      },
+      {
+        "id": 4775,
+        "token": "write",
+        "logprob": -8.816954
+      },
+      {
+        "id": 9357,
+        "token": " Write",
+        "logprob": -9.221693
+      },
+      {
+        "id": 3900,
+        "token": "Edit",
+        "logprob": -9.364436
+      },
+      {
+        "id": 90411,
+        "token": "Writes",
+        "logprob": -10.092249
+      },
+      {
+        "id": 51520,
+        "token": "runs",
+        "logprob": -10.48369
+      },
+      {
+        "id": 290,
+        "token": "ed",
+        "logprob": -10.632419
+      }
+    ]
+  },
+  "ref_fp16": {
+    "prompt_tokens": 12694,
+    "picked_id": 5917,
+    "picked_token": "run",
+    "top": [
+      {
+        "id": 5917,
+        "token": "run",
+        "logprob": -0.141072
+      },
+      {
+        "id": 5917,
+        "token": "run",
+        "logprob": -0.141072
+      },
+      {
+        "id": 6516,
+        "token": "Run",
+        "logprob": -3.007705
+      },
+      {
+        "id": 7734,
+        "token": "Write",
+        "logprob": -3.122142
+      },
+      {
+        "id": 4274,
+        "token": "Read",
+        "logprob": -3.879046
+      },
+      {
+        "id": 21731,
+        "token": "invoke",
+        "logprob": -5.192977
+      },
+      {
+        "id": 6450,
+        "token": "call",
+        "logprob": -5.884539
+      },
+      {
+        "id": 505,
+        "token": "ant",
+        "logprob": -6.569175
+      },
+      {
+        "id": 3468,
+        "token": "edit",
+        "logprob": -6.994252
+      },
+      {
+        "id": 3900,
+        "token": "Edit",
+        "logprob": -6.998812
+      },
+      {
+        "id": 1628,
+        "token": "function",
+        "logprob": -7.543309
+      },
+      {
+        "id": 5793,
+        "token": "Web",
+        "logprob": -7.632924
+      },
+      {
+        "id": 1542,
+        "token": " run",
+        "logprob": -7.892961
+      },
+      {
+        "id": 9357,
+        "token": " Write",
+        "logprob": -8.430306
+      },
+      {
+        "id": 13605,
+        "token": "_run",
+        "logprob": -8.458676
+      },
+      {
+        "id": 8600,
+        "token": "editor",
+        "logprob": -8.510133
+      },
+      {
+        "id": 895,
+        "token": "ca",
+        "logprob": -8.755054
+      }
+    ]
+  },
+  "common_logprob_diff_fast_minus_ref": {
+    "run": 0.078529,
+    "Write": -0.25787,
+    "Run": -1.035284,
+    "Read": -1.718243,
+    "call": -0.395768,
+    "invoke": -1.243407,
+    "Web": -0.364858,
+    " run": -0.721179,
+    "_run": -0.19285,
+    "edit": -1.759876,
+    " Write": -0.791387,
+    "Edit": -2.365624
+  }
+}

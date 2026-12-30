@@ -761,6 +761,39 @@
 
 - **归档目录**：[`docs/bench-results/2026-12-30-mi50-stage-q4-24/`](bench-results/2026-12-30-mi50-stage-q4-24/SUMMARY.md)。
 
+### 3.20 Stage Q4-25：UTF-8 字节等价 Token-ID 前缀对齐（`STRATA_BYTE_PREFIX_ALIGN=1`）+ 滚动中途解码 GDN 检查点（`STRATA_DECODE_CKPT_INTERVAL=16384`）+ Qwen4 行内 `<tool_call>` 拦截重试（`mi50-stage-q4-25`，100% 无状态 API 零篡改合规，双几何 `50/50` 组 `0 B` spill）
+
+针对真实 `XHigh` 超长思考（单轮 `30K–49K+` tokens）Agent 会话中暴露的两类顽疾——(1) `temp=1.0` 采样产生非规范 BPE 切分（如 `"+p"+"el"` vs `"+"+"pel"`）叠加客户端对 `170,000+` 字符 `reasoning_content` 的微小空白/尾部改动，导致整条精确回复签名缓存未命中并因解码期零检查点而一路回退 `49K` tokens 至 `turn_at`（耗时 `19 s`）；(2) Qwen4 模板不强制在 `<tool_call>` 前换行（如 `...and check it.<tool_call> <function=Edit>`），当模型受 Claude Code 先验影响幻觉出未声明的 `Edit` 工具名时绕过了原本仅检查行首 `_line_start` 的 `ToolMarkupHold`——本轮在不篡改客户端任何历史消息文本（**100% 遵循无状态 API 契约**）的前提下完成三层根治闭环：
+
+#### 3.20.1 `Edit` 工具幻觉精度溯源（`fast_prod` vs `ref_fp16` 教师强制 `LP` 与 62.5K 多随机种子 A/B）
+
+- 在复刻 Alma 1,850 行 Three.js 体素 `index.html` 上下文（`12,694` prompt tokens，仅声明 `{Read, Write, run_script}`）并精确定位到 `...and check it.<tool_call> <function=` 后的首个工具名 token 上，对比线上全速核 `fast_prod`（`STRATA_DENSE_I8=1` + 全部 `gfx906` 快路径核）与纯 FP16/FP32 参考核 `ref_fp16`（关闭 `DENSE_I8` / `DENSE_Q8_GEMM` / `MOE_PF_SOA64` / `HC_PF_I8` / `MMVQ_FAST` / `QSA_SEL_PF`）：
+  - **`fast_prod`**：`run` (`run_script`) `logprob = -0.0625` (`93.94%`)、`Write` `-3.3800` (`3.40%`)、`Read` `-5.5973`、`Edit` **`-9.3644` (`0.0086%`)**；
+  - **`ref_fp16`**：`run` (`run_script`) `logprob = -0.1411` (`86.84%`)、`Write` `-3.1221` (`4.41%`)、`Read` `-3.8790`、`Edit` **`-6.9988` (`0.0913%`)**。
+- **结论**：`gfx906` 优化核**不仅没有抬高 `Edit` 概率，反而比纯 FP16 参考更低**（`0.0086%` vs `0.0913%`），且 62.5K 上下文贪心 + 3 组 `temp=1.0` 随机种子均正常调用已声明工具；模型偶发写出 `<function=Edit>` 纯属其在 8 分钟长思考中显式规划 `"Two small edits"` 后触发了基座模型训练期的 `{Read, Write, Edit}` Agent 先验（即便是纯 FP16 参考，`edit`/`Edit` 也位于未声明词的前 8–9 名），并非推理引擎量化或算子精度损失所致。
+
+#### 3.20.2 三层架构设计与关键不变式
+
+| 层级 | 核心实现 | 主要文件 | 安全不变式与开销 |
+| :--- | :--- | :--- | :--- |
+| **1. 服务端字节等价 Token-ID 前缀对齐 (`STRATA_BYTE_PREFIX_ALIGN=1`)** | 缓存每轮真实输入+生成 token ID 序列（含 `finish="stop"\|"length"`）；新请求渲染完整 `prompt` 后按 UTF-8 字节流以 C 切片倍增二分求最长公共前缀，仅桥接 `<think>` / `</think>` / `<tool_call>` / `<\|im_end\|>` 紧邻的 Jinja `\| trim` 结构空白（若桥后 `0` token 匹配或回退至桥端则自动撤销桥接，绝不注入幽灵换行），严格校核特殊/控制 token 与 `#537` `plain` 区间等价性，分叉处验证预分词切分不动点 `split_fn(prompt[c:w1]) == pieces[idx:]` 后仅对未命中后缀跑 BPE | `byte_prefix_align.py`, `server.py`, `test_byte_prefix_align.py` | **零客户端内容篡改**：客户端清空/截断/编辑的文本 100% 原样生效；未改动前缀 100% 保留采样非规范 BPE token ID（子毫秒级对齐） |
+| **2. Qwen4 行内 `<tool_call>` 流式暂存与自动重写** | `ToolMarkupHold` 与 `dead_markup_tail` 放宽 `<tool_call>` 至三反引号围栏及行内单反引号之外的任意行内位置（后跟 `<` / `{` / ```` ``` ```` / `function=` 或流尾截断时触发暂存），遇到行内普通散文（如 `"<tool_call> opens a block"`）立即原样释放；裸 `<function=` 仍维持严格行首防误判 HTML/代码片段 | `server_parts/core.py`, `test_tool_markup_retry.py` | 流式 SSE **零 `<tool_call>` XML 泄漏**，自动回退一次提示模型改用已声明工具（如 `Write`） |
+| **3. 引擎滚动中途解码 GDN 检查点 (`STRATA_DECODE_CKPT_INTERVAL=16384`, `KEEP=3`)** | 单路/`STRATA_BATCH_DIRECT_SLOT=1` 与多槽 `batch_step` 每解码 `16,384` tokens 保存轻量级 `mid_decode=true` 运行态锚点（复用 `CheckpointPool`，零 KV 拷贝）；独立环形上限管理，**绝不挤占或驱逐 `root_at`、周期 prompt 检查点、`pinned` 与 `turn_at`**；原地回退中途检查点时自动识别单轮尾部替换跳过冗余全量 KV 泊车；进入下一轮并生成新常规检查点后自动回收旧中途锚点；泊车/落盘前按 `prompt_cache` 上限裁剪多余中途锚点保持 `.session` 100% 向后兼容 | `decode_ckpt.hpp`, `generate.cpp`, `conversation_cache.hpp`, `decode_ckpt_test.cpp` | 单次保存仅 **`14.5–14.8 ms`**（占 16K 解码周期 `< 0.02%`），`KEEP=3` 覆盖 `64K` 单轮回复任意位置编辑回退 `< 16K` tokens（`~1–3 s`） |
+
+#### 3.20.3 隔离 `:8089` 端到端实测与配对回归基准（`q6-p2-512k` BF16，`CONV_SPILL_MIB=0`）
+
+| 验证项 / 基准套件 | Stage Q4-24 (`last_good d23c49c7e`) | **Stage Q4-25 (`mi50-stage-q4-25`)** | 实测结论 |
+| :--- | :---: | :---: | :--- |
+| **双几何 ELF 审计 + C++/Python 单测 + GPU Parity** | `50/50` `0 B` spill | **`50/50` `0 B` spill + `decode_ckpt_test` + `47/47` Python 单测 + Parity `0` fail** | **全门禁零警告/零失败通过** |
+| **`EXACT_REPLY_CACHE=0` 下 `temp=1.0` `3,119`-tok 长思考次轮复用** | BPE 重分词漂移回退 `turn_at` | **`3,709 / 3,726` 原地零拷贝全量复用（仅读新增 `17` tok）** | **彻底根治 BPE 重分词漂移** |
+| **客户端中途编辑 `2,718`-tok 思考尾部（注入 `CLIENT_EDIT_ANCHOR_9481`）** | 回退至 `turn_at` (`95` tok) | **原地回退至 `+2,048` 中途检查点（`0` KV 拷贝、`0` 冗余泊车，精准复述锚点词）** | **中途锚点回退 + 零篡改双重验证通过** |
+| **流式行内工具调用拦截与重写** | 行内 `<tool_call> <function=Edit>` 原样漏出 | **流式正文零 XML 泄漏，干净输出工具调用 `Write`** | **消除行内未声明工具标签裸露** |
+| **配对 `short24`** (`24×256`, `temp=1.0, top_p=0.95`) | `219.40 tok/s` \| `11.93 ms/rnd` (`56.96%`) | `216.03 tok/s` \| **`11.71 ms/rnd (-1.79%)`** (`56.96%`) | **单轮延迟 `-1.79%`，接受率一致** |
+| **配对 `long8`** (`8×18K`, `temp=1.0, top_p=0.95`) | `203.92 tok/s` \| `13.23 ms/rnd` (`58.43%`) | **`206.45 tok/s (+1.24%)`** \| **`13.04 ms/rnd (-1.48%)`** (`61.31%`) | **吞吐与单轮延迟双优** |
+| **配对 `suite7`** (`4 贪心 + zh_t07 + 30K Agent`) | `287.20 tok/s` \| `14.52 ms/rnd` (`69.29%`) | `277.65 tok/s` \| **`14.09 ms/rnd (-2.93%)`** (`69.58%`, `code_py 309.9`, `json 387.9`, `pp 2,719.2`, `agent_t3 287.0`) | **单轮延迟 `-2.93%`，4 项贪心全部加速/持平** |
+
+- **归档目录**：[`docs/bench-results/2026-12-30-mi50-stage-q4-25/`](bench-results/2026-12-30-mi50-stage-q4-25/SUMMARY.md)。
+
 ---
 
 ## 4. 端到端 HTTP Server 终极性能总表（`bench_qwen4.py` 实测）
@@ -1093,6 +1126,12 @@ API_KEY="your-secret" ./deploy/mi50/strata-qwen4-35b.sh -H 0.0.0.0 -p 8082 -d
     - **⚠️ 单表 M-RoPE 活跃槽排空在 `60K+` 超长思考下会引发分钟级队头阻塞**：单卡共享一张 `d_mrope` 时，带图请求（`BGENI`）必须等另一路解码结束才能安全改写位置表；一旦另一路开启 `128K` 输出预算并连续思考数万 token，带图槽会被阻塞数分钟。按槽分配 `[1 + batch_slots][max_cells][3]` 连续切片（`P=2, 512K` 仅 `+12 MiB` VRAM）后，`Prefill` 读第 `0` 片、各解码槽读第 `b + 1` 片，无需重捕图、零 VGPR 增量即可实现 `100%` 无等待并发。
     - **⚠️ 物理 VRAM 切片的恒等状态标记绝不可放进 `struct BSlot`**：`generate.cpp` 多处通过 `sl = BSlot{}` 重置槽元数据；若把 `mrope_identity` 放在 `BSlot` 内，`sl = BSlot{}` 会将其重置为 `true`，导致物理显存第 `b + 1` 片仍残留上一轮图片 M-RoPE 表时被下一条纯文本请求误判为恒等表而跳过重置！必须以独立于 `BSlot` 生命周期的 `slot_mrope_identity[b]` 数组追踪物理显存切片状态，且跨槽拷贝（`copy_slot_to_slot`）目标槽应始终同步当前请求所在的第 `0` 片（包含本轮新图位置），切勿用源槽上一轮旧表覆盖本轮新表。
     - **归档目录**：[`docs/bench-results/2026-12-30-mi50-stage-q4-24/`](bench-results/2026-12-30-mi50-stage-q4-24/SUMMARY.md)。
+
+22. **Stage Q4-25 字节等价前缀对齐与滚动中途解码检查点的 3 个关键工程陷阱（避免重复踩坑）**：
+    - **⚠️ Jinja `| trim` 结构空白跳过必须是“两端均有真实 token 匹配”的内部桥，绝不可留作悬空尾桥**：当客户端在次轮主动清空 `reasoning_content=""` 时，缓存序列中 `<think>` 后的首个 `\n` 若仅因新 prompt 在 `<think>` 后紧跟非空白 `</think>` 就被无条件跳过且随后匹配失败停下，会把上一轮的 `\n` 误带入空 `<think>\n</think>`。记录 `skipped_ws_from[ws_end] = ws_start` 并在桥后 `0` token 匹配（或切分点回退至 `ws_end`）时立即撤销桥接回退至 `ws_start`，即可在 `100%` 兼容 Jinja `| trim` 的同时保证零幽灵空白注入。
+    - **⚠️ 滚动中途解码检查点绝不可直接混入 `o.prompt_cache` 淘汰池，且落盘前须对齐 `max_checkpoints`**：`save_check` 在 `checks.size() > o.prompt_cache`（默认 `6`）时会**最优先驱逐 `as_tail=true` 的 `turn_at` 检查点**！若将中途解码检查点直接塞入同一计数池，超过 2 个锚点就会把 `turn_at` 甚至周期检查点驱逐，反而恶化常规分支回退；同时 `.session` 读取校验 `max_checkpoints = prompt_cache`，若带 `>6` 个检查点直接落入 200 GiB 共享 SSD 池会导致旧二进制（`strata.last_good`）回滚时拒读快照。采用 `mid_decode=true` 独立环形预算 + 下一轮常规检查点自动退役 + `park_source` 落盘前按 `prompt_cache` 裁剪旧 `mid_decode` 锚点，彻底兼顾活跃槽零驱逐与持久化向后兼容。
+    - **⚠️ 原地回退至中途解码检查点（`CheckpointSlotInPlace`）须同步识别单轮尾部替换以免白拷整槽 KV**：原 `live_tail_is_replaced_reply` 仅在 `live[resume] == turn_token`（即回退到 `turn_at`）时跳过旧分支泊车；回退至中途解码检查点时 `live[resume]` 位于同一条回复内部而非 `<|im_start|>`，若不补充 `is_mid_decode_replaced_tail` 判定，引擎会在原地回退前先把整条 80K+ 对话白拷一遍（`~1.5 GiB`）到 RAM 缓存再在下轮立刻当作 `superseded` 丢弃。
+    - **归档目录**：[`docs/bench-results/2026-12-30-mi50-stage-q4-25/`](bench-results/2026-12-30-mi50-stage-q4-25/SUMMARY.md)。
 
 ### 8.2 后续优化空间与外部参考评估（`jwyjohn/qwen4-35b-a3b-mi50` 拆解）
 

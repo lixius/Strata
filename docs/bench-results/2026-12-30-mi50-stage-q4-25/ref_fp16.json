@@ -1,0 +1,47 @@
+{
+  "arm": "ref_fp16",
+  "generations": [
+    {
+      "label": "greedy_t0",
+      "prompt_tokens": 62500,
+      "completion_tokens": 1786,
+      "tool_calls": [
+        "run_script"
+      ],
+      "rejected_tool_calls": null,
+      "content_tail": "The file loaded with 0 console errors. Now let me capture views and voxel stats.",
+      "reasoning_tail": "lt, y=0 (replacing grass), width x=-2..+1? Road width 6 voxels (x=-1..1), white dashed center line at x=0? Road runs along z, center line at x=0, z varies, but skip where tracks are.\n- Train on tracks: cars along x-axis. Cars: length 14\n\nI have thought about this long enough; time to give my answer.",
+      "func_logprobs": null
+    },
+    {
+      "label": "sample_s1",
+      "prompt_tokens": 62500,
+      "completion_tokens": 2048,
+      "tool_calls": [],
+      "rejected_tool_calls": null,
+      "content_tail": "Scene file written. Now I'll rewrite it into the full fine-voxel diorama (the placeholder was just a test grid), then load, capture, and report stats.",
+      "reasoning_tail": "able. Let me try.\n\nAlso compute voxel stats from the scene: traverse instanced meshes and count instances per color group. Have the app expose a window.__voxelStats object (total voxels, breakdown by material category, palette histogram\n\nI have thought about this long enough; time to give my answer.",
+      "func_logprobs": null
+    },
+    {
+      "label": "sample_s2",
+      "prompt_tokens": 62500,
+      "completion_tokens": 2048,
+      "tool_calls": [],
+      "rejected_tool_calls": null,
+      "content_tail": "Loaded clean with 0 errors. The current file is only a scaffold, so let me replace it with the full detailed diorama (instanced fine voxels: terrain, rails, train, sakura trees, crossing gear, rural props), then re-verify and capture.",
+      "reasoning_tail": "at's plenty \"fine.\" I might make the ground 44x44.\n\nAlso a deterministic pseudorandom (seeded) for variation.\n\nImplementation details:\n- Materials: MeshLambertMaterial for matte, MeshPhysicalMaterial with transmission for glass? Simpler\n\nI have thought about this long enough; time to give my answer.",
+      "func_logprobs": null
+    },
+    {
+      "label": "sample_s3",
+      "prompt_tokens": 62500,
+      "completion_tokens": 2048,
+      "tool_calls": [],
+      "rejected_tool_calls": null,
+      "content_tail": "",
+      "reasoning_tail": "The pivot is on a side post; when lowered, the arm lies horizontal along the direction of traffic (z-axis? No...). Hmm: the barrier arm when lowered lies horizontally across the road, blocking cars running along z? If the arm lies along\n\nI have thought about this long enough; time to give my answer.",
+      "func_logprobs": null
+    }
+  ]
+}

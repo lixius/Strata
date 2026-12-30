@@ -1,0 +1,67 @@
+{
+  "turn1": {
+    "prompt_tokens": 463,
+    "completion_tokens": 3119,
+    "latency_ms": 18601.5,
+    "has_tool_calls": true,
+    "reasoning_chars": 10543,
+    "mid_decode_ckpts": [
+      {
+        "at_tokens": 1486,
+        "decoded": 1024,
+        "save_ms": 14.6
+      },
+      {
+        "at_tokens": 2510,
+        "decoded": 2048,
+        "save_ms": 14.8
+      }
+    ],
+    "engine_summary": [
+      "3551",
+      "3534",
+      "17",
+      "31"
+    ]
+  },
+  "turn2a_byte_prefix_exact": {
+    "prompt_tokens": 3726,
+    "reused_tokens": 3709,
+    "fresh_read_tokens": 17,
+    "reused_in_place_0_copy": true,
+    "ttft_total_ms": 1179.5,
+    "reply": "`sun`"
+  },
+  "turn3_and_4_mid_decode_ckpt_edit": {
+    "turn3_prompt_tokens": 95,
+    "turn3_completion_tokens": 2718,
+    "turn3_mid_decode_ckpts": [
+      {
+        "at_tokens": 1119,
+        "decoded": 1025,
+        "save_ms": 14.7
+      },
+      {
+        "at_tokens": 2148,
+        "decoded": 2054,
+        "save_ms": 14.5
+      }
+    ],
+    "turn4_prompt_tokens": 2905,
+    "turn4_reused_tokens": 2888,
+    "turn4_fresh_read_tokens": 17,
+    "rewound_to_mid_decode_ckpt": true,
+    "skipped_redundant_park": true,
+    "turn4_ttft_total_ms": 801.5,
+    "turn4_answer": "CLIENT_EDIT_ANCHOR_9481",
+    "zero_tampering_verified": true
+  },
+  "test3_streaming_tool_call": {
+    "latency_ms": 772.3,
+    "streamed_content": "I will update the file now.",
+    "streamed_tool_names": [
+      "Write"
+    ],
+    "leaked_xml_in_content": false
+  }
+}

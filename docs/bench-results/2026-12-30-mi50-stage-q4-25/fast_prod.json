@@ -1,0 +1,51 @@
+{
+  "arm": "fast_prod",
+  "generations": [
+    {
+      "label": "greedy_t0",
+      "prompt_tokens": 62500,
+      "completion_tokens": 226,
+      "tool_calls": [
+        "Read"
+      ],
+      "rejected_tool_calls": null,
+      "content_tail": "The page loaded with 0 console errors. Next, I'll expose the renderer/scene on `window` so that views can be captured via `canvas.toDataURL()`, and add a voxel statistics helper.",
+      "reasoning_tail": " me update index.html to expose the renderer, camera, and scene on window, and also add a stats function. After that, I'll run a script to capture the view via toDataURL and collect voxel statistics.\n\nLet me update the file to expose window.__voxel = { scene, camera, renderer, controls, vb, stats }.",
+      "func_logprobs": null
+    },
+    {
+      "label": "sample_s1",
+      "prompt_tokens": 62500,
+      "completion_tokens": 298,
+      "tool_calls": [
+        "run_script"
+      ],
+      "rejected_tool_calls": null,
+      "content_tail": "Page loads cleanly with 0 console errors. Now let me capture actual rendered views and gather voxel statistics via an exposed renderer.",
+      "reasoning_tail": "e errors. Next, I'll set up a proper screenshot harness that exposes the renderer on the window and captures the view. I'll write a small node script that runs playwright, loads the file, captures a screenshot, and reports voxel stats. Let me check whether playwright is available in the environment.",
+      "func_logprobs": null
+    },
+    {
+      "label": "sample_s2",
+      "prompt_tokens": 62500,
+      "completion_tokens": 2048,
+      "tool_calls": [],
+      "rejected_tool_calls": null,
+      "content_tail": "Page loaded clean. Now I'll replace the scaffold with the actual fine-voxel diorama scene:",
+      "reasoning_tail": "rriers.\n- Utility poles along the road with cross-arms and insulators; power lines are thin — power lines are hard with voxels; can approximate catenary poles with dark voxel strings. Add a few poles along the railroad too, with sagging\n\nI have thought about this long enough; time to give my answer.",
+      "func_logprobs": null
+    },
+    {
+      "label": "sample_s3",
+      "prompt_tokens": 62500,
+      "completion_tokens": 1608,
+      "tool_calls": [
+        "Read"
+      ],
+      "rejected_tool_calls": null,
+      "content_tail": "",
+      "reasoning_tail": "re/ambient. Dark blue background sky gradient. Add fog.\n\n- Camera views: 3-4 angles: high diagonal bird's eye, track-level along the tracks, close-up of the crossing, top-down. Capture with canvas.toDataURL and save to files? run_script\n\nI have thought about this long enough; time to give my answer.",
+      "func_logprobs": null
+    }
+  ]
+}
