@@ -387,12 +387,22 @@ void test_ingress_and_egress_matrix() {
         CHECK(e.keep_cached_on_end);
         CHECK(!e.clear_slot_cache_on_end);
     }
-    // Direct BADM cancelled / nonfinite / ckpt=0 / images / prompt_cache=0: clears cache!
+    // Direct BADM cancelled / nonfinite / ckpt=0 / images (legacy off) / prompt_cache=0: clears cache!
     CHECK(bds::plan_egress(true, true, false, true, false, true, true, false).clear_slot_cache_on_end);
     CHECK(bds::plan_egress(true, true, false, false, true, true, true, false).clear_slot_cache_on_end);
     CHECK(bds::plan_egress(true, true, false, false, false, false, true, false).clear_slot_cache_on_end);
     CHECK(bds::plan_egress(true, true, false, false, false, true, false, false).clear_slot_cache_on_end);
     CHECK(bds::plan_egress(true, true, false, false, false, true, true, true).clear_slot_cache_on_end);
+    // Multimodal slot cache (STRATA_SLOT_IMG_CACHE=1 -> allow_slot_images=true): keeps GENI/BGENI cached!
+    CHECK(bds::slot_image_cache_enabled(nullptr));
+    CHECK(bds::slot_image_cache_enabled(""));
+    CHECK(bds::slot_image_cache_enabled("1"));
+    CHECK(!bds::slot_image_cache_enabled("0"));
+    CHECK(bds::plan_egress(true, false, false, false, false, true, true, true, true).keep_cached_on_end);
+    CHECK(!bds::plan_egress(true, false, false, false, false, true, true, true, true).clear_slot_cache_on_end);
+    CHECK(bds::plan_egress(true, true, false, false, false, true, true, true, true).keep_cached_on_end);
+    CHECK(bds::plan_egress(true, false, false, true, false, true, true, true, true).clear_slot_cache_on_end);
+    CHECK(bds::plan_egress(true, false, false, false, true, true, true, true, true).clear_slot_cache_on_end);
     // Direct solo GEN clean vs nonfinite.
     CHECK(bds::plan_egress(true, false, false, false, false, true, true, false).keep_cached_on_end);
     CHECK(bds::plan_egress(true, false, false, false, true, true, true, false).clear_slot_cache_on_end);

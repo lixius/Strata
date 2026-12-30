@@ -1,0 +1,83 @@
+{
+  "url": "http://127.0.0.1:8089",
+  "checks": [
+    {
+      "name": "multimodal_turn2_inplace_reuse_with_stripped_reasoning",
+      "passed": false,
+      "t1_prompt": 3910,
+      "t1_gen": 151,
+      "t1_wall_ms": 3000.8,
+      "t2_prompt": 4090,
+      "t2_reused": 0,
+      "t2_fresh": 4090,
+      "t2_wall_ms": 2053.0,
+      "t2_answer": "ALPHA-7391"
+    },
+    {
+      "name": "multimodal_turn3_inplace_reuse",
+      "passed": false,
+      "t3_prompt": 4166,
+      "t3_reused": 0,
+      "t3_fresh": 4166,
+      "t3_wall_ms": 2176.2,
+      "t3_answer": "1937-AHPLA"
+    },
+    {
+      "name": "direct_slot_solo_syncs_server_slot_held",
+      "passed": false,
+      "slots": [
+        {
+          "slot": 0,
+          "state": "idle",
+          "held_tokens": 0
+        },
+        {
+          "slot": 1,
+          "state": "idle",
+          "held_tokens": 0
+        }
+      ]
+    },
+    {
+      "name": "distinct_image_same_grid_never_leaks_post_image_kv",
+      "passed": false,
+      "chat_c_prompt": 3910,
+      "chat_c_reused": 0,
+      "chat_a_t1_prompt": 3910
+    },
+    {
+      "name": "parked_multimodal_conversation_restores_full_history",
+      "passed": false,
+      "t4_prompt": 4284,
+      "t4_reused": 0,
+      "t4_fresh": 4284,
+      "t4_wall_ms": 2517.6,
+      "t4_answer": "The original code is ALPHA-7391."
+    },
+    {
+      "name": "multimodal_regenerate_rewinds_to_turn_checkpoint",
+      "passed": false,
+      "regen_prompt": 4284,
+      "regen_reused": 3829,
+      "regen_wall_ms": 714.3
+    },
+    {
+      "name": "concurrent_multimodal_and_text_mrope_parity",
+      "passed": true,
+      "txt_match": true,
+      "img_match": true,
+      "got_txt": "2, 3, 5, 7, 11, 13, 17, 19",
+      "got_img": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10",
+      "ref_txt_sample": "2, 3, 5, 7, 11, 13, 17, 19",
+      "ref_img_sample": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10"
+    },
+    {
+      "name": "engine_log_invariants",
+      "passed": false,
+      "has_reply_replaced_skip": false,
+      "has_parked_multimodal_slot": true,
+      "has_restored_multimodal": false
+    }
+  ],
+  "all_passed": false
+}

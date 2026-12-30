@@ -21,6 +21,11 @@ inline bool env_enabled(const char* value) noexcept {
     return value != nullptr && value[0] == '1' && value[1] == '\0';
 }
 
+/// Opt-out parser for STRATA_SLOT_IMG_CACHE (default ON; only exact "0" restores legacy text-only slot caching).
+inline bool slot_image_cache_enabled(const char* value) noexcept {
+    return !(value != nullptr && value[0] == '0' && value[1] == '\0');
+}
+
 /// Startup configuration evaluated before main SessionState allocation.
 struct Config {
     bool env_on = false;                  ///< STRATA_BATCH_DIRECT_SLOT=1
@@ -303,7 +308,8 @@ struct EgressPlan {
 
 /// Computes egress actions at BADM or solo request end under direct-slot mode.
 inline EgressPlan plan_egress(bool direct_active, bool is_badm, bool cont, bool cancelled, bool nonfinite,
-                              bool prompt_cache_on, bool req_ckpt, bool has_images) noexcept {
+                              bool prompt_cache_on, bool req_ckpt, bool has_images,
+                              bool allow_slot_images = false) noexcept {
     EgressPlan e{};
     if (!direct_active) return e;
     if (is_badm && cont) {
@@ -312,10 +318,11 @@ inline EgressPlan plan_egress(bool direct_active, bool is_badm, bool cont, bool 
         e.skip_park_slot = true;
         return e;
     }
-    // Solo GEN finished, or BADM ended at token 1 / cancelled / nonfinite.
+    // Solo GEN/GENI finished, or BADM ended at token 1 / cancelled / nonfinite.
     e.skip_copy_to_slot = true;
     e.skip_park_slot = true;
-    e.keep_cached_on_end = !cancelled && !nonfinite && prompt_cache_on && req_ckpt && !has_images;
+    e.keep_cached_on_end = !cancelled && !nonfinite && prompt_cache_on && req_ckpt &&
+                           (!has_images || allow_slot_images);
     e.clear_slot_cache_on_end = !e.keep_cached_on_end;
     return e;
 }

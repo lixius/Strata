@@ -159,5 +159,44 @@ class MinPZeroForwarding(unittest.TestCase):
         self.assertNotIn("min_p=", kb)
 
 
+class RestoreReasoningMultimodalPad(unittest.TestCase):
+    def test_long_image_pad_expansion_does_not_evict_user_text_from_reasoning_context(self):
+        tok = ByteTokenizer()
+        engine = MockEngine(tok, "<think>\nvision plan\n</think>\n\ndiagram ok", max_context=8192)
+        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        # Simulate a tokenizer with single-token <|vision_start|> (9001) and <|image_pad|> (9002)
+        svc._vision_pair = (9001, 9002)
+        prefix = tok.encode("<|im_start|>user\nanalyze this diagram<|vision_start|>")
+        suffix = tok.encode("<|vision_end|><|im_end|>\n<|im_start|>assistant\n<think>\n")
+        expanded_ids = prefix + [9002] * 2048 + suffix
+        svc._remember_reasoning(expanded_ids, True, "diagram ok", [], "vision plan")
+
+        # 1. Text + trailing image_url (standard OpenAI multimodal message layout)
+        msgs = [
+            {"role": "user", "content": [
+                {"type": "text", "text": "analyze this diagram"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            ]},
+            {"role": "assistant", "content": "diagram ok"},
+            {"role": "user", "content": "follow up"},
+        ]
+        svc._restore_reasoning(msgs)
+        self.assertEqual(msgs[1].get("reasoning_content"), "vision plan")
+
+        # 2. Image-only user turn (no text part at all)
+        svc.recent_reasoning.clear()
+        img_only_ids = tok.encode("<|im_start|>user\n<|vision_start|>") + [9002] * 1024 + suffix
+        svc._remember_reasoning(img_only_ids, True, "image only answer", [], "pure image plan")
+        msgs_img_only = [
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,BBBB"}},
+            ]},
+            {"role": "assistant", "content": "image only answer"},
+            {"role": "user", "content": "what else?"},
+        ]
+        svc._restore_reasoning(msgs_img_only)
+        self.assertEqual(msgs_img_only[1].get("reasoning_content"), "pure image plan")
+
+
 if __name__ == "__main__":
     unittest.main()

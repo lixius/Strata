@@ -698,6 +698,45 @@
 
 - **归档目录**：[`docs/bench-results/2026-12-28-mi50-stage-q4-22/`](bench-results/2026-12-28-mi50-stage-q4-22/SUMMARY.md)。
 
+### 3.18 Stage Q4-23：多模态直槽全链路缓存（`GENI`/`BGENI`）+ 跨对话长系统提示误删修复 + 并发 M-RoPE 隔离与 `slot_held` 同步（`mi50-stage-q4-23`，双几何 `50/50` 组 `0 B` spill，多模态/多对话端到端验证 `1/8 → 8/8 PASS`）
+
+针对线上 `:8082`（`q6-p2-512k`，`STRATA_BATCH_DIRECT_SLOT=1`）对话一旦带图（`GENI`）后续每轮即丢失全部图后 KV 与检查点、退化为重复重算 `31K → 59K+` token（`~21–22 s/轮`）的生产故障，本轮对引擎 `BSlot`、RAM `ConversationCache`、200 GiB SSD `ConversationSpill` 及 Python `serve/server.py` 进行了全链路缓存审计，一并定位并根治 **8 项缓存与并发隐患**（默认启用，`STRATA_SLOT_IMG_CACHE=0` 可一键回退）：
+
+#### 3.18.1 八项全链路缓存与并发修复总览
+
+| 编号 / 模块 | 根因隐患 | 修复方案与开关 | 主要文件 |
+| :--- | :--- | :--- | :--- |
+| **1. 直槽多模态槽留存与泊车 (`STRATA_SLOT_IMG_CACHE=1`)** | `plan_egress` 要求 `!has_images`、槽匹配跳过 `!req_imgs.empty()`、`BSlot` 无 `imgs`、`park_slot` 拒绝 `sl.img`，导致带图对话每轮清空槽缓存且无法泊入 RAM/SSD | `plan_egress(..., allow_slot_images)` 保留带图槽；`BSlot` 记录 `std::vector<ImgKey> imgs`，支持槽内原地前缀/检查点复用与 `park_slot` 泊入 RAM/SSD（`STRATA_SLOT_IMG_CACHE=0` 可关闭） | `batch_direct_slot.hpp`, `generate.cpp`, `strata-qwen4-35b.sh` |
+| **2. CUDA/HIP 全局 `d_mrope` 并发活跃槽排空保护** | CUDA/HIP 单卡共享一张 `d_mrope[max_cells][3]` 表；另一槽解码中途若有新请求写入/重置 `d_mrope` 会污染活跃解码槽位置编码 | 在 `batch_on() && (geni \|\| !mrope_identity \|\| active_has_img)` 时先排空活跃解码步再改写 `d_mrope`；纯文本双路 `P=2` 保持零排空开销 | `generate.cpp` |
+| **3. 单路直槽 `DONE slot=<id>` 与 `server.py` `slot_held` 同步** | `STRATA_BATCH_DIRECT_SLOT=1` 下单路 `GEN`/`GENI` 写入 `bs[direct_slot]` 却未上报槽号，`server.py` `slot_held` 恒为 `0`，导致 844 tok 侧请求（标题/摘要）顶掉 131K 主对话 | `DONE` 追加 `slot=<direct_slot>`，`server.py` 在正常结束与 EOS 提前关闭流时同步更新 `slot_held`/`slot_used`，激活 `SIDE_REQUEST_MIN=2048` 侧请求隔离与零拷贝槽亲和 | `generate.cpp`, `terminal/serve/server.py` |
+| **4. 多模态 `<\|image_pad\|>` 推理尾巴还原 (`#10018`)** | `_remember_reasoning` 直接截取展开后最后 `160` token，被 `1K–4K` 个 `<\|image_pad\|>` 挤掉图前用户文本；纯图片轮 `tail` 为空导致无法匹配 `<\|vision_end\|>` | 解码 `ctx_tail` 前先滤除 `<\|image_pad\|>`，并在 `_reasoning_for` 支持纯图轮 `<\|vision_end\|>` 锚点，确保客户端剥离 `reasoning_content` 后仍 `100%` 命中后缀 KV | `terminal/serve/server.py` |
+| **5. `ConversationKvReuse` 图像哈希截断与按槽复用** | 同尺寸不同图片拥有完全相同的 `<\|image_pad\|>` token 序列；旧 `ConversationKvReuse` 无 `imgs` 与 `slot` 字段，存在跨图脏 KV 复用风险且 `park_slot` 无法复用保留主机 KV | 为 `ConversationKvReuse` 增加 `imgs` 与 `slot`，在图像哈希分叉处严格截断 `take_reuse_for`，并打通 `park_slot` 按槽主机 KV 字节零拷贝留存 | `conversation_cache.hpp`, `generate.cpp` |
+| **6. `CheckpointSlotInPlace` 重生成/编辑去重** | 直槽原地回退跳过 `reply_replaced` / `pin_sibling` / `rewind_skip` / `park_worth`，每次重生成都会把废弃旧回复冗余泊入数 GiB 缓存 | 在 `CheckpointSlotInPlace` 补齐 `live_tail_is_replaced_reply` 跳过冗余泊车与共享根 `pin_sibling` 钉扎 | `generate.cpp` |
+| **7. 直槽长预填充中途取消检查点保留** | `STRATA_BATCH_DIRECT_SLOT=1` 下长预填充中途取消会清空已落盘的 `root_at` 与周期检查点，且在 `checks.clear()` 后误打 `0 checkpoints` 日志 | 取消时保留已完成的槽内检查点（含多模态 `keep_cancelled`），修正日志记录真实 `logged_checks_n` | `generate.cpp` |
+| **8. 跨对话长系统提示误删修复（RAM + 200 GiB SSD）** | `conversation_rewritten_tail_held` 仅检查 `n - l <= n / 4` 与任一共享检查点 `p <= l`；当多条独立对话共享长系统+工具提示（`root_at >= 75%` 总长，如 `20K` 系统提示 + `2K–4K` 对话）时，新对话泊车会命中 `p = root_at` 并把其它兄弟对话从 **RAM 与持久化 SSD** 同时误删！ | 在 `conversation_rewritten_tail_held` 增加 `l >= deepest_len` 守卫：唯有公共前缀推进到原快照最深检查点（即真正的单轮助手尾部重渲染）才判定为 supersede，彻底根除兄弟对话互相误删 | `conversation_cache.hpp`, `conversation_cache_test.cpp` |
+
+#### 3.18.2 门禁、多模态/多对话端到端 `:8089` 实测与配对 A/B 基准
+
+- **双几何零溢出与单元/GPU Parity 门禁**：
+  - `q4_lite` 与 `flash_next` 双几何构建零警告通过，**`50/50` 组受保护 `gfx906` 热核 `0 B` spill PASS**；
+  - C++ 单测（`batch_direct_slot_test` `839/839`、`conversation_cache_test` `14,436+` checks、`conversation_spill_test`、`root_boundary_test`、`reply_branch_test` `16/16` 等）、Python `serve` 单测（**`31/31 PASS`**）及 GPU `mmvq_multi_parity` / `native_grouped_parity`（**`0` fail**）全部通过。
+
+| 隔离 `:8089` 验证 / 配对基准（`q6-p2-512k` BF16，`CONV_SPILL_MIB=0`） | Stage Q4-22 (`last_good 2d736c0d5`) | **Stage Q4-23 (`mi50-stage-q4-23`)** | 实测提升 / 结论 |
+| :--- | :---: | :---: | :---: |
+| **`verify_multimodal_direct_slot_cache.py` 总检查项** | `1 / 8` 通过 | **`8 / 8` 全部通过（100%）** | **全链路修复闭环** |
+| **带图第 2 轮（剥离 `reasoning_content`）复用 / 延迟** | `0 / 4,090` 复用（`2,053.0 ms`） | **`4,060 / 4,090` 复用（仅算 `30` tok，`300.5 ms`）** | **`6.83×` 提速** |
+| **带图第 3 轮原地槽复用 / 延迟** | `0 / 4,166` 复用（`2,176.2 ms`） | **`4,145 / 4,166` 复用（仅算 `21` tok，`364.1 ms`）** | **`5.98×` 提速** |
+| **单路 `GENI` 后 `server.py` `slot_held[0]`** | `0` tok（侧请求无保护） | **`4,252` tok** | **侧请求防驱逐生效** |
+| **同尺寸不同图片 (`224×224`) KV 隔离** | `0 / 3,910` 复用 | **`3,829 / 3,910` 复用** | **仅复用系统前缀，图后严格隔离** |
+| **穿插 3 条兄弟对话泊车后再回带图第 4 轮** | `0 / 4,284` 复用（`2,517.6 ms`） | **`4,252 / 4,282` 复用（仅算 `30` tok，`433.3 ms`）** | **`5.81×` 提速（零跨对话误删）** |
+| **带图第 4 轮 Regenerate 回退检查点** | `3,829 / 4,284` 复用（`714.3 ms`） | **`4,278 / 4,282` 复用（仅算 `4` tok，`266.0 ms`）** | **`2.69×` 提速（`reply_replaced` 生效）** |
+| **并发 `GENI` + 纯文本 `GEN` M-RoPE 贪心一致性** | `true / true` | **`true / true`** | **与单路逐字一致** |
+| **配对 `short24`** (`24×256`, `temp=1.0, top_p=0.95`) | `218.70 tok/s` \| `11.85 ms/rnd` (`57.22%`) | `216.25 tok/s` \| **`11.74 ms/rnd (-0.95%)`** (`57.24%`) | **无回归** |
+| **配对 `long8`** (`8×18K`, `temp=1.0, top_p=0.95`) | `205.52 tok/s` \| `13.22 ms/rnd` (`59.28%`) | **`209.47 tok/s (+1.92%)`** \| `13.41 ms/rnd` (`59.52%`) | **无回归** |
+| **配对 `suite7`** (`4 贪心 + zh_t07 + 30K Agent`) | `278.19 tok/s` \| `14.22 ms/rnd` (`pp 2,722.2`, `keys=T/T/T`) | `266.57 tok/s` \| **`13.87 ms/rnd (-2.41%)`** (`pp 2,720.9`, `agent_t3 287.8`, `keys=T/T/T`) | **单轮延迟 `-2.41%`，4 项贪心零偏差** |
+
+- **归档目录**：[`docs/bench-results/2026-12-30-mi50-stage-q4-23/`](bench-results/2026-12-30-mi50-stage-q4-23/SUMMARY.md)。
+
 ---
 
 ## 4. 端到端 HTTP Server 终极性能总表（`bench_qwen4.py` 实测）
@@ -1017,6 +1056,14 @@ API_KEY="your-secret" ./deploy/mi50/strata-qwen4-35b.sh -H 0.0.0.0 -p 8082 -d
       - Pillar 4B 零 LDS SGPR `Q8_0` 预填充 GEMM（`36.1 TOP/s`, `0 B` spill）将 41K/200K 整段再提速 `+4.6% ~ +5.2%`，但 **`hc_upmix` (`8192×256`) 不可拆成裸 SGPR GEMM**：现融合核 `gfx906_hc_upmix_q8_64x64_kernel` 同时融合 4 路残差混合、RMSNorm 与输出转换，强拆会多出一趟 `8192 × T × 4` B HBM 读写。
     - **❌ Pillar 5（`Q6_K` `T=2..8` 解码与 `R27_HC`）ISA 审计 No-Go**：反汇编确认现有 `gfx906_moe_{gu,down}_soa64_kernel<14,true>`（`0 flat_load`, `0 B` spill, `vgpr=58–64`, `sgpr=98–100` 已贴顶）在 `Q6_K` Down 上已达 **`833.7 GB/s`（MI50 HBM2 物理极限 `876.7 GB/s` 的 `95.1%`！）**；`mi50-ruby` 的 `R25_ASM` 仅为单 token/CTA Down 专核且绑死不兼容的 R11 53-dword 布局；`R27_HC` 依赖 **`G9_R6_HC` 无界跨 CTA 自旋锁**（存在死锁风险）、将 HC 激活降为有损 `Q8_1` 且硬编码 `nt <= 3, Q4_E == 2048`（破坏 `T=4..8` 与 `flash_next`）。扣除 R23 已消除的 240 次启动税后，安全改写的理论极限仅 `~0.10–0.22 ms/rnd`（低于 `-0.30 ms/rnd` 门槛），果断止步。
     - **归档目录**：[`docs/bench-results/2026-12-28-mi50-stage-q4-22/`](bench-results/2026-12-28-mi50-stage-q4-22/SUMMARY.md)。
+
+20. **Stage Q4-23 多模态直槽缓存与跨对话误删深层陷阱（避免重复踩坑）**：
+    - **⚠️ `conversation_rewritten_tail_held` 缺少 `l >= deepest_len` 导致长系统提示下的兄弟对话在 RAM 与 200 GiB SSD 同时被误删**：该函数原本假设“只要公共前缀 `l` 覆盖原快照 `>= 75%` 长度且越过任一检查点 `p <= l`，就是同一对话最后一轮重渲染”。但在真实 Agent 场景下，系统提示 + 工具定义往往长达 `13K–20K` token（`root_at`），而首轮/次轮用户对话仅 `2K–4K` token（`root_at >= 75%` 总长）！此时任意一条新开的兄弟对话泊车时，都会与旧对话共享 `l >= root_at` 并命中 `p = root_at`，直接触发 `drop_superseded`（RAM）与 `superseded_by`（200 GiB 持久化 SSD）把旧对话连根删掉（线上日志特征：`dropped superseded snapshot 20268 tokens (extended by 20259)`）。加上 **`l >= deepest_len`** 后，唯有公共前缀真正推进到原对话最深检查点（单轮尾部重写）才允许替代，彻底杜绝兄弟对话误伤。
+    - **⚠️ `<|image_pad|>` 撑爆 `_remember_reasoning` 160-token 上下文窗口**：客户端在下一轮请求中按 OpenAI 规范剥离历史 `reasoning_content` 后，`serve/server.py` 依赖 `_remember_reasoning` 记录的 `ctx_tail`（160 token）把 `<|thought|>...` 拼回以维持 token 前缀连续（`#10018`）。多模态消息编码后包含 `1,000–4,000` 个 `<|image_pad|>`，若不先滤除 `<|image_pad|>` 再解码 `ctx_tail`（并在纯图片轮匹配 `<|vision_end|>`），图前文本会被挤出窗口导致思维链无法还原、整段图后 KV 全部失效。
+    - **⚠️ `STRATA_BATCH_DIRECT_SLOT=1` 单路请求必须回传 `DONE slot=<direct_slot>`**：单路请求走 `GEN`/`GENI` 命令而非 `BGEN`（由引擎内部挑选 `direct_slot`），若 `DONE` 不回传实际槽号，Python `server.py` 的 `self.slot_held` 永远停留在 `0` 或旧值，`pick_slot` 的 `SIDE_REQUEST_MIN=2048` 侧请求保护随之失效，一条几百 token 的标题生成请求就会把 130K 主对话逐出显存槽。
+    - **⚠️ 同网格尺寸不同图片的 `<|image_pad|>` token ID 完全相同**：所有 KV 复用路径（含 `BSlot`、`ConversationCache`、`ConversationSpill` 及主机保留页 `ConversationKvReuse`）必须同时校验 `(ids, imgs)` 的图像哈希与偏移并在首个哈希分叉点之前截断，绝不能仅凭 token ID 前缀复用图后 KV；且 CUDA/HIP 修改单卡全局 `d_mrope` 前必须确认无其它活跃解码槽正在运行。
+    - **⚠️ `dev-mi50.sh bench` 切换双臂时需等待锁页缓存完全释放**：`30K+` 长对话测试后，`strata`（或 `strata.last_good`）释放 `8 GiB` `hipHostMalloc` 锁页会话缓存 + `41 GiB` BF16 Engram 页表需 `3–6 s`；仅 `pkill` 父进程加 `sleep 2` 会导致下一臂 `serve.server` 撞上 `:8089` `Address already in use` 静默退出。现已改为 `stop_bench_arm` 轮询确认 `serve.server` / `strata(.last_good)` / `strata-vision` 全部退出并记录 `${tag}.server.log`。
+    - **归档目录**：[`docs/bench-results/2026-12-30-mi50-stage-q4-23/`](bench-results/2026-12-30-mi50-stage-q4-23/SUMMARY.md)。
 
 ### 8.2 后续优化空间与外部参考评估（`jwyjohn/qwen4-35b-a3b-mi50` 拆解）
 

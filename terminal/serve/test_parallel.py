@@ -211,8 +211,9 @@ while True:
             out += 1
             time.sleep(STEP)
         fin = "stop" if out and toks[out - 1] == 257 else ("cancel" if stop.is_set() else "length")
-        print(f"DONE {out} {len(ids)} 5.0 {out * STEP * 1000:.1f} {fin} 0 0 {reused(ids)}" +
-              (f" 0 0 0 0 0.0 {len(ids) - reused(ids)}" if READF else ""), flush=True)
+        direct_tail = " 0 0 0 0 0.0 1 0 chunk=0 experts_streamed=0 slot=0" if ("--direct-slot" in args and slot is None) else \
+            (f" 0 0 0 0 0.0 {len(ids) - reused(ids)}" if READF else "")
+        print(f"DONE {out} {len(ids)} 5.0 {out * STEP * 1000:.1f} {fin} 0 0 {reused(ids)}" + direct_tail, flush=True)
         if slot is not None:
             cont = fin == "length" and max_new > 1
             if cont:
@@ -1318,6 +1319,26 @@ class BatchDraftCounters(FakeEngineCase):
         self.start(2)
         last = self.two_chats()
         self.assertFalse(last.get("drafts_offered"))
+
+    def test_direct_slot_solo_syncs_slot_held_and_protects_long_chat(self):
+        self.start(2, more=("--direct-slot",))
+        long_prompt = list(b"direct-slot long chat " + b"x" * 2200)
+        cancel = threading.Event()
+        gen = self.engine.generate(long_prompt, 32, {}, cancel)
+        emitted = []
+        for tok in gen:
+            if tok is None:
+                continue
+            emitted.append(tok)
+            if tok == 257:
+                gen.close()  # real Service._run closes the generator on EOS before _control reads DONE
+                break
+        self.assertGreater(len(emitted), 1)
+        self.assertEqual(self.engine.slot_held[0], long_prompt + emitted[:-1])
+        # A tiny side request arriving under batch selection must pick empty slot 1 instead of evicting 2.2K slot 0.
+        self.assertEqual(self.engine.pick_slot(list(b"short title")), 1)
+        # Continuing the long chat picks slot 0 directly (0 cross-slot transfer).
+        self.assertEqual(self.engine.pick_slot(self.engine.slot_held[0] + list(b" next turn")), 0)
 
 
 class EngineOwnedDefaults(unittest.TestCase):
